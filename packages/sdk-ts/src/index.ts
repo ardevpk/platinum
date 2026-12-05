@@ -1216,6 +1216,11 @@ export interface BrowserProfileCreateOptions {
   exportable?: boolean;
   /** String tags returned on reads; `profiles.list({ metadata })` finds the profiles that carry them. */
   metadata?: Record<string, string>;
+  /** Your own id for the profile (your user's account id), unique in the organization. When the
+   *  organization already has a profile with it, that profile is answered as it is (`created: false`)
+   *  and nothing else is applied, so a retried create never makes a second one. Needs the
+   *  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it). */
+  external_id?: string;
 }
 
 export interface BrowserProfileUpdate {
@@ -1223,6 +1228,13 @@ export interface BrowserProfileUpdate {
   exportable?: boolean;
   /** Replaces the profile's metadata whole. */
   metadata?: Record<string, string>;
+  /** Set or (`null`) clear your own id for the profile. One another profile has: 409 `external_id_taken`. */
+  external_id?: string | null;
+}
+
+export interface BrowserProfileListOptions extends BrowserListOptions {
+  /** Only the profile with this external_id. */
+  external_id?: string;
 }
 
 /** `{ owner: 'u1' }` as the `metadata[owner]=u1` query a browser list filters on. An empty value
@@ -1251,6 +1263,10 @@ export interface BrowserProfile {
   exportable: boolean;
   /** The profile's tags (`{}` for none). */
   metadata: Record<string, string>;
+  /** Your own id for the profile; null when none was given. */
+  external_id: string | null;
+  /** Only on a create that named an external_id: whether this create made the profile. */
+  created?: boolean;
 }
 
 /** Playwright's storageState JSON: what `context.storageState()` writes and
@@ -1829,19 +1845,30 @@ export class Platinum {
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {
       /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`.
-       *  `{ exportable: false }` makes it sealed: never downloaded. */
-      create: async (name: string, opts?: BrowserProfileCreateOptions): Promise<BrowserProfile> => {
-        const body: Record<string, unknown> = { name };
+       *  `{ exportable: false }` makes it sealed: never downloaded. With `{ external_id }` the create is
+       *  idempotent on your id, and `name` may be null (the profile is named after it). */
+      create: async (name: string | null, opts?: BrowserProfileCreateOptions): Promise<BrowserProfile> => {
+        const body: Record<string, unknown> = {};
+        if (name !== null && name !== undefined) body.name = name;
         if (opts?.exportable !== undefined) body.exportable = opts.exportable;
         if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+        if (opts?.external_id !== undefined) body.external_id = opts.external_id;
         return this.request('POST', '/v1/browsers/profiles', body);
       },
-      /** GET /v1/browsers/profiles — one page. `metadata` filters on tags. */
-      list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
-        this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
+      /** GET /v1/browsers/profiles — one page. `metadata` filters on tags; `external_id` finds one profile. */
+      list: async (opts?: BrowserProfileListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/profiles', undefined, {
+          query: { limit: opts?.limit, offset: opts?.offset, external_id: opts?.external_id, ...metadataQuery(opts?.metadata) },
+        }),
+      /** The profile with this external_id, or null: one `list({ external_id })` read. */
+      findByExternalId: async (externalId: string): Promise<BrowserProfile | null> => {
+        if (typeof externalId !== 'string' || externalId === '') throw new TypeError('findByExternalId: give a non-empty external_id');
+        const page: { rows: BrowserProfile[] } = await this.request('GET', '/v1/browsers/profiles', undefined, { query: { external_id: externalId, limit: 1 } });
+        return page.rows[0] ?? null;
+      },
       get: async (id: string): Promise<BrowserProfile> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
-      /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good) or replace its metadata. */
+      /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good), replace its metadata, or set or clear its external_id. */
       update: async (id: string, patch: BrowserProfileUpdate): Promise<BrowserProfile> =>
         this.request('PATCH', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`, patch),
       /** DELETE /v1/browsers/profiles/:id — browsers started from it keep what they loaded. */

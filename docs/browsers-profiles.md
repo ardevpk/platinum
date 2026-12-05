@@ -118,6 +118,58 @@ curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization:
 
 Deleting a profile does not change browsers already started from it.
 
+## Name a profile by your own id
+
+Give a profile your own id for it, such as the id of your user's account, with `external_id`. The id is unique in your organization. A create that names an `external_id` your organization already has returns that profile. So a create you retry after a lost answer never makes a second profile.
+
+`external_id` is enabled per organization. Without it, any request that sends `external_id` answers 403 `browser_accounts_not_enabled`.
+
+```ts
+const profile = await client.browsers.profiles.create(null, { external_id: "acct_123", exportable: false });
+console.log(profile.created); // true; false when acct_123 already had a profile
+const found = await client.browsers.profiles.findByExternalId("acct_123");
+await client.browsers.profiles.update(profile.id, { external_id: null });
+```
+```python
+profile = client.browsers.profiles.create(external_id="acct_123", exportable=False)
+print(profile["created"])  # True; False when acct_123 already had a profile
+found = client.browsers.profiles.find_by_external_id("acct_123")
+client.browsers.profiles.update(profile["id"], clear_external_id=True)
+```
+```bash
+pt api POST /v1/browsers/profiles -d '{"external_id": "acct_123", "exportable": false}'
+pt api "/v1/browsers/profiles?external_id=acct_123"
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"external_id": "acct_123", "exportable": false}'
+curl "$PT_API_URL/v1/browsers/profiles?external_id=acct_123" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+| Call | Answer |
+| --- | --- |
+| Create with a new `external_id` | 201, the new profile with `created: true`. Without a `name`, the profile is named after the id. |
+| Create with an `external_id` you already have | 200, that profile as it is, with `created: false`. Nothing else in the body is applied. |
+| Several creates of one new `external_id` at once | One profile. Each create returns its id. |
+| `GET /v1/browsers/profiles?external_id=` | The one profile with that id, or no rows. |
+| `PATCH` with `external_id` | Sets it, or clears it with `null`. An id another profile has answers 409 `external_id_taken` with that profile's `profile_id`. |
+
+An `external_id` is 1 to 128 of `A-Z a-z 0-9 _ . : @ = + -`. Give a `name` too when the id is over 64 characters. Reads show `external_id`, or `null`.
+
+## Run one profile per user account
+
+A platform that signs in to sites for its users can keep each user's account as one sealed profile, named by the user's account id. Every step uses the calls above.
+
+1. **Create the account's profile.** `create` with `external_id` and `exportable: false`.
+2. **Let the person sign in.** Create a browser from the profile with `cdp_access: "restricted"` and the [managed proxy](browsers-identity.md#use-the-managed-residential-proxy). Mint a `drive` [live link](browsers-manage.md#share-a-live-view) and embed its page. Open the site's sign-in page with `Page.navigate` or `Target.createTarget` on the link's `cdp_url`. When the person is done, `save-profile`, then delete the browser.
+3. **Run an agent as the account.** Create a browser from the profile, with the same proxy `country`. Hand the agent its CDP URL. Save the profile before you delete the browser.
+4. **Keep one browser per account.** Tag each browser with the account id in `metadata`. `GET /v1/browsers?metadata[account]=acct_123` lists the account's live browsers, including one whose create answer you lost.
+5. **Bill the account.** Read `GET /v1/browsers/{id}` after the browser is deleted. Its `usage` gives `running_seconds`, `residential_bytes` and `estimated_cost_usd`. Sum it over the browsers you started for the account.
+
+Browsers started from one profile with the same proxy `country` leave from the same residential address, while the provider keeps that address online. Sites see the same network place and the same [fingerprint](browsers-identity.md) at each sign-in.
+
+A deleted browser's `usage` keeps growing for a short while, as the last proxy bytes are counted. Read it 2 minutes or more after the delete. On Development, one browser's count read at the delete was 20% of its final count. Both browsers measured had their final count 2 minutes after the delete, unchanged at 12 minutes. `usage` is an estimate. The charges themselves are in `GET /v1/billing/events?event_type=sandbox.residential_proxy`, by the browser's `sandbox_id`.
+
 ## Seal a profile
 
 A sealed profile keeps its state inside Platinum. Browsers still start from it, and saves and uploads still replace it. No API key can download its state, an admin key included.
@@ -166,7 +218,9 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
 | `browser_not_running` | 409 | `save-profile` needs a `running` browser. |
+| `browser_accounts_not_enabled` | 403 | `external_id` is not enabled for your organization. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
+| `external_id_taken` | 409 | Another profile has that `external_id`. `profile_id` names it. |
 | `profile_sealed` | 409 | A sealed profile cannot be made exportable again. |
 | `payload_too_large` | 413 | The state is over 4 MiB. |
 | `browser_profile_load_failed` | 502 | The state could not be loaded into the new browser. No browser is left behind. |

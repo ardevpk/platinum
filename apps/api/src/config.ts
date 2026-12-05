@@ -214,7 +214,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+// browserAccounts turns on browser profile accounts for one org (browserAccountsEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'browserAccounts']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -256,6 +257,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialProvider',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
+  // Browser profile accounts for one org (browsers/profiles.ts external_id): browserAccountsEnabled().
+  'browserAccounts',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
@@ -2404,6 +2407,20 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * Browser profile accounts (browsers/profiles.ts): a profile carries the caller's own id for it
+ * (external_id), a create naming one the org has answers that profile, and the list finds it.
+ * Off unless limits.org_overrides[orgId].browserAccounts is true; operator (admin) keys always.
+ * Browsers themselves (browsersEnabled) are checked first by the route's gate.
+ */
+export function browserAccountsEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { browserAccounts?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserAccounts === true;
+  } catch { return false; }
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */

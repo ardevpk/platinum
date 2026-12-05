@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- `browsers.profiles.create(name | null, { external_id })`: your own id for a profile, unique in the organization. A create
+  that names one the organization already has returns that profile as it is (`created: false`), so a retry never makes a
+  second one. `profiles.list({ external_id })`, `profiles.findByExternalId(id)` and `profiles.update(id, { external_id })`
+  (`null` clears it). `BrowserProfile` gains `external_id` and, on a create that named one, `created`. Needs the
+  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it).
+
 ## 0.11.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.

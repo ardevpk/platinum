@@ -39,6 +39,7 @@
     { "op": "browsers.handoff.complete", "ts": "browsers.handoff.complete", "py": "browsers.handoff.complete" },
     { "op": "browsers.profiles.create", "ts": "browsers.profiles.create", "py": "browsers.profiles.create" },
     { "op": "browsers.profiles.list", "ts": "browsers.profiles.list", "py": "browsers.profiles.list" },
+    { "op": "browsers.profiles.findByExternalId", "ts": "browsers.profiles.findByExternalId", "py": "browsers.profiles.find_by_external_id" },
     { "op": "browsers.profiles.get", "ts": "browsers.profiles.get", "py": "browsers.profiles.get" },
     { "op": "browsers.profiles.update", "ts": "browsers.profiles.update", "py": "browsers.profiles.update" },
     { "op": "browsers.profiles.delete", "ts": "browsers.profiles.delete", "py": "browsers.profiles.delete" },

@@ -50,7 +50,8 @@ const INTERRUPTED = 'browser creation was interrupted before Chromium was ready'
 export const DEFAULT_CDP_TTL_S = 3600;
 
 export class BrowserError extends Error {
-  constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
+  /** `extra`: fields the refusal's body carries beside `error` and `code` (external_id_taken's `profile_id`). */
+  constructor(public status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, unknown>) { super(message); }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
 const initFailed = (why: string) => new BrowserError(502, 'browser_init_failed', `browser failed to start: ${why}`);

@@ -790,6 +790,17 @@
             },
             "maxProperties": 50,
             "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given."
+          },
+          "external_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it."
+          },
+          "created": {
+            "type": "boolean",
+            "description": "Only on a create that named an external_id: true when this create made the profile, false when it already existed."
           }
         },
         "required": [
@@ -802,7 +813,8 @@
           "created_at",
           "updated_at",
           "exportable",
-          "metadata"
+          "metadata",
+          "external_id"
         ]
       },
       "BrowserStorageState": {
@@ -5366,6 +5378,16 @@
                     },
                     "maxProperties": 50,
                     "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Replaces the profile's metadata whole."
+                  },
+                  "external_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_.:@=+-]+$",
+                    "description": "Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile's `profile_id`. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
                   }
                 }
               }
@@ -8059,6 +8081,16 @@
               "type": "integer",
               "minimum": 0
             }
+          },
+          {
+            "name": "external_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Only the profile with this external_id. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
+            }
           }
         ],
         "security": [
@@ -8108,12 +8140,13 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Give a name, an external_id, or both.",
                 "properties": {
                   "name": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "description": "Unique in the org."
+                    "description": "Unique in the org. Left out with an external_id: the profile is named after it."
                   },
                   "exportable": {
                     "type": "boolean",
@@ -8129,11 +8162,15 @@
                     },
                     "maxProperties": 50,
                     "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it."
+                  },
+                  "external_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_.:@=+-]+$",
+                    "description": "Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
                   }
-                },
-                "required": [
-                  "name"
-                ]
+                }
               }
             }
           }
@@ -8144,6 +8181,17 @@
           }
         ],
         "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile",
+                  "description": "The external_id named a profile the organization already has: that profile, as it is, with `created: false`."
+                }
+              }
+            }
+          },
           "201": {
             "description": "OK",
             "content": {

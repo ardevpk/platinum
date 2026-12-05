@@ -728,30 +728,55 @@ class _AsyncBrowserProfiles:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def create(self, name: str, exportable: Optional[bool] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+    async def create(self, name: Optional[str] = None, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None) -> dict[str, Any]:
         """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
         ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
-        (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
+        (403 ``profile_sealed``) for every key. ``metadata`` tags it. ``external_id`` is your own id
+        for it (your user's account id), unique in the organization: when the organization already
+        has a profile with it, that profile is answered as it is (``created: False``), so a retried
+        create never makes a second one; ``name`` may then be left out. ``external_id`` needs the
+        organization's browserAccounts grant (403 ``browser_accounts_not_enabled`` without it)."""
+        if name is None and external_id is None:
+            raise ValueError("give a name or an external_id")
         return cast("dict[str, Any]", await self._c.request(
-            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "exportable": exportable, "metadata": metadata})))
+            "POST", "/v1/browsers/profiles",
+            json=_compact({"name": name, "exportable": exportable, "metadata": metadata, "external_id": external_id})))
 
     async def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
-             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
-        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair."""
+             metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair;
+        ``external_id`` keeps the one profile with it."""
         return cast("dict[str, Any]", await self._c.request(
-            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
+            "GET", "/v1/browsers/profiles",
+            query={"limit": limit, "offset": offset, "external_id": external_id, **_metadata_query(metadata)}))
+
+    async def find_by_external_id(self, external_id: str) -> Optional[dict[str, Any]]:
+        """The profile with this external_id, or None: one ``list(external_id=...)`` read."""
+        if not isinstance(external_id, str) or not external_id:
+            raise ValueError("find_by_external_id: give a non-empty external_id")
+        page = cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/profiles", query={"external_id": external_id, "limit": 1}))
+        rows = page.get("rows") or []
+        return cast("dict[str, Any]", rows[0]) if rows else None
 
     async def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
 
     async def update(self, profile_id: str, exportable: Optional[bool] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
-        """Seal the profile (``exportable=False``, for good) or replace its metadata.
-        ``exportable=True`` on a sealed profile is refused (409 ``profile_sealed``)."""
+               metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None,
+               clear_external_id: bool = False) -> dict[str, Any]:
+        """Seal the profile (``exportable=False``, for good), replace its metadata, or set
+        ``external_id`` (``clear_external_id=True`` removes it). ``exportable=True`` on a sealed
+        profile is refused (409 ``profile_sealed``); an external_id another profile has, with 409
+        ``external_id_taken``."""
+        if clear_external_id and external_id is not None:
+            raise ValueError("give external_id or clear_external_id, not both")
+        body: dict[str, Any] = _compact({"exportable": exportable, "metadata": metadata, "external_id": external_id})
+        if clear_external_id:
+            body["external_id"] = None
         return cast("dict[str, Any]", await self._c.request(
-            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}",
-            json=_compact({"exportable": exportable, "metadata": metadata})))
+            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}", json=body))
 
     async def delete(self, profile_id: str) -> dict[str, Any]:
         """Browsers started from it keep what they loaded."""

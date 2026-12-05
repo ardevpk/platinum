@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- `browsers.profiles.create(external_id=...)`: your own id for a profile, unique in the organization. A create that names
+  one the organization already has returns that profile as it is (`created: False`), so a retry never makes a second one;
+  `name` is then optional. `profiles.list(external_id=...)`, `profiles.find_by_external_id(id)` and
+  `profiles.update(id, external_id=...)` (`clear_external_id=True` removes it). Profiles read `external_id`. Needs the
+  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it). The async client has each of these.
+
 ## 0.9.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.

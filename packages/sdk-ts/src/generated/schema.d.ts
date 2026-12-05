@@ -1958,6 +1958,10 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it. */
+            external_id: string | null;
+            /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
+            created?: boolean;
         };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
@@ -3375,6 +3379,8 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile's `profile_id`. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string | null;
                 };
             };
         };
@@ -5058,6 +5064,7 @@ export interface operations {
                 };
                 limit?: number;
                 offset?: number;
+                external_id?: string;
             };
             header?: never;
             path?: never;
@@ -5097,8 +5104,8 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description Unique in the org. */
-                    name: string;
+                    /** @description Unique in the org. Left out with an external_id: the profile is named after it. */
+                    name?: string;
                     /**
                      * @description false makes a sealed profile: it loads and saves, and its state is never downloaded.
                      * @default true
@@ -5108,10 +5115,21 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string;
                 };
             };
         };
         responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
             /** @description OK */
             201: {
                 headers: {

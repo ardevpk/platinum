@@ -25,7 +25,7 @@ import { ulid } from 'ulid';
 import { z } from 'zod';
 import { and, count, desc, eq } from 'drizzle-orm';
 import { dbGlobal } from '../db/global';
-import { isUniqueViolation } from '../db/pgErrors';
+import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { orgScope } from '../api/_helpers';
 import { decryptWithAad, encryptWithAad } from '../secrets';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
@@ -118,6 +118,8 @@ function view(r: Row) {
     id: r.id, name: r.name,
     cookie_count: r.cookieCount, origins: r.origins, state_bytes: r.stateBytes,
     exportable: r.exportable, metadata: metadataView(r.metadata),
+    // The caller's own id for the profile (createProfile); null when none was given.
+    external_id: r.externalId ?? null,
     saved_at: r.savedAt?.toISOString() ?? null,
     created_at: r.createdAt.toISOString(), updated_at: r.updatedAt.toISOString(),
   };
@@ -143,25 +145,54 @@ async function store(row: Row, state: StorageState, json: string): Promise<Profi
   return view(r);
 }
 
-export type ProfileCreate = { name: string; exportable?: boolean; metadata?: Metadata };
+export type ProfileCreate = { name?: string; exportable?: boolean; metadata?: Metadata; external_id?: string };
 
-export async function createProfile(auth: AuthCtx, input: ProfileCreate): Promise<ProfileView> {
-  const { name } = input;
+/** The unique index a create or an update with a taken external_id trips (the hand migration
+ *  apps/api/migrations/2026-12-05-browser-profiles-external-id.sql). */
+export const EXTERNAL_ID_INDEX = 'browser_profiles_org_external_uniq';
+
+/** The org's profile with this external_id, or null. One read of the unique index. */
+async function byExternalId(orgId: string, externalId: string): Promise<Row | null> {
+  const [r] = await dbGlobal.select().from(browserProfiles)
+    .where(and(eq(browserProfiles.orgId, orgId), eq(browserProfiles.externalId, externalId))).limit(1);
+  return r ?? null;
+}
+
+/**
+ * A new profile. With an `external_id` (the caller's own id for it: its account id) the create is
+ * idempotent on it: when the org already has a profile with that id, that profile is answered as
+ * it is (`created: false`) and nothing in the body is applied, and two such creates at once
+ * converge on one row (its unique index). `name` defaults to the external_id.
+ */
+export async function createProfile(auth: AuthCtx, input: ProfileCreate): Promise<ProfileView & { created?: boolean }> {
+  const xid = input.external_id;
+  if (xid) {
+    const found = await byExternalId(auth.orgId, xid);
+    if (found) return { ...view(found), created: false };
+  }
+  const name = input.name ?? xid!;
   try {
     const [r] = await dbGlobal.insert(browserProfiles).values({
       id: `bpf_${ulid()}`, orgId: auth.orgId, name, createdBy: auth.userId ?? null,
-      exportable: input.exportable ?? true, metadata: input.metadata ?? null,
+      exportable: input.exportable ?? true, metadata: input.metadata ?? null, externalId: xid ?? null,
     }).returning();
-    return view(r);
+    return xid ? { ...view(r), created: true } : view(r);
   } catch (e) {
-    if (isUniqueViolation(e)) throw new BrowserError(409, 'name_taken', `a browser profile named "${name}" already exists`);
-    throw e;
+    if (!isUniqueViolation(e)) throw e;
+    // The other create of the same external_id won the race: answer its profile.
+    if (xid && pgConstraintName(e) === EXTERNAL_ID_INDEX) {
+      const found = await byExternalId(auth.orgId, xid);
+      if (found) return { ...view(found), created: false };
+    }
+    throw new BrowserError(409, 'name_taken', `a browser profile named "${name}" already exists`);
   }
 }
 
-/** One page, newest first. `match`: only profiles whose metadata has every pair (metadata.ts). */
-export async function listProfiles(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}) {
-  const where = and(orgScope(auth, browserProfiles), metadataWhere(browserProfiles.metadata, match));
+/** One page, newest first. `match`: only profiles whose metadata has every pair (metadata.ts);
+ *  `externalId`: only the profile with that external_id. */
+export async function listProfiles(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}, externalId?: string) {
+  const where = and(orgScope(auth, browserProfiles), metadataWhere(browserProfiles.metadata, match),
+    externalId !== undefined ? eq(browserProfiles.externalId, externalId) : undefined);
   const [rows, [{ n }]] = await Promise.all([
     dbGlobal.select().from(browserProfiles).where(where)
       .orderBy(desc(browserProfiles.createdAt), desc(browserProfiles.id)).limit(limit).offset(offset),
@@ -180,13 +211,22 @@ export async function getProfile(auth: AuthCtx, id: string): Promise<ProfileView
  * trigger refuses it for any other writer too. Only `false` is ever written, so
  * a seal racing this update can never be undone by it.
  */
-export async function updateProfile(auth: AuthCtx, id: string, patch: { exportable?: boolean; metadata?: Metadata }): Promise<ProfileView> {
+export async function updateProfile(auth: AuthCtx, id: string, patch: { exportable?: boolean; metadata?: Metadata; external_id?: string | null }): Promise<ProfileView> {
   const row = await load(auth, id);
   if (patch.exportable === true && !row.exportable) throw sealedForGood();
   const set: Partial<Row> = { updatedAt: new Date() };
   if (patch.exportable === false) set.exportable = false;
   if (patch.metadata !== undefined) set.metadata = patch.metadata;
-  const [r] = await dbGlobal.update(browserProfiles).set(set).where(eq(browserProfiles.id, row.id)).returning();
+  if (patch.external_id !== undefined) set.externalId = patch.external_id;
+  let r: Row | undefined;
+  try {
+    [r] = await dbGlobal.update(browserProfiles).set(set).where(eq(browserProfiles.id, row.id)).returning();
+  } catch (e) {
+    if (!patch.external_id || !isUniqueViolation(e) || pgConstraintName(e) !== EXTERNAL_ID_INDEX) throw e;
+    const held = await byExternalId(auth.orgId, patch.external_id);
+    throw new BrowserError(409, 'external_id_taken', `another browser profile has external_id "${patch.external_id}"`,
+      undefined, held ? { profile_id: held.id } : undefined);
+  }
   // Deleted between the read and the write.
   if (!r) throw notFound();
   return view(r);

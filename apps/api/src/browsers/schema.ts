@@ -81,11 +81,16 @@ export const browserProfiles = pgTable('browser_profiles', {
   exportable: boolean('exportable').notNull().default(true),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // The caller's own id for the profile (a platform customer's account id), unique in the org:
+  // a create that names one already there answers that profile (profiles.ts createProfile). Null = none.
+  externalId: text('external_id'),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgName: uniqueIndex('browser_profiles_org_name_uniq').on(t.orgId, t.name),
+  // Built CONCURRENTLY by apps/api/migrations/2026-12-05-browser-profiles-external-id.sql.
+  orgExternal: uniqueIndex('browser_profiles_org_external_uniq').on(t.orgId, t.externalId).where(sql`${t.externalId} is not null`),
 }));
 
 // An organization's own Web Bot Auth signing key (browsers/signingKeys.ts): an Ed25519 key

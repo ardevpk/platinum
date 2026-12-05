@@ -304,8 +304,14 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
       },
       metadata: OwnerMetadata(' `{}` when none was given.'),
+      external_id: {
+        type: ['string', 'null'],
+        description: 'Your own id for the profile (for example your user\'s account id), unique in the organization; null when none was given. '
+          + 'GET /v1/browsers/profiles?external_id= finds it.',
+      },
+      created: { type: 'boolean', description: 'Only on a create that named an external_id: true when this create made the profile, false when it already existed.' },
     },
-    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata'],
+    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'external_id'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -1702,12 +1708,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/browsers/profiles': {
     type: 'object',
+    description: 'Give a name, an external_id, or both.',
     properties: {
-      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' },
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org. Left out with an external_id: the profile is named after it.' },
       exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
+      external_id: {
+        type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:@=+-]+$',
+        description: 'Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered '
+          + 'as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+      },
     },
-    required: ['name'],
   },
   'PATCH /v1/browsers/profiles/{id}': {
     type: 'object',
@@ -1715,6 +1726,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       exportable: { type: 'boolean', description: 'false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed.' },
       metadata: OwnerMetadata(' Replaces the profile\'s metadata whole.'),
+      external_id: {
+        type: ['string', 'null'], minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:@=+-]+$',
+        description: 'Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile\'s `profile_id`. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+      },
     },
   },
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
@@ -2208,7 +2223,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
   },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
-  'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
+  'POST /v1/browsers/profiles': {
+    '201': ref('BrowserProfile'),
+    '200': { ...ref('BrowserProfile'), description: 'The external_id named a profile the organization already has: that profile, as it is, with `created: false`.' },
+  },
   'GET /v1/browsers/profiles': {
     '200': {
       type: 'object',
@@ -2780,7 +2798,10 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
     q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
   ],
-  'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/profiles': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('external_id', 'string', false, { maxLength: 128, description: 'Only the profile with this external_id. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
+  ],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
