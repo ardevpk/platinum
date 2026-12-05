@@ -222,7 +222,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'execWaitComingUp']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'execWaitComingUp', 'templateDensify', 'restoreFastNet']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -266,6 +266,10 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browsers',
   // /exec waits for a sandbox on its way to running: execWaitComingUpEnabled().
   'execWaitComingUp',
+  // The org's stateful-template captures get a dense rootfs on each host: templateDensifyEnabled().
+  'templateDensify',
+  // The org's restores skip the shell MAC stamp for a native agent: restoreFastNetEnabled().
+  'restoreFastNet',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // One org's create burst waits for spawn slots with burst room: orgSpawnBurstQueue().
@@ -1065,6 +1069,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured providers (RESIDENTIAL_PROXY_PROVIDERS, an ordered list such as brightdata,iproyal; RESIDENTIAL_PROXY_PROVIDER is a list of one; default iproyal; each provider credential in its own env keys, OPS.md 6c), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off. limits.org_overrides[orgId].residentialProvider = "brightdata" puts the new residential sessions of one org on that provider while it is configured and healthy; a session keeps its provider afterwards.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
   'flags.exec_wait_coming_up': { type: 'boolean', default: false, category: 'flags', description: 'POST /:id/exec on a sandbox in provisioning, starting, resuming or restoring waits for it (up to 30 s, inside the request budget) instead of answering 409 sandbox_not_running. Per org: limits.org_overrides[org].execWaitComingUp (true/false) wins over this. OFF = 409 at once, as before.' },
+  'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
+  'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume blocks through the regional L2 (policy.l2). Rollout switch (on in production since 2026-11-06): flip the code default, then delete.', internal: true },
@@ -1611,6 +1617,8 @@ export const K = {
   RESIDENTIAL_FAILOVER_PAST_CAP: 'residential.failover_past_cap',
   PTXP:             'flags.ptxp_enabled',
   EXEC_WAIT_COMING_UP: 'flags.exec_wait_coming_up',
+  TEMPLATE_DENSIFY: 'flags.template_densify',
+  RESTORE_FAST_NET: 'flags.restore_fast_net',
   SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
@@ -2612,14 +2620,6 @@ export function scratchDiskEnabled(orgId: string): boolean {
 }
 
 /**
- * PTXP (the Platinum Experience) for an org: its explicit `ptxp` override, else
- * flags.ptxp_enabled (default off). `true` enables one org while the flag is
- * off; `false` disables one org while it is on. No admin bypass: an org that
- * is not enabled sees no PTXP anywhere. Read by the PTXP-only API routes (which
- * answer 404, never 403), GET /v1/auth/me features.ptxpEnabled (what the web
- * pages, the installer/releases routes and both CLIs check), and nothing else.
- */
-/**
  * Does /exec wait for this org's sandboxes that are on their way to running?
  * The org's own execWaitComingUp (true/false), else flags.exec_wait_coming_up
  * (default off). Never throws.
@@ -2634,6 +2634,45 @@ export function execWaitComingUpEnabled(orgId: string | null | undefined): boole
   return cfgBool(K.EXEC_WAIT_COMING_UP);
 }
 
+/**
+ * Do this org's restores skip the shell MAC stamp for a native agent? The
+ * org's own restoreFastNet (true/false), else flags.restore_fast_net (default
+ * off). Never throws.
+ */
+export function restoreFastNetEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { restoreFastNet?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.restoreFastNet; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.RESTORE_FAST_NET); } catch { return false; }
+}
+
+/**
+ * Should a capture of this org's template be densified on the host? The org's
+ * own templateDensify (true/false), else flags.template_densify (default off).
+ * A platform template (no org) follows the flag. Never throws.
+ */
+export function templateDensifyEnabled(orgId: string | null | undefined): boolean {
+  if (orgId) {
+    let override: unknown;
+    try { override = (cfgJson<Record<string, { templateDensify?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.templateDensify; }
+    catch { override = undefined; }
+    if (override === true) return true;
+    if (override === false) return false;
+  }
+  try { return cfgBool(K.TEMPLATE_DENSIFY); } catch { return false; }
+}
+
+/**
+ * PTXP (the Platinum Experience) for an org: its explicit `ptxp` override, else
+ * flags.ptxp_enabled (default off). `true` enables one org while the flag is
+ * off; `false` disables one org while it is on. No admin bypass: an org that
+ * is not enabled sees no PTXP anywhere. Read by the PTXP-only API routes (which
+ * answer 404, never 403), GET /v1/auth/me features.ptxpEnabled (what the web
+ * pages, the installer/releases routes and both CLIs check), and nothing else.
+ */
 export function ptxpEnabled(orgId: string | null | undefined): boolean {
   if (!orgId) return false;
   let override: unknown;

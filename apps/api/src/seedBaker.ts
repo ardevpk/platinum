@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { orgGrantedPools, orgSpecLimits } from "./config";
+import { orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 
 import { resolveRegionToDatacenters } from "./regions";
@@ -914,7 +914,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     hostId: placement.hostId,
     sandboxId: builderId,
     op: "template.snapshot",
-    payload: { sandboxId: builderId, templateName: cfg.snapshotName },
+    // densify: off unless the template's org (or, for a platform template, the
+    // platform) has it on: templateDensifyEnabled, host-agent densify.go.
+    payload: { sandboxId: builderId, templateName: cfg.snapshotName, densify: templateDensifyEnabled(cfg.ownerOrgId) },
   });
   // Wide ceiling: an 8 GiB kortix template.snapshot clocks 70-90 s on prod
   // NVMe (memory dump dominates). The previous 30 s was guaranteed to time

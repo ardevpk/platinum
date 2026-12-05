@@ -729,7 +729,7 @@ type snapshotMeta struct {
 // /var/platinum/data/snapshot-templates/<name>/, and copies the live rootfs into
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
 // the source sandbox is deleted). Source VM is killed afterwards.
-func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
+func snapshotTemplate(sandboxID, templateName string, densify bool) (_ any, err error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -843,6 +843,17 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	// Pull the just-written memory image into page cache so the FIRST fork
 	// doesn't fault its working set from disk (see warmSnapshotPageCache).
 	go warmOneSnapshot(snapDir)
+	// One extent instead of the sparse image's thousand, so a burst of restores
+	// does not queue on the source inode inside XFS (densify.go).
+	if densify {
+		// Only when the control plane asks (the template's org has templateDensify).
+		// The marker lets the boot sweep finish a copy a restart cut short.
+		if err := markDensifyWanted(snapDir); err != nil {
+			log.Printf("[host-agent] densify %s: marker: %v (restores keep the sparse rootfs)", templateName, err)
+		} else {
+			densifyTemplateRootfsAsync(templateName, snapDir)
+		}
+	}
 
 	totalMs := time.Since(start).Milliseconds()
 	var size int64
@@ -1016,9 +1027,21 @@ type cloneImage struct {
 	// thawFS: the image was taken with the guest root filesystem frozen (a stop
 	// snapshot, stop_quiesce.go), so every write in the clone blocks until thawed.
 	thawFS bool
+	// fastNet: skip the shell MAC stamp (setGuestMAC) when the guest agent is
+	// native, because its reconfigure_net sets the MAC by netlink before the
+	// address (invm-agent netconfApply). Set from the restore_clone payload for
+	// an org with restoreFastNet; off by default, so every other restore runs
+	// the stamp exactly as before.
+	fastNet bool
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false)
+}
+
+// restoreCloneOpts is restoreClone with the per-call options the control plane
+// may send (fastNet: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1030,7 +1053,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 	return restoreCloneFrom(sandboxID, cloneImage{
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
-		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true,
+		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
 		thawFS: meta.FsFrozen,
 	}, cpu, ramMb, envVars, egress)
 }
@@ -1307,7 +1330,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// (restoreColdFallback.ts), whose CRNG is its own.
 	// The new machine-id and host keys are made alongside the network steps
 	// below and waited for before the clone is reported running.
-	finishHygiene, err := startCloneHygiene(sandboxID, hygieneSharedImage)
+	finishHygiene, nativeAgent, err := startCloneHygiene(sandboxID, hygieneSharedImage)
 	if err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("clone hygiene: CRNG reseed refused, not serving a clone of a shared memory image: %w", err)
@@ -1327,7 +1350,15 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Stamp the unique per-clone MAC BEFORE reconfigure_net (so the IP lands on it).
 	// Stateful clones share the snapshot's baked MAC otherwise → bridge can only
 	// unicast to one of them and the rest stall on inbound. Synchronous + idempotent.
-	setGuestMAC(sandboxID, newMac)
+	//
+	// For an org with restoreFastNet (img.fastNet) and a native agent, the
+	// stamp is skipped: reconfigure_net below sets the MAC by netlink before the
+	// address (invm-agent netconfApply). The shell stamp forks sh, two cats and
+	// three ip in the guest: on Dev (2026-12-05) reconf= was 110-183 ms of a
+	// 241-315 ms restore.
+	if !(img.fastNet && nativeAgent) {
+		setGuestMAC(sandboxID, newMac)
+	}
 
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).

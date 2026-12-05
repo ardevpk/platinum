@@ -1251,7 +1251,13 @@ func main() {
 	// it's cold (host reboot, freshly built) the FIRST fork's working-set
 	// faults hit disk and the guest crawls — measured 17s to first HTTP
 	// response vs ~2.5s warm, same template. One sequential read fixes it.
-	go func() { defer guard("warmSnapshotPageCache"); warmSnapshotPageCache() }()
+	go func() {
+		defer guard("warmSnapshotPageCache")
+		warmSnapshotPageCache()
+		// Captures asked to be densified whose copy never finished (the agent
+		// restarted mid-copy): only those carry the densify marker.
+		densifyAllTemplateRootfs()
+	}()
 	// 1.7. Sweep orphan tuntap devices — created by setupTAP but never
 	// successfully claimed by CH (rootfs flock, bridge cap, OOM, …). Without
 	// this they leak indefinitely and eventually saturate the 1024-port
@@ -5177,6 +5183,9 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID    string `json:"sandboxId"`
 			TemplateName string `json:"templateName"`
+			// Densify the capture's rootfs after the snapshot (densify.go). Set by
+			// the control plane for an org with templateDensify; absent = no.
+			Densify bool `json:"densify"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Serialize on templateName: two builders snapshotting into the
@@ -5187,7 +5196,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// real risk: cross-sandbox same-template clobber.
 		muT, releaseT := snapTemplateLock("tplsnap:" + p.TemplateName)
 		muT.Lock()
-		res, err := snapshotTemplate(p.SandboxID, p.TemplateName)
+		res, err := snapshotTemplate(p.SandboxID, p.TemplateName, p.Densify)
 		releaseT()
 		if err != nil {
 			errMsg = err.Error()
@@ -5553,9 +5562,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// Same create-time policy as sandbox.create; restoreClone applies it
 			// while the TAP is still off the bridge.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The org has restoreFastNet (CP restoreFastNetEnabled): skip the shell
+			// MAC stamp for a native agent. Absent = false = the stamp, as before.
+			FastNet bool `json:"fastNet,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
