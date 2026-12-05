@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-proxy-targeting",
   "pr": 4052,
-  "commit": "282f7d511dca51083139a86fdad3bf30dfb58921",
-  "claim": "A managed proxy targets a state, city, ASN or the mobile pool; an exit outside the ASN is moved from like a country's, within 10 s.",
+  "commit": "50d20d79a21efb8c758e398c93cde01d97815de1",
+  "claim": "Managed proxies target state, city, ASN or mobile; an off-target exit is moved from within 10 s, and the exit race passes it over in the same one GET per candidate.",
   "rollback": "Turn residential.targeting_enabled off and unset every org's residentialTargeting override, run the OPS.md rollback statement (auto_resume off for every targeted sandbox, stopped ones included), then revert this PR on main. Stored policies keep their extra fields, which the reverted code ignores.",
   "metrics": [
     {
@@ -58,6 +58,32 @@
       "n": 1,
       "where": "local",
       "source": "proxy.test.ts: an exit outside the ASN before this change was refused at once (applyProxy exitTargetRefusal); now moved from up to EXIT_TRIES, only with EXIT_MOVE_MIN_LEFT_MS left, inside the 10 s"
+    },
+    {
+      "name": "one race candidate's CONNECT+TLS+GET through a Dev exit: trace (untargeted) vs ipinfo /json (targeted)",
+      "unit": "ms",
+      "before": 638.0,
+      "after": 623.8,
+      "n": 20,
+      "where": "dev",
+      "source": "scratchpad w6prs/4052/lookup-vs-trace.sh 20: one Dev sandbox with network.residential_proxy {country: us} (managed exit, US), python3 http.client in the guest, a new connection per request, the two alternating, 2026-12-05 15:40 UTC: trace p50 638.0 / p90 711.4 / max 729.2 ms, lookup p50 623.8 / p90 753.6 / max 828.9 ms, 20 of 20 answered 200 each; sandbox deleted after"
+    },
+    {
+      "name": "the targeted race's added work per answer (exitTargetRefusal)",
+      "unit": "ns",
+      "after": 5792,
+      "n": 40,
+      "where": "local",
+      "source": "bun 1.4.2, 40 batches of 10000 exitTargetRefusal calls on {country us, state US-CA, city Los Angeles, asn 7922, strict_target} against a matching place: p50 5792 ns, p95 7479 ns per call; at most 4 answers per race"
+    },
+    {
+      "name": "guest exit lookups of a raced targeted create",
+      "unit": "requests",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "src/api/browsers.targeting.int.test.ts 'exit race on: a targeted race ...': no GEO_LOOKUP_URL probe in the guest; the browser reads exit_ip 198.51.100.71, exit_asn 7922, exit_city Los Angeles, exit_in_target true from the race's kept exit"
     }
   ],
   "tests": [
@@ -131,6 +157,22 @@
       "command": "cd apps/api && DATABASE_URL=(own migrated Postgres 18 database) bun test src/residentialSession.profile.int.test.ts: 5 pass, 0 fail; bun test src/residentialExitRecord.guard.test.ts: 2 pass (the profile's exit record is per target, a country alone keeps its key)",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/exitRace.test.ts (a targeted race: the JSON lookup probe, an exit outside the target passed over, startExitRace hands the candidates the whole target)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitRace.test.ts: 20 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With exitRace.ts from the merge commit 7ffb8cdd1 (#4106's race, no targeting): the file does not load (EXIT_RACE_LOOKUP_TARGET is not exported), 0 pass, 1 fail; that race keeps the first exit from the country whatever its AS."
+    },
+    {
+      "id": "apps/api/src/api/browsers.targeting.int.test.ts (exit race on: a targeted race keeps the exit inside the target and records it; every raced exit outside the ASN fails at once with its code)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/w6p_4052 mise exec bun@1.4.2 -- bun test src/api/browsers.targeting.int.test.ts: 12 pass, 0 fail (6 runs in a row)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With exitRace.ts and service.ts from the merge commit 7ffb8cdd1: fails, the race's candidates were asked untargeted ('m-country-US-session-12d701c5357e0609-sessionttl-1440-sessionmode-flex', no -asn-7922), so the session it measured is not the one the grant asks for."
     }
   ],
   "eval": [
@@ -161,6 +203,10 @@
     {
       "what": "pre-prod gate on this head",
       "why": "Not run from this session; the gate runs when the release train takes it."
+    },
+    {
+      "what": "a raced targeted create on Dev (the race's wall time with targeting against without)",
+      "why": "Development serves main, and the race (flags.browser_exit_race, #4106) and targeting are both on this branch only; the per-candidate request was measured through a real Dev exit instead (above), and the race's budget (EXIT_RACE_BUDGET_MS 4000) bounds both."
     }
   ]
 }
