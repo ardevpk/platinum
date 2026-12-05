@@ -1346,6 +1346,44 @@ export interface RegionInfo {
   gpuAvailable?: boolean;
 }
 
+/** A browser lifecycle event name; also the webhook event name. */
+export type BrowserEventType = 'browser.created' | 'browser.ready' | 'browser.failed' | 'browser.paused' | 'browser.resumed' | 'browser.deleted';
+
+/** One browser lifecycle event. A `browser.*` webhook delivery carries the same object as its `data`. */
+export interface BrowserEvent {
+  /** bev_… The same id in the list and in the webhook delivery: dedupe on it. */
+  id: string;
+  type: BrowserEventType;
+  browser_id: string;
+  org_id: string;
+  /** The browser's status when the event was recorded. */
+  status: BrowserStatus;
+  sandbox_id: string | null;
+  region: string | null;
+  /** 1, 2, 3… per browser. Deliveries can arrive out of order: sort by seq. A gap means a missed event. */
+  seq: number;
+  occurred_at: string;
+  /** Why the browser failed (`browser.failed` only). */
+  reason?: string;
+}
+
+/** One page of events, oldest first. */
+export interface BrowserEventPage { rows: BrowserEvent[]; has_more: boolean; next_cursor: string | null; retention_days: number }
+
+export interface BrowserEventListOptions {
+  /** 1..200, default 50. */
+  limit?: number;
+  /** `next_cursor` from the previous page. */
+  cursor?: string;
+  /** Only events at or after this time (never older than 7 days). */
+  since?: string | Date;
+}
+
+function browserEventQuery(opts?: BrowserEventListOptions): Record<string, string | number | undefined> {
+  const since = opts?.since instanceof Date ? opts.since.toISOString() : opts?.since;
+  return { limit: opts?.limit, cursor: opts?.cursor, since };
+}
+
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
 import {
@@ -1797,6 +1835,12 @@ export class Platinum {
       this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
     get: async (id: string): Promise<Browser> =>
       this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** GET /v1/browsers/:id/events — this browser's lifecycle events of the last 7 days, oldest first. */
+    events: async (id: string, opts?: BrowserEventListOptions): Promise<BrowserEventPage> =>
+      this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/events`, undefined, { query: browserEventQuery(opts) }),
+    /** GET /v1/browsers/events — every browser's lifecycle events of the last 7 days, oldest first. */
+    allEvents: async (opts?: BrowserEventListOptions): Promise<BrowserEventPage> =>
+      this.request('GET', '/v1/browsers/events', undefined, { query: browserEventQuery(opts) }),
     /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
     pause: async (id: string): Promise<Browser> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),

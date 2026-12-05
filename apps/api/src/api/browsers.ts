@@ -9,6 +9,7 @@ import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
+import { browserEventsRoute } from './browserEvents';
 import { browsersEnabled } from '../config';
 import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
@@ -184,6 +185,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable },
     });
   })
+
+  // GET /events and GET /:id/events (api/browserEvents.ts): before GET /:id, so /events is no browser id.
+  .route('/', browserEventsRoute)
 
   // Operator path for the pinned global template (the headful one with
   // {"headful": true}): admins only, and the templates route it drives refuses

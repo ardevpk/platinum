@@ -1,7 +1,7 @@
 ---
 icon: Sliders
 title: Manage browsers
-description: List, tag, pause, resume and delete browsers, mint fresh CDP URLs, and share a live view.
+description: List, tag, pause, resume and delete browsers, mint fresh CDP URLs, share a live view, and follow browser events.
 ---
 
 A browser runs until you pause or delete it. This page shows how to find your browsers, pause them when idle, hand out CDP URLs and live links, and delete them. To create one, see [Browsers](browsers.md).
@@ -372,6 +372,46 @@ pt browser rm brw_01...
 ```curl
 curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
+
+## Follow browser events
+
+A browser records an event each time the browsers API changes its state. Read the events, or receive them as [webhooks](webhooks.md#order-browser-events).
+
+| Event | When | `status` |
+| --- | --- | --- |
+| `browser.created` | The create has made the browser's sandbox. | `starting` |
+| `browser.ready` | Chromium answers, and the create returns. | `running` |
+| `browser.failed` | The create failed. A create not ready within 10 minutes fails, and so does one that stopped (in a deploy, say) and is still not ready after 15 minutes. `reason` says why. | `failed` |
+| `browser.paused` | `pause` returned. | `paused`, or `pausing` while the stop finishes |
+| `browser.resumed` | `resume` returned, and Chromium answers again. | `running` |
+| `browser.deleted` | `delete` deleted the browser, or its sandbox was deleted through the sandbox API about 10 minutes earlier. A repeated `delete` adds no event. | `deleted` |
+
+Each event is `{ id, type, browser_id, org_id, status, sandbox_id, region, seq, occurred_at }`. A `browser.failed` event adds `reason`. `status` is the browser's status when the event was recorded.
+
+`seq` counts 1, 2, 3 for each browser. Sort a browser's events by `seq`. A gap in `seq` means you missed an event.
+
+A create refused before its sandbox exists records no event. The create call returns the error instead.
+
+```ts
+// GET /v1/browsers/{id}/events and GET /v1/browsers/events (see the curl tab).
+```
+```python
+# GET /v1/browsers/{id}/events and GET /v1/browsers/events (see the curl tab).
+```
+```bash
+pt api /v1/browsers/brw_01.../events
+pt api /v1/browsers/events --query "since=2026-12-01T00:00:00Z&limit=100"
+```
+```curl
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID/events" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/browsers/events?since=2026-12-01T00:00:00Z&limit=100" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The list holds the last 7 days, oldest first. A page holds 1 to 200 events, default 50. Pass `next_cursor` back as `cursor` for the next page. `next_cursor` is `null` on the last page. `since` starts the list at that time.
+
+The list of every browser's events leaves out the last 5 seconds. An event can be stored a moment after a later one, and the delay lets it show first. To follow the list, read again with `since` set to the last `occurred_at` you saw, and dedupe on `id`. One browser's list shows each event at once.
+
+An idle pause, a resume on connect, and a Chromium restart send no browser event. The browser's sandbox sends `sandbox.state_updated` for the first two.
 
 ## Errors
 

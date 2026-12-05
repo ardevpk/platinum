@@ -5097,6 +5097,10 @@ export { runnerTestTokens, runnerTestUploads, runnerTestCases, runnerTestResults
 export { runnerIncidents, runnerIncidentUpdates } from '../runners/ops/schema';
 export { runnerCacheEntries, runnerCacheRepoStats, runnerCachePolicies, runnerCacheSweeps } from '../runners/sharedcache/schema';
 
+// Browser lifecycle events (browsers/events.ts). Its own file beside browsers/schema.ts; the
+// re-export is what makes drizzle-kit and the migrator see the table.
+export { browserEvents } from '../browsers/eventSchema';
+
 // Volume caches (/v1/caches). Same self-contained shape; the re-export is what
 // makes drizzle-kit and the migrator see the table.
 export { volumeCacheEntries } from '../volcache/schema';

@@ -91,7 +91,7 @@ import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
-import { startBrowserOrphanReaper, startBrowserTemplateKeeper } from './browsers/service';
+import { startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -3579,6 +3579,7 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
+startBrowserStaleStartSweep(() => regionLeader.isLeader());
 // Every browser kind's current template (browsers/service.ts): built at boot and checked every
 // 10 minutes while Browsers are on, so no create waits for a build. The home region's leader
 // only: the template catalogue is global, and a build stamps its host's region on the row,

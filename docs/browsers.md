@@ -292,7 +292,7 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `browser_init_failed` | 502 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
-| `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. |
+| `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. From `create`: the browser started, but its CDP URL could not be issued. The browser is kept. Retry with the same `Idempotency-Key`, or [mint a CDP URL](browsers-manage.md#mint-a-fresh-cdp-url) for the id in the message. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).

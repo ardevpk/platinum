@@ -686,6 +686,22 @@ class _AsyncBrowsers:
         """Deletes the profile permanently."""
         return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
 
+    async def events(self, browser_id: str, limit: Optional[int] = None, cursor: Optional[str] = None,
+                     since: Any = None) -> dict[str, Any]:
+        """This browser's lifecycle events of the last 7 days, oldest first:
+        ``{"rows", "has_more", "next_cursor", "retention_days"}``. Pass ``next_cursor`` back as
+        ``cursor``. ``since`` (ISO 8601 string or datetime) starts from that time."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/events",
+            query={"limit": limit, "cursor": cursor, "since": since.isoformat() if hasattr(since, "isoformat") else since}))
+
+    async def all_events(self, limit: Optional[int] = None, cursor: Optional[str] = None,
+                         since: Any = None) -> dict[str, Any]:
+        """Every browser's lifecycle events of the last 7 days, oldest first. Same page shape as ``events``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/events",
+            query={"limit": limit, "cursor": cursor, "since": since.isoformat() if hasattr(since, "isoformat") else since}))
+
     async def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
                 rotate: Optional[bool] = None) -> dict[str, Any]:
         """Mint a CDP URL (a credential). Works while paused; connecting then wakes the browser."""
