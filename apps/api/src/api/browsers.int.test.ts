@@ -41,6 +41,20 @@ let probes = 0;
 let listening = true;
 let switchesSeen = true;   // whether the running Chromium carries a quick managed proxy's switches
 let listens = 0;
+// Each listening check's script (image.ts proxyListeningCmd), and a gate every proxy probe waits on.
+const listenCmds: string[] = [];
+let probeGate: Promise<void> | null = null;
+// The exit hold's files in each guest (image.ts EXIT_HOLD_FILE, EXIT_RELEASED_FILE, EXIT_REFUSED_FILE),
+// and how many release execs to fail before one lands.
+type ExitFiles = { hold: boolean; released: boolean; refused: string | null };
+const guestFiles = new Map<string, ExitFiles>();
+const filesOf = (sid: string): ExitFiles => { let f = guestFiles.get(sid); if (!f) { f = { hold: false, released: false, refused: null }; guestFiles.set(sid, f); } return f; };
+let releaseFailures = 0;
+// How many sandbox DELETEs to refuse (500) before one lands.
+let deleteFailures = 0;
+// Guests whose exit-state query does not answer, and a hook run when one is asked (a race to stage).
+const silentGuests = new Set<string>();
+let onExitState: ((sid: string) => Promise<void>) | null = null;
 // The template builds the browsers module started, with the templates route each
 // went to: each lands a `building` row of its name, as the real route does.
 const builds: { route: string; body: any; id: string }[] = [];
@@ -70,6 +84,7 @@ mock.module('../compat/core/dispatch', () => ({
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
+      if (deleteFailures > 0) { deleteFailures--; return { status: 500, body: { error: 'host unreachable', code: 'internal_error' } }; }
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
     }
@@ -106,6 +121,7 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes('fwd.js probe')) {
       const url = /'([^']+)'$/.exec(cmd[2])?.[1];
       guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd, path: url });
+      if (probeGate) await probeGate;
       const answer = url === GEO_LOOKUP_URL ? proxyAnswer : exitCheckAnswer;
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
     }
@@ -114,8 +130,29 @@ mock.module('../invmAgent', () => ({
       guestCalls.push({ op: 'solver-prove', sandboxId, argv: cmd });
       return { ok: true, exit_code: solverLoads ? 0 : 4, stdout: '' };
     }
+    // The exit hold after an early answer (image.ts exitReleaseCmd, exitRefuseCmd, exitStateCmd).
+    if (cmd[0] === 'sh' && /exit-(hold|released|refused)/.test(cmd[2] ?? '') && !cmd[2]?.includes('/proc/net/tcp')) {
+      const f = filesOf(sandboxId);
+      if (cmd[2].startsWith('rm -f ')) {
+        guestCalls.push({ op: 'drop', sandboxId, argv: cmd });
+        if (releaseFailures > 0) { releaseFailures--; return { ok: true, exit_code: 1, stdout: '' }; }
+        f.hold = false;
+        return { ok: true, exit_code: 0, stdout: '' };
+      }
+      if (cmd[2].startsWith('[ ! -e')) {
+        guestCalls.push({ op: 'release', sandboxId, argv: cmd });
+        if (releaseFailures > 0) { releaseFailures--; return { ok: true, exit_code: 1, stdout: '' }; }
+        if (f.hold) { f.hold = false; f.released = true; }
+        return { ok: true, exit_code: 0, stdout: '' };
+      }
+      if (cmd[2].includes('exit-refused.new')) { guestCalls.push({ op: 'refuse', sandboxId, argv: cmd }); f.refused = cmd[4]; return { ok: true, exit_code: 0, stdout: '' }; }
+      guestCalls.push({ op: 'exit-state', sandboxId, argv: cmd });
+      if (silentGuests.has(sandboxId)) throw new Error('guest did not answer');
+      if (onExitState) await onExitState(sandboxId);
+      return { ok: true, exit_code: 0, stdout: `${f.refused ? 'refused' : f.hold ? 'held' : f.released ? 'released' : 'none'}\n` };
+    }
     // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
-    if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '') && !cmd[2]?.includes('/proc/net/tcp')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
       guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
       return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
@@ -128,9 +165,13 @@ mock.module('../invmAgent', () => ({
     // A restored create's check that the CDP proxy listens (image.ts proxyListeningCmd).
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) {
       listens++;
+      listenCmds.push(cmd[2]);
+      if (cmd[2].includes('exit-hold.new')) guestFiles.set(sandboxId, { hold: true, released: false, refused: null });
       return { ok: true, exit_code: listening ? 0 : 1, stdout: '' };
     }
     probes++;
+    // The CDP probe goes through the guest's CDP proxy, which holds every client while the hold is in.
+    if (guestFiles.get(sandboxId)?.hold) return { ok: true, exit_code: 1, stdout: '' };
     return cdpUp
       ? { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }
       : { ok: true, exit_code: 1, stdout: '' };
@@ -153,6 +194,8 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
+const { EARLY_CHECK, STRANDED, drainBrowserFinishes, reapStrandedStarts, resetStrandedLeft, retryStrandedCleanups } = await import('../browsers/service');
+const { flushAudit } = await import('../audit');
 const { GEO_LOOKUP_URL, EXIT_CHECK_URL } = await import('../browsers/proxy');
 const { K, loadConfig, setConfig } = await import('../config');
 
@@ -333,6 +376,408 @@ dbTest('a restored browser with a managed proxy is handed out without waiting fo
     exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
   }
 }, 20_000);
+
+// The exit hold in a guest after the answer (image.ts exitReleaseCmd, exitRefuseCmd).
+const holdReleased = (sid: string) => guestFiles.get(sid)?.released === true && guestFiles.get(sid)?.hold === false;
+const holdRefused = (sid: string) => guestFiles.get(sid)?.refused ?? null;
+// Dropped (a hold never confirmed): gone, and never recorded as a release.
+const holdDropped = (sid: string) => guestFiles.get(sid)?.hold === false && guestFiles.get(sid)?.released === false;
+const eventually = async (f: () => boolean | Promise<boolean>, ms = 5000) => { for (const end = Date.now() + ms; Date.now() < end;) { if (await f()) return true; await Bun.sleep(20); } return f(); };
+
+dbTest('browsers.answer_at_restore: a restored managed create answers before its exit check, its CDP held until the check releases it; a dead exit refuses the held clients and fails the browser', async () => {
+  await setFlag(true);
+  await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, true, 'browsers.int.test'); await loadConfig();
+  bootState = 'running';
+  let open = () => {};
+  try {
+    via = 'restore'; cdpUp = false; listening = true; guestCalls.length = 0; listenCmds.length = 0;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"DE","timezone":"Europe/Berlin"}}';
+    probeGate = new Promise((r) => { open = r; });
+    // The lookup is held open: a create that waits for its exit check does not answer in 5 s.
+    const pending = call(orgA, 'POST', '/v1/browsers', { name: 'early', proxy: { type: 'managed', country: 'de' } });
+    const early = await Promise.race([pending, Bun.sleep(5000).then(() => null)]);
+    if (!early) { open(); await pending.then((x) => call(orgA, 'DELETE', `/v1/browsers/${x.body.id}`)).catch(() => {}); }
+    expect(early).not.toBeNull();
+    const r = early!;
+    expect(r.status).toBe(201);
+    // Answered while the exit lookup is still out: starting, a CDP URL, no exit yet.
+    expect(r.body.status).toBe('starting');
+    expect(r.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
+    expect(r.body.proxy.exit_ip).toBeNull();
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+    // The hold went in with the one listening check, before the answer, and is still in.
+    expect(listenCmds.length).toBe(1);
+    expect(listenCmds[0]).toContain(': >/var/lib/pt-browser-launch/exit-hold.new');
+    expect(listenCmds[0].indexOf('exit-hold')).toBeLessThan(listenCmds[0].indexOf('/proc/net/tcp'));
+    const sid = r.body.sandbox_id;
+    expect(holdReleased(sid)).toBe(false);
+    // The lookup answers: Chromium's switches are checked, the hold is released, the browser is ready.
+    open();
+    expect(await eventually(() => holdReleased(sid))).toBe(true);
+    const order = guestCalls.filter((g) => g.sandboxId === sid).map((g) => g.op);
+    expect(order.slice(-3)).toStrictEqual(['proxy-probe', 'switch-check', 'release']);
+    cdpUp = true;
+    const got = await call(orgA, 'GET', `/v1/browsers/${r.body.id}`);
+    expect(got.body.status).toBe('running');
+    expect(got.body.proxy.exit_ip).toBe('198.51.100.21');
+    expect(got.body.started_in_ms).toBeGreaterThanOrEqual(0);
+    cdpUp = false;
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+
+    // A dead exit: the create has answered, so the held clients are refused with the check's code,
+    // and the browser fails and loses its sandbox, as a failed create does.
+    guestCalls.length = 0;
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    probeGate = new Promise((r) => { open = r; });
+    const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'early-dead', proxy: { type: 'managed', country: 'de' } });
+    expect([dead.status, dead.body.status]).toEqual([201, 'starting']);
+    open(); probeGate = null;
+    const deadSid = dead.body.sandbox_id;
+    expect(await eventually(() => holdRefused(deadSid) === 'proxy_exit_unreachable')).toBe(true);
+    expect(holdReleased(deadSid)).toBe(false);
+    expect(await eventually(async () => (await pg`SELECT state FROM sandboxes WHERE id = ${deadSid}`)[0]?.state === 'deleted')).toBe(true);
+    const failed = await call(orgA, 'GET', `/v1/browsers/${dead.body.id}`);
+    expect(failed.body.status).toBe('failed');
+    expect(failed.body.last_error).toContain('residential exit carries no connection');
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead'`;
+
+    // A check that fails before the answer is built: the create's own error, with the check's code.
+    guestCalls.length = 0;
+    const deadFast = await call(orgA, 'POST', '/v1/browsers', { name: 'early-dead-fast', proxy: { type: 'managed', country: 'de' } });
+    if (deadFast.status === 201) {
+      // The answer won the race: the check fails after it, as above.
+      expect(await eventually(() => holdRefused(deadFast.body.sandbox_id) === 'proxy_exit_unreachable')).toBe(true);
+    } else {
+      expect([deadFast.status, deadFast.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    }
+    await eventually(async () => (await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead-fast' AND failed_at IS NOT NULL`)[0].n === 1);
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead-fast'`;
+
+    // A proxy that does not listen in time: the hold asked for is let go and the create checks its
+    // exit before it answers, as with the flag off.
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.22","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    listening = false; cdpUp = true; guestCalls.length = 0;
+    const slow = await call(orgA, 'POST', '/v1/browsers', { name: 'early-slow', proxy: { type: 'managed', country: 'de' } });
+    expect([slow.status, slow.body.status, slow.body.proxy.exit_ip]).toEqual([201, 'running', '198.51.100.22']);
+    expect(holdDropped(slow.body.sandbox_id)).toBe(true);
+    await call(orgA, 'DELETE', `/v1/browsers/${slow.body.id}`);
+
+    // Off: the create waits for its check and holds nothing.
+    await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
+    listening = true; cdpUp = false; listenCmds.length = 0; guestCalls.length = 0;
+    const off = await call(orgA, 'POST', '/v1/browsers', { name: 'early-off', proxy: { type: 'managed', country: 'de' } });
+    expect([off.status, off.body.status, off.body.proxy.exit_ip]).toEqual([201, 'running', '198.51.100.22']);
+    expect(listenCmds[0]).not.toContain('exit-hold');
+    expect(guestCalls.some((g) => ['release', 'refuse', 'exit-state'].includes(g.op))).toBe(false);
+    await call(orgA, 'DELETE', `/v1/browsers/${off.body.id}`);
+  } finally {
+    open(); probeGate = null;
+    via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
+    // Never another test's "failed browser", whatever this one stopped at.
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name LIKE 'early%'`;
+  }
+}, 30_000);
+
+// Turned on for one test, with the restored managed path and fresh guest state; off after.
+async function earlyOn() {
+  await setFlag(true);
+  await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, true, 'browsers.int.test'); await loadConfig();
+  bootState = 'running'; via = 'restore'; cdpUp = false; listening = true; switchesSeen = true;
+  guestCalls.length = 0; listenCmds.length = 0; releaseFailures = 0;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.31","country":"DE","timezone":"Europe/Berlin"}}';
+  exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+}
+async function earlyOff() {
+  probeGate = null; releaseFailures = 0; deleteFailures = 0; EARLY_CHECK.capMs = 25_000;
+  STRANDED.batch = 50; STRANDED.cleanupTries = 5; resetStrandedLeft();
+  via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
+  await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name LIKE 'hard-%'`;
+}
+const managedDe = (name: string) => call(orgA, 'POST', '/v1/browsers', { name, proxy: { type: 'managed', country: 'de' } });
+const failedRow = async (id: string) => (await pg`SELECT failed_at, ready_at FROM browsers WHERE id = ${id}`)[0];
+
+dbTest('answer_at_restore: a shutdown waits for a check still running after its answer', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    probeGate = new Promise((r) => { open = r; });
+    const r = await managedDe('hard-drain');
+    expect([r.status, r.body.status]).toEqual([201, 'starting']);
+    const drained = drainBrowserFinishes(10_000).then((left) => ({ left }));
+    expect(await Promise.race([drained, Bun.sleep(300).then(() => 'still waiting')])).toBe('still waiting');
+    open();
+    expect(await drained).toEqual({ left: 0 });
+    expect(holdReleased(r.body.sandbox_id)).toBe(true);
+  } finally { open(); await earlyOff(); }
+}, 30_000);
+
+dbTest('answer_at_restore: the check after the answer is capped below the clients\' hold, and refuses them with proxy_exit_unreachable', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    EARLY_CHECK.capMs = 300;
+    probeGate = new Promise((r) => { open = r; });
+    const t0 = Date.now();
+    const r = await managedDe('hard-cap');
+    expect([r.status, r.body.status]).toEqual([201, 'starting']);
+    expect(await eventually(() => holdRefused(r.body.sandbox_id) === 'proxy_exit_unreachable', 3000)).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(await eventually(async () => !!(await failedRow(r.body.id))?.failed_at, 3000)).toBe(true);
+    expect(holdReleased(r.body.sandbox_id)).toBe(false);
+  } finally { open(); await earlyOff(); }
+}, 30_000);
+
+dbTest('answer_at_restore: once the check passed, a release exec that fails is retried, never a failed browser', async () => {
+  await earlyOn();
+  try {
+    releaseFailures = 2;
+    const r = await managedDe('hard-release');
+    expect(r.status).toBe(201);
+    expect(await eventually(() => holdReleased(r.body.sandbox_id), 8000)).toBe(true);
+    expect(guestCalls.filter((g) => g.sandboxId === r.body.sandbox_id && g.op === 'release').length).toBe(3);
+    expect(await eventually(async () => !!(await failedRow(r.body.id))?.ready_at, 3000)).toBe(true);
+    expect((await failedRow(r.body.id)).failed_at).toBeNull();
+  } finally { await earlyOff(); }
+}, 30_000);
+
+dbTest('answer_at_restore: a proxy that does not listen in time: the hold is dropped (never recorded as released) before anything probes through it, even when the first drop fails', async () => {
+  await earlyOn();
+  try {
+    listening = false; cdpUp = true; releaseFailures = 1;
+    const r = await managedDe('hard-fallback');
+    expect([r.status, r.body.status, r.body.proxy.exit_ip]).toEqual([201, 'running', '198.51.100.31']);
+    const sid = r.body.sandbox_id;
+    expect(holdDropped(sid)).toBe(true);
+    // Two drops (the first failed), and no release.
+    const ops = guestCalls.filter((g) => g.sandboxId === sid).map((g) => g.op);
+    expect(ops.filter((o) => o === 'drop').length).toBe(2);
+    expect(ops).not.toContain('release');
+    // Had its control plane died before the ready mark, the reaper would not take it for a passed check.
+    await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '6 minutes' WHERE id = ${r.body.id}`;
+    const out = await reapStrandedStarts();
+    expect(out.ready).not.toContain(r.body.id);
+    expect(out.failed).toContain(r.body.id);
+  } finally { await earlyOff(); }
+}, 30_000);
+
+dbTest('answer_at_restore: the before-answer and after-answer paths make the same exit-step calls', async () => {
+  const exitOps = (sid: string) => guestCalls.filter((g) => g.sandboxId === sid && ['proxy-probe', 'switch-check', 'write', 'delete'].includes(g.op))
+    .map((g) => `${g.op}:${g.path ?? ''}`);
+  await earlyOn();
+  try {
+    const on = await managedDe('hard-same-on');
+    expect(await eventually(() => holdReleased(on.body.sandbox_id))).toBe(true);
+    await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
+    const off = await managedDe('hard-same-off');
+    expect(off.body.status).toBe('running');
+    expect(exitOps(on.body.sandbox_id).length).toBeGreaterThan(0);
+    expect(exitOps(on.body.sandbox_id)).toStrictEqual(exitOps(off.body.sandbox_id));
+    // And with a dead exit, the same calls before failing.
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    const offDead = await managedDe('hard-same-off-dead');
+    expect([offDead.status, offDead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    const offSid = (await pg`SELECT sandbox_id FROM browsers WHERE org_id = ${orgA} AND name = 'hard-same-off-dead'`)[0].sandbox_id;
+    await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, true, 'browsers.int.test'); await loadConfig();
+    let open = () => {};
+    probeGate = new Promise((r) => { open = r; });
+    const onDead = await managedDe('hard-same-on-dead');
+    open(); probeGate = null;
+    expect(await eventually(() => holdRefused(onDead.body.sandbox_id) === 'proxy_exit_unreachable')).toBe(true);
+    expect(exitOps(onDead.body.sandbox_id)).toStrictEqual(exitOps(offSid));
+  } finally { await earlyOff(); }
+}, 30_000);
+
+dbTest('answer_at_restore: a CDP URL is minted for a starting browser only while its guest holds clients', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    probeGate = new Promise((r) => { open = r; });
+    const r = await managedDe('hard-mint');
+    expect(r.body.status).toBe('starting');
+    const minted = await call(orgA, 'POST', `/v1/browsers/${r.body.id}/cdp-url`, {});
+    expect(minted.status).toBe(200);
+    expect(minted.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
+    // The same starting browser without a hold in its guest (a create still on its way): refused.
+    filesOf(r.body.sandbox_id).hold = false;
+    const refused = await call(orgA, 'POST', `/v1/browsers/${r.body.id}/cdp-url`, {});
+    expect([refused.status, refused.body.code]).toEqual([409, 'browser_not_running']);
+    filesOf(r.body.sandbox_id).hold = true;
+  } finally { open(); await earlyOff(); }
+}, 30_000);
+
+dbTest('answer_at_restore: a late failure is audited as a failed browser.create', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    probeGate = new Promise((r) => { open = r; });
+    const r = await managedDe('hard-audit');
+    expect(r.status).toBe(201);
+    open(); probeGate = null;
+    expect(await eventually(() => holdRefused(r.body.sandbox_id) === 'proxy_exit_unreachable')).toBe(true);
+    expect(await eventually(async () => {
+      await flushAudit();
+      const rows = await pg`SELECT status, metadata FROM audit_events WHERE org_id = ${orgA} AND resource_id = ${r.body.id} AND action = 'browser.create'`;
+      return rows.some((x: any) => x.status === 'error' && x.metadata?.code === 'proxy_exit_unreachable');
+    })).toBe(true);
+  } finally { open(); await earlyOff(); }
+}, 30_000);
+
+dbTest('stranded starts: released or checked-but-held is made ready, unchecked held or never held is failed and deleted, a silent guest and a fresh start are left, a race is lost safely', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    // Released, then the control plane died before its ready mark.
+    const released = await managedDe('hard-strand-released');
+    expect(await eventually(() => holdReleased(released.body.sandbox_id))).toBe(true);
+    await eventually(async () => !!(await failedRow(released.body.id))?.ready_at);
+    // Checked (its exit recorded), but every release failed: still held.
+    releaseFailures = 3;
+    const checked = await managedDe('hard-strand-checked');
+    expect(await eventually(() => guestCalls.filter((g) => g.sandboxId === checked.body.sandbox_id && g.op === 'release').length === 3, 8000)).toBe(true);
+    expect(filesOf(checked.body.sandbox_id).hold).toBe(true);
+    // Held: the control plane died during the check (no exit recorded).
+    probeGate = new Promise((r) => { open = r; });
+    const held = await managedDe('hard-strand-held');
+    const silent = await managedDe('hard-strand-silent');
+    const raced = await managedDe('hard-strand-raced');
+    const fresh = await managedDe('hard-strand-fresh');
+    // Never held (a create without the flag that died before its ready mark).
+    await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
+    probeGate = null;
+    const plain = await managedDe('hard-strand-plain');
+    expect(plain.body.status).toBe('running');
+    const strand = [released, checked, held, silent, raced, plain];
+    for (const b of strand) await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '6 minutes' WHERE id = ${b.body.id}`;
+    expect((await pg`SELECT proxy->>'exit_ip' AS ip FROM browsers WHERE id = ${checked.body.id}`)[0].ip).toBe('198.51.100.31');
+    expect((await pg`SELECT proxy->>'exit_ip' AS ip FROM browsers WHERE id = ${held.body.id}`)[0].ip).toBeNull();
+    silentGuests.add(silent.body.sandbox_id);
+    // The raced one becomes ready while the reaper reads its guest.
+    onExitState = async (sid) => { if (sid === raced.body.sandbox_id) await pg`UPDATE browsers SET ready_at = now() WHERE id = ${raced.body.id}`; };
+    await flushAudit();
+    const out = await reapStrandedStarts();
+    expect(out.ready.sort()).toEqual([released.body.id, checked.body.id].sort());
+    expect(out.failed.sort()).toEqual([held.body.id, plain.body.id].sort());
+    expect(out.skipped).toEqual([silent.body.id]);
+    expect(holdReleased(checked.body.sandbox_id)).toBe(true);
+    for (const b of [released, checked, raced]) {
+      expect((await failedRow(b.body.id)).ready_at).not.toBeNull();
+      expect((await failedRow(b.body.id)).failed_at).toBeNull();
+      expect((await pg`SELECT state FROM sandboxes WHERE id = ${b.body.sandbox_id}`)[0].state).toBe('running');
+    }
+    for (const b of [held, plain]) {
+      expect((await failedRow(b.body.id)).failed_at).not.toBeNull();
+      expect((await pg`SELECT state FROM sandboxes WHERE id = ${b.body.sandbox_id}`)[0].state).toBe('deleted');
+    }
+    for (const b of [silent, fresh]) {
+      expect((await failedRow(b.body.id)).failed_at).toBeNull();
+      expect((await pg`SELECT state FROM sandboxes WHERE id = ${b.body.sandbox_id}`)[0].state).toBe('running');
+    }
+    // Audited only what it failed.
+    await flushAudit();
+    const ids = strand.map((b) => b.body.id);
+    const audited = (await pg`SELECT resource_id FROM audit_events WHERE org_id = ${orgA} AND action = 'browser.create'
+      AND status = 'error' AND metadata->>'stranded_start' = 'true' AND resource_id = ANY(${ids})`).map((x: any) => x.resource_id).sort();
+    expect(audited).toEqual([held.body.id, plain.body.id].sort());
+  } finally { open(); silentGuests.clear(); onExitState = null; await earlyOff(); }
+}, 40_000);
+
+const sbxState = async (sid: string) => (await pg`SELECT state FROM sandboxes WHERE id = ${sid}`)[0].state;
+const deletesOf = (sid: string) => calls.filter((c) => c.method === 'DELETE' && c.path === `/${sid}`).length;
+const stranded = async (b: { body: any }, minutesAgo: number) =>
+  pg`UPDATE browsers SET ready_at = NULL, created_at = now() - make_interval(mins => ${minutesAgo}) WHERE id = ${b.body.id}`;
+
+dbTest('stranded starts: oldest first, and one left for later does not take the batch from the ones behind it', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    STRANDED.batch = 1;
+    probeGate = new Promise((r) => { open = r; });
+    const older = await managedDe('hard-starve-silent');
+    const newer = await managedDe('hard-starve-held');
+    await stranded(older, 8); await stranded(newer, 6);
+    silentGuests.add(older.body.sandbox_id);
+    const first = await reapStrandedStarts();
+    expect(first).toEqual({ ready: [], failed: [], skipped: [older.body.id] });
+    const second = await reapStrandedStarts();
+    expect(second.failed).toEqual([newer.body.id]);
+    expect(await sbxState(newer.body.sandbox_id)).toBe('deleted');
+    expect(await sbxState(older.body.sandbox_id)).toBe('running');
+  } finally { open(); silentGuests.clear(); await earlyOff(); }
+}, 30_000);
+
+dbTest('a cleanup that did not land is retried on the next pass and audited once', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    // The stranded-start reaper fails a browser; its first delete is refused.
+    probeGate = new Promise((r) => { open = r; });
+    const reaped = await managedDe('hard-retry-reaped');
+    await stranded(reaped, 6);
+    deleteFailures = 1;
+    expect((await reapStrandedStarts()).failed).toEqual([reaped.body.id]);
+    expect(await sbxState(reaped.body.sandbox_id)).toBe('running');
+    // Its own create's check (held open above) finishes before the next case starts.
+    open(); probeGate = null;
+    expect(await drainBrowserFinishes(5000)).toBe(0);
+    // An early answer whose check fails; its delete is refused too.
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    probeGate = new Promise((r) => { open = r; });
+    const late = await managedDe('hard-retry-late');
+    deleteFailures = 1;
+    open(); probeGate = null;
+    expect(await eventually(async () => !!(await failedRow(late.body.id))?.failed_at)).toBe(true);
+    expect(await eventually(() => deleteFailures === 0)).toBe(true);
+    expect(await sbxState(late.body.sandbox_id)).toBe('running');
+    // The next pass deletes both, and says so once each.
+    const r = await retryStrandedCleanups();
+    expect(r.cleaned.sort()).toEqual([reaped.body.id, late.body.id].sort());
+    expect([await sbxState(reaped.body.sandbox_id), await sbxState(late.body.sandbox_id)]).toEqual(['deleted', 'deleted']);
+    expect(await retryStrandedCleanups()).toEqual({ cleaned: [], gaveUp: [] });
+    await flushAudit();
+    const audits = await pg`SELECT resource_id, status FROM audit_events WHERE org_id = ${orgA} AND action = 'browser.delete'
+      AND metadata->>'cleanup_retry' = 'true' AND resource_id = ANY(${[reaped.body.id, late.body.id]})`;
+    expect(audits.map((a: any) => `${a.resource_id}:${a.status}`).sort())
+      .toEqual([reaped.body.id, late.body.id].map((id) => `${id}:ok`).sort());
+  } finally { open(); await earlyOff(); }
+}, 30_000);
+
+dbTest('a cleanup that never lands stops after its tries and audits that it gave up, once', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    STRANDED.cleanupTries = 3;
+    probeGate = new Promise((r) => { open = r; });
+    const never = await managedDe('hard-giveup');
+    await stranded(never, 6);
+    const sid = never.body.sandbox_id;
+    deleteFailures = 1000;
+    expect((await reapStrandedStarts()).failed).toEqual([never.body.id]);
+    expect(deletesOf(sid)).toBe(1);
+    const r1 = await retryStrandedCleanups();
+    const r2 = await retryStrandedCleanups();
+    const r3 = await retryStrandedCleanups();
+    expect([r1.gaveUp, r2.gaveUp, r3.gaveUp]).toEqual([[], [never.body.id], []]);
+    // 1 by the reaper + 2 retries = cleanupTries, then no more.
+    expect(deletesOf(sid)).toBe(3);
+    expect(await sbxState(sid)).toBe('running');
+    await flushAudit();
+    const audits = await pg`SELECT status FROM audit_events WHERE org_id = ${orgA} AND action = 'browser.delete'
+      AND metadata->>'cleanup_retry' = 'true' AND resource_id = ${never.body.id}`;
+    expect(audits.map((a: any) => a.status)).toEqual(['error']);
+  } finally {
+    open(); deleteFailures = 0;
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id IN (SELECT sandbox_id FROM browsers WHERE org_id = ${orgA} AND name = 'hard-giveup')`;
+    await earlyOff();
+  }
+}, 30_000);
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);

@@ -121,6 +121,12 @@
 // tab made after the restore (every page of the image is closed), and a check, in that tab, that
 // Chromium follows the timezone the supervisor set (/etc/localtime). Clients wait until it is done;
 // a tab that reads another zone closes Chromium, which the supervisor starts again with TZ set.
+// The exit hold (browsers.answer_at_restore, browsers/service.ts): a create with a managed proxy
+// may answer before its exit check. It then puts EXIT_HOLD_FILE in place before it answers, and
+// every upgrade waits (before any of the waits above) until the file is gone: the check passed.
+// A failed check writes EXIT_REFUSED_FILE (its error code) instead: every held and later upgrade
+// answers 502 naming it. Still held after EXIT_HOLD_WAIT_MS (under the edge's 35 s idle limit):
+// 504. So no client reaches a browser whose exit is unchecked, or one about to be deleted.
 
 'use strict';
 const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
@@ -144,6 +150,15 @@ const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || req
   || (LIVE && liveOpts().PT_BROWSER_CONSOLE_EVENTS === '1');
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
+const EXIT_HOLD_FILE = process.env.PT_EXIT_HOLD_FILE || '/var/lib/pt-browser-launch/exit-hold';
+const EXIT_REFUSED_FILE = process.env.PT_EXIT_REFUSED_FILE || '/var/lib/pt-browser-launch/exit-refused';
+const EXIT_HOLD_WAIT_MS = Number(process.env.PT_EXIT_HOLD_WAIT_MS || 30000);
+const EXIT_HOLD_POLL_MS = 20;
+/** The refused exit check's code (a-z, 0-9, _), or null while there is none. */
+const exitRefused = () => {
+  try { return require('fs').readFileSync(EXIT_REFUSED_FILE, 'utf8').replace(/[^a-z0-9_]/g, '').slice(0, 64) || 'browser_init_failed'; }
+  catch { return null; }
+};
 const KEEP_PAGE_MS = 1000;
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
 
@@ -938,11 +953,18 @@ function cdpFilter() {
 const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
 /** Clients connected now (part 6: the downloads behavior is set again only once none is left). */
 let clients = 0;
+/** A refusal that names why: the code as a header and as the body. */
+const refuseWith = (s, status, code) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nX-PT-Browser-Error: ' + code
+  + '\r\nContent-Type: text/plain\r\nContent-Length: ' + Buffer.byteLength(code) + '\r\n\r\n' + code);
 const srv = http.createServer((q, r) => { r.writeHead(404, { 'content-length': 0 }).end(); });
 srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
   if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
+  for (const end = Date.now() + EXIT_HOLD_WAIT_MS; fs.existsSync(EXIT_HOLD_FILE) && !exitRefused() && Date.now() < end && !c.destroyed;) await sleep(EXIT_HOLD_POLL_MS);
+  const refused = exitRefused();
+  if (refused) return refuseWith(c, '502 Bad Gateway', refused);
+  if (fs.existsSync(EXIT_HOLD_FILE)) return refuseWith(c, '504 Gateway Timeout', 'browser_not_ready');
   // A live image before its release lets a client from inside the guest through at once (the
   // builder's watch: it must never count a miss there). Every other client is held until the
   // identity is applied, up to UPGRADE_WAIT_MS from its arrival: the session is marked ready only

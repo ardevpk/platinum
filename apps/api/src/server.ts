@@ -94,7 +94,7 @@ import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
-import { startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
+import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -4484,6 +4484,13 @@ async function gracefulShutdown(signal: string) {
   } else {
     console.log(`[control-plane] drain complete`);
   }
+  // A browser create answered before its exit check (browsers.answer_at_restore) finishes the check
+  // after its response: wait for those too, within the same deadline, or the browser is left
+  // starting (reapStrandedStarts cleans it up later).
+  try {
+    const left = await drainBrowserFinishes(Math.max(0, deadline - Date.now()));
+    if (left) console.warn(`[control-plane] ${left} browser exit check(s) still running at exit`);
+  } catch {}
   // Bounded (it never throws, and gives up 1 s after it started): a dead
   // database leaves the row to go stale, as after a crash.
   await liveRetired;

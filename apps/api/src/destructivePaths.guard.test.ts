@@ -57,6 +57,9 @@ const DESTRUCTIVE: [string, RegExp, RegExp?][] = [
 // own auth (c.get('auth')): the owner asking. Any other caller (a sweep, a reaper) acts with nobody
 // asking at that moment, so it is a site like any other.
 DESTRUCTIVE.push(['browser delete (in-process)', /(?<!function )\bdeleteBrowser\((?!c\.get\('auth'\))/]);
+// A browser's sandbox deleted by its service acting for nobody (a reaper, a sweep): the same in-process
+// DELETE /v1/sandboxes/:id, reached through the service's own helpers with a system caller (ownerOf).
+DESTRUCTIVE.push(['browser sandbox delete as the system', /\b(?:failAndClean|deleteSandboxes)\(ownerOf\(/]);
 
 // A JSON response body naming a state is a report, not a write. Excluding it is
 // what keeps `return c.json({ ...sbx, state: 'deleted' })` in the Daytona compat
@@ -216,10 +219,12 @@ test('DESTROY_SITES matches the source exactly — file and line count', () => {
 // justification the next reader would trust, which is the whole failure mode
 // this file exists to prevent. So the proof must appear in the destructive
 // statement's own window, and PROOFS is the one place a label maps to it.
-const PROOFS: Partial<Record<string, { token: string; what: string }>> = {
+const PROOFS: Partial<Record<string, { token: string | string[]; what: string }>> = {
   'restorable-checked': { token: 'RESTORABLE', what: 'filter on RESTORABLE' },
   'never-held-data': { token: 'neverHeldData(', what: 'call neverHeldData()' },
-  'never-handed-out': { token: 'ready_at IS NULL', what: 'read the browser\'s ready_at IS NULL' },
+  // The stale-start sweep's delete reads ready_at IS NULL itself; the stranded-start reaper's go through
+  // failNeverReady()/failedNeverReady(), which require it.
+  'never-handed-out': { token: ['ready_at IS NULL', 'NeverReady('], what: 'read the browser\'s ready_at IS NULL, or fail the browser through failNeverReady() or pick it through failedNeverReady() (both require ready_at IS NULL)' },
 };
 
 test('a safe label is backed by the proof at that site, not merely in that file', () => {
@@ -231,7 +236,7 @@ test('a safe label is backed by the proof at that site, not merely in that file'
     const proof = PROOFS[entry.safety];
     if (!proof) continue;
     for (const site of byKey.get(key) ?? []) {
-      expect(site.proof.includes(proof.token),
+      expect([proof.token].flat().some((t) => site.proof.includes(t)),
         `DESTROY_SITES['${key}'] is labelled '${entry.safety}', but ${site.file}:${site.line} does not ` +
         `${proof.what} anywhere in its statement:\n    ${site.text}\n` +
         `  Either gate the statement or label it 'UNSAFE' — an honest UNSAFE gets fixed, ` +
