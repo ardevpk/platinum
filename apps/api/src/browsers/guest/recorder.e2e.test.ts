@@ -109,7 +109,8 @@ async function startRecorder(name: string, extra: object = {}, dir = join(root, 
   mkdirSync(`${dir}-holds`, { recursive: true });
   writeFileSync(`${dir}-rec.js`, '// the recorder is installed');
   // Chunks every 1.5 s, whatever their size, so the tests see several (the real recorder waits for 16 KiB).
-  writeFileSync(cfg, JSON.stringify({ dir, holdsDir: `${dir}-holds`, chromiumPort: CHROMIUM_PORT, chunkMs: 1500, minChunkBytes: 0, ffmpeg, ...extra }));
+  // Its private-contexts directory of its own (none exists until a test makes it), never the machine's.
+  writeFileSync(cfg, JSON.stringify({ dir, holdsDir: `${dir}-holds`, privateDir: `${dir}-private`, chromiumPort: CHROMIUM_PORT, chunkMs: 1500, minChunkBytes: 0, ffmpeg, ...extra }));
   rmSync(join(dir, '.ready'), { force: true });
   // Its own process group, so a kill takes its ffmpeg too.
   // Its log beside its directory, for a failure to show.
@@ -655,6 +656,46 @@ test.skipIf(skip)('a popup window a page opens and keeps moving does not take th
   expect(red).toBe(0);
   expect(blue).toBeGreaterThanOrEqual(1);
 }, 30_000);
+
+/** What saved logins' component does (browsers/credentialGuest.ts, pt-private-contexts-v1): on Chromium's
+ *  own port, a browser context of its own, named in the recorder's private directory when `name`, then
+ *  a red tab in it, in front, for 5 s. The recorder is stopped after; then the frames recorded once
+ *  that tab was open are counted and the context is disposed. */
+async function contextTab(r: Recorder, name: boolean): Promise<{ red: number; blue: number }> {
+  const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${CHROMIUM_PORT}/json/version`)).json() as any;
+  const own = await client(webSocketDebuggerUrl);
+  const { browserContextId: ctx } = await own.send('Target.createBrowserContext', { disposeOnDetach: false });
+  if (name) { mkdirSync(`${r.dir}-private`, { recursive: true }); writeFileSync(join(`${r.dir}-private`, ctx), ''); }
+  const openAt = Date.now();
+  await own.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/red`, browserContextId: ctx });
+  await Bun.sleep(5000);
+  await r.stop();
+  const frames: { t: number; rgb: [number, number, number] }[] = [];
+  for (const id of recordings(r.dir)) {
+    const m = meta(r.dir, id);
+    for (const f of framesOf(mp4Of(r.dir, id))) if (m.started_at + f.t * 1000 > openAt + 700) frames.push(f);
+  }
+  await own.send('Target.disposeBrowserContext', { browserContextId: ctx });
+  own.close();
+  return { red: frames.filter((f) => f.rgb[0] > 150 && f.rgb[2] < 100).length, blue: frames.filter((f) => f.rgb[2] > 150 && f.rgb[0] < 100).length };
+}
+
+test.skipIf(skip)('a private browser context of the browser\'s own is never recorded; a context a client made is', async () => {
+  await go('/blue');
+  // A context the agent's client could have made (Playwright's newContext()): its newest visible tab is recorded.
+  const r1 = await startRecorder('ctx-public');
+  await Bun.sleep(1500);
+  const pub = await contextTab(r1, false);
+  // The same, named private before its tab opens: the login tab is never recorded, the agent's tab still is.
+  const r2 = await startRecorder('ctx-private');
+  await Bun.sleep(1500);
+  const priv = await contextTab(r2, true);
+  await agent.send('Target.activateTarget', { targetId: tab });
+  console.log(`[recorder e2e] contexts: a client's context ${pub.red} red frames (its tab) and ${pub.blue} blue; a private context ${priv.red} red and ${priv.blue} blue (the agent's tab)`);
+  expect(pub.red).toBeGreaterThanOrEqual(1);
+  expect(priv.red).toBe(0);
+  expect(priv.blue).toBeGreaterThanOrEqual(1);
+}, 40_000);
 
 test.skipIf(skip)('a still tab keeps every frame at its own time: the first, a keepalive and the last', async () => {
   await go('/blue');

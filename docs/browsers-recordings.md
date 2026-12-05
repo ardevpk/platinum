@@ -65,7 +65,7 @@ While the browser runs, its video is stored within about a minute. When you paus
 
 ## What is recorded
 
-The recording shows the visible tab the agent last opened, navigated or retitled, and follows it to a new tab. A tab in the background is never recorded, and while no tab is visible nothing is. A window a page opens by itself, such as a popup, is recorded only while none of the tabs your agent opened is visible. It is the picture the [live view](browsers.md#watch-a-browser-in-the-dashboard) shows, scaled to fit 1280x800.
+The recording shows the visible tab the agent last opened, navigated or retitled, and follows it to a new tab. A tab in the background is never recorded, and while no tab is visible nothing is. A window a page opens by itself, such as a popup, is recorded only while none of the tabs your agent opened is visible. Tabs in a browser context your CDP client creates, such as Playwright's `newContext()`, are recorded like any other. A private context the browser makes for itself, where your client cannot see it, is never recorded. It is the picture the [live view](browsers.md#watch-a-browser-in-the-dashboard) shows, scaled to fit 1280x800.
 
 While the tab changes, the recorder takes up to 5 frames a second, and 2 a second once the tab has changed without pause for 3 seconds, such as a video. While the tab stays the same, the recorder looks every 2 seconds and stores nothing new. While the browser's CPU is busy, it takes one frame a second.
 

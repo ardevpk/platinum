@@ -4,7 +4,7 @@
 
 import { expect, test } from 'bun:test';
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -138,6 +138,34 @@ test('the recorder ships as written and takes its settings from one JSON file', 
   expect(BROWSER_TEMPLATE_BUILD.entrypoint.includes('--reuid=nobody --regid=nogroup --clear-groups -- nice')).toBe(false);
   expect(PREPARE_DIR_CMD[2]).toContain(`chown -h ${REC_UID}:${REC_UID} /var/lib/pt-recorder`);
   expect(PREPARE_DIR_CMD[2]).toContain(`chown -h root:root ${CTL_DIR} ${HOLDS_DIR} ${STAGE_DIR}`);
+});
+
+test('a private browser context (pt-private-contexts-v1) is one named in its directory, ever; an unreadable name counts', () => {
+  // The directory saved logins' component names its contexts in (browsers/credentialGuest.ts on #4077).
+  expect(REC_JS).toContain("privateDir: '/var/lib/pt-browser-launch/private-contexts',");
+  const dir = mkdtempSync(join(tmpdir(), 'pt-rec-private-'));
+  try {
+    const a = randomBytes(16).toString('hex').toUpperCase(), b = randomBytes(16).toString('hex').toUpperCase();
+    expect(rec.privateContext(a, dir)).toBe(false);
+    writeFileSync(join(dir, a), '');
+    expect(rec.privateContext(a, dir)).toBe(true);
+    // The login removes its name when it ends; a context seen named stays private.
+    rmSync(join(dir, a));
+    expect(rec.privateContext(a, dir)).toBe(true);
+    expect(rec.privateContext(b, dir)).toBe(false);
+    // No directory (no saved logins on this image): nothing is private. Not a Chromium id: no file is asked.
+    expect(rec.privateContext(b, join(dir, 'none'))).toBe(false);
+    for (const bad of ['', '../../etc/passwd', 'zz'.repeat(16), undefined, 42]) expect(rec.privateContext(bad, dir)).toBe(false);
+    // A name that cannot be read is private: the recorder skips the tab rather than risk a login.
+    if (process.getuid?.() !== 0) {
+      const locked = join(dir, 'locked');
+      mkdirSync(locked, { mode: 0o000 });
+      expect(rec.privateContext(b, locked)).toBe(true);
+    }
+  } finally {
+    try { chmodSync(join(dir, 'locked'), 0o700); } catch { /* not made */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('the capture interval carries up to a fifth of it at random either way', () => {

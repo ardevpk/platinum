@@ -29,6 +29,13 @@
 // tab read hidden is not asked again for HIDDEN_RECHECK_MS, and is given OTHER_TAB_TIMEOUT_MS to
 // answer, so a busy hidden page cannot slow every round by a whole timeout. A
 // restricted browser records only the tabs its CDP clients may see (guest/cdp-filter.cjs webTarget).
+// A private browser context is never recorded: the browser's own components (the login component
+// of saved logins, browsers/credentialGuest.ts) make a context of their own on Chromium's port and
+// name it in PRIVATE_DIR (a file per context id, written by root, pt-private-contexts-v1) before
+// they open a tab in it. A tab is private when its context is named there at the moment the
+// recorder first hears of it, or was ever seen named; its context never changes, so it stays out.
+// A name that cannot be read (anything but "no such file") counts as private. Contexts the agent's
+// CDP clients make (Playwright's newContext()) are named nowhere and recorded like the default one.
 //
 // The pixels: a screenshot right after the tab changed is followed by the next 1000/MAX_FPS ms
 // later; a tab that has changed in every screenshot for SUSTAINED_MS (a video, a carousel) is taken
@@ -86,6 +93,7 @@ const CFG_FILE = process.argv[2] || '/var/lib/pt-browser-launch/rec.json';
 const DEFAULTS = {
   dir: '/var/lib/pt-recorder', chromiumPort: 9222, ffmpeg: 'ffmpeg',
   holdsDir: '/var/lib/pt-recorder-ctl/holds', restricted: false, filterFile: '/var/lib/pt-browser-launch/cdp-filter.cjs',
+  privateDir: '/var/lib/pt-browser-launch/private-contexts',
   maxFps: 5, sustainedFps: 2, sustainedMs: 3000, pollFps: 1, stillMs: 2000, captureTimeoutMs: 2000, visibilityTimeoutMs: 2000, otherTabTimeoutMs: 300, hiddenRecheckMs: 2000, unreadRecheckMs: 5000, noTabMs: 1000, jitter: 0.2, busyPressure: 0.25, calmPressure: 0.1, maxWidth: 1280, maxHeight: 800, jpegQuality: 70, crf: 30, preset: 'veryfast',
   chunkMs: 30000, chunkBytes: 2 * 1024 * 1024, minChunkBytes: 16 * 1024, keepaliveMs: 5000, fsyncMs: 1000, clockStepMs: 5000,
   maxSegmentMs: 4 * 3600 * 1000, maxSegmentBytes: 1024 * 1024 * 1024, maxBacklogBytes: 512 * 1024 * 1024,
@@ -494,7 +502,22 @@ if (CFG.restricted) {
   try { webTarget = require(CFG.filterFile).webTarget; } catch (e) { log(`restricted CDP and its filter does not load (${e.message}): nothing is recorded`); }
   if (typeof webTarget !== 'function') webTarget = () => false;
 }
-const eligible = (t) => isPage(t) && (!webTarget || webTarget(t));
+/** Contexts seen named private (header): a name is written before anything is made in the context and
+ *  removed after the login, so one seen once stays private. */
+const privateSeen = new Set();
+/** Whether a browser context is a private one of the browser's own (header). Asked of the file system
+ *  each time it is not known to be private; an error other than ENOENT counts as private. */
+function privateContext(id, dir = CFG.privateDir) {
+  if (typeof id !== 'string' || !id) return false;
+  if (privateSeen.has(id)) return true;
+  // Chromium's context ids are hex; anything else names no file (and no path outside the directory).
+  if (!/^[0-9A-Fa-f]{16,64}$/.test(id)) return false;
+  let named;
+  try { fs.statSync(path.join(dir, id)); named = true; } catch (e) { named = !e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR'); }
+  if (named) { if (privateSeen.size >= 4096) privateSeen.clear(); privateSeen.add(id); }
+  return named;
+}
+const eligible = (t) => isPage(t) && !t.private && !privateContext(t.browserContextId) && (!webTarget || webTarget(t));
 /** `ms` with up to JITTER of it added or taken at random, so screenshots keep no fixed beat. Pure. */
 function jittered(ms, r = Math.random(), jitter = CFG.jitter) { return Math.max(0, Math.round(ms * (1 - jitter + 2 * jitter * r))); }
 const KICK = Symbol('kick');
@@ -533,7 +556,11 @@ function session(url) {
       ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
       if (timeoutMs) setTimeout(() => { if (pending.delete(i)) res(null); }, timeoutMs);
     });
-    const tabOf = (t, at) => ({ id: t.targetId, type: t.type, url: t.url || '', title: t.title || '', t: at, sid: null, ctx: null, popup: t.openerId ? 1 : 0, skipUntil: 0 });
+    const tabOf = (t, at) => ({
+      id: t.targetId, type: t.type, url: t.url || '', title: t.title || '', t: at, sid: null, ctx: null, popup: t.openerId ? 1 : 0, skipUntil: 0,
+      // Its context, and whether that is private, as first heard (header): a context never changes.
+      browserContextId: t.browserContextId, private: privateContext(t.browserContextId),
+    });
     const sessionOf = async (tab) => {
       if (tab.sid) return tab.sid;
       const r = await send('Target.attachToTarget', { targetId: tab.id, flatten: true }, undefined, 5000);
@@ -708,4 +735,4 @@ async function main() {
 }
 
 if (require.main === module) main();
-module.exports = { wholeBoxes, jpegSize, mkvHeader, mkvCluster, mkvBlock, vint, recover, stepOf, jittered, readHolds, reasonOf };
+module.exports = { wholeBoxes, jpegSize, mkvHeader, mkvCluster, mkvBlock, vint, recover, stepOf, jittered, readHolds, reasonOf, privateContext };
