@@ -38,8 +38,10 @@ const site = Bun.serve({
     const u = new URL(req.url);
     const html = (b: string) => new Response(`<!doctype html><title>login</title><body>${b}</body>`, { headers: { 'content-type': 'text/html' } });
     if (u.pathname === '/self-pass') {
-      // The identity alone is enough: the widget fills its own field half a second after load.
-      return html(widget('0x4AAAAAAAselfpass0000000', `setTimeout(() => { const i = document.createElement('input'); i.name = 'cf-turnstile-response'; i.value = 'SELF-PASSED-TOKEN-0123456789'; document.getElementById('f').appendChild(i); }, 500);`));
+      // The identity alone is enough: the widget fills its own field 2 s after load, inside the
+      // agent's wait (5 s here) and after its first look (~0.5 s after load: one that looked only
+      // after the fill would find nothing open and report nothing, which is not what this tests).
+      return html(widget('0x4AAAAAAAselfpass0000000', `setTimeout(() => { const i = document.createElement('input'); i.name = 'cf-turnstile-response'; i.value = 'SELF-PASSED-TOKEN-0123456789'; document.getElementById('f').appendChild(i); }, 2000);`));
     }
     if (u.pathname === '/none') return html('<h1>no widget here</h1>');
     if (u.pathname === '/cf') {
@@ -101,7 +103,7 @@ async function launch(agentMode: 'auto' | 'off') {
   if (agentMode === 'auto') {
     const cfg = join(profile, 'captcha.json');
     // wait: the pass the identity may earn by itself, shortened for the test.
-    writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', port, wait: { turnstile: 1500, cloudflare_challenge: 500 } }));
+    writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', port, wait: { turnstile: 5000, cloudflare_challenge: 500 } }));
     procs.push(Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'ignore', stderr: 'inherit' }));
   }
   let ws = '';
