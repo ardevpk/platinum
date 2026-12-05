@@ -10,10 +10,11 @@
 
 import { afterAll, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fingerprintFor } from '../fingerprint';
+import { createHash } from 'node:crypto';
 import { BROWSER_SUPERVISOR, guestFiles } from '../image';
 
 const SOURCE = join(import.meta.dir, 'stealth.cjs');
@@ -87,14 +88,15 @@ function inV8(fp: unknown, copies = 1, stealth = SOURCE) {
     const creepjs = vm.runInContext('(' + creepjsLies + ')(' + ${JSON.stringify(JSON.stringify(TARGETS))} + ')', ctx);
     const probe = vm.runInContext(${JSON.stringify(PROBE)}, ctx);
     process.stdout.write(JSON.stringify({ creepjs, probe }));`;
-  const r = spawnSync('node', ['-e', program, JSON.stringify(fp ?? null)], { encoding: 'utf8', timeout: 30_000 });
+  // Wave 3 is the proxy's choice by its env (image.ts CAMO_ENV): on for every run here.
+  const r = spawnSync('node', ['-e', program, JSON.stringify(fp ?? null)], { encoding: 'utf8', timeout: 30_000, env: { ...process.env, PT_BROWSER_CAMO: '3' } });
   if (r.status !== 0) throw new Error(`node: ${r.stderr || r.error}`);
   return JSON.parse(r.stdout);
 }
 
 for (const [platform, stealth] of [['linux', SOURCE], ['windows', SOURCE], ['linux', SHIPPED]] as const) {
   test(`${platform}, ${stealth === SHIPPED ? 'the shipped (minified) script' : 'the source'}: every probed function passes CreepJS's lie checks as the native one does, and its errors read as the native's`, () => {
-    const fp = fingerprintFor(`lies-${platform}`, { country: 'US', platform });
+    const fp = fingerprintFor(`lies-${platform}`, { country: 'US', platform }, undefined, true);
     const bare = inV8(null), ours = inV8(fp, 1, stealth);
     // The stand-in getters replaced here are Map's size getter, whose source text says "size": as
     // "get platform" CreepJS reads "failed toString" for them (in Chromium, where the text is the
@@ -124,10 +126,51 @@ for (const [platform, stealth] of [['linux', SOURCE], ['windows', SOURCE], ['lin
 }
 
 test.each([['the source', SOURCE], ['the shipped (minified) script', SHIPPED]])('%s, injected twice into one realm (the proxy reaches a service worker twice), runs once: nothing lies', (_, stealth) => {
-  const fp = fingerprintFor('lies-twice', { country: 'US', platform: 'windows' });
+  const fp = fingerprintFor('lies-twice', { country: 'US', platform: 'windows' }, undefined, true);
   const bare = inV8(null), twice = inV8(fp, 2, stealth);
   expect(twice.creepjs.stacks).toEqual(bare.creepjs.stacks);
   const { callsBeforeRead, messageChanged, ...rest } = twice.probe;
   const { callsBeforeRead: b1, messageChanged: b2, ...bareRest } = bare.probe;
   expect(rest).toEqual(bareRest);
+});
+
+// Wave 3 off (no PT_BROWSER_CAMO in the proxy's env): the init script every browser had before, byte
+// for byte. gh/main df4edce6d's stealth.cjs is this file's start, unchanged (its digest): wave 3 is
+// only appended after it. The scripts are read in node, as the guest's proxy reads them (bun's require
+// prints a function's text anew).
+const MAIN_STEALTH_END = "if (typeof module !== 'undefined') module.exports = { ptStealth, scriptFor };\n";
+function scriptsInNode(file: string, fps: unknown[], camo?: string): { ptStealth: string; ptStealth3?: string; scripts: string[] } {
+  const program = `const m = require(process.argv[1]), fps = JSON.parse(process.argv[2]), scripts = [];
+    for (const f of fps) for (const w of [false, true]) for (const g of [false, true]) scripts.push(m.scriptFor(f, w, g));
+    process.stdout.write(JSON.stringify({ ptStealth: m.ptStealth.toString(), ptStealth3: m.ptStealth3 && m.ptStealth3.toString(), scripts }));`;
+  const env: Record<string, string | undefined> = { ...process.env, PT_BROWSER_CAMO: camo };
+  if (camo === undefined) delete env.PT_BROWSER_CAMO;
+  const r = spawnSync('node', ['-e', program, file, JSON.stringify(fps)], { encoding: 'utf8', timeout: 30_000, env, maxBuffer: 1 << 28 });
+  if (r.status !== 0) throw new Error(`node: ${r.stderr || r.error}`);
+  return JSON.parse(r.stdout);
+}
+
+test('wave 3 off: the init script is the one every browser had before, byte for byte', () => {
+  const sha = (x: string) => createHash('sha256').update(x).digest('hex').slice(0, 16);
+  const text = readFileSync(SOURCE, 'utf8');
+  const mainPart = text.slice(0, text.indexOf(MAIN_STEALTH_END) + MAIN_STEALTH_END.length);
+  expect(sha(mainPart)).toBe('1e88cb216af08f59');
+  const fps = (['linux', 'windows', 'mac'] as const).map((pl) => fingerprintFor(`pin-${pl}`, { country: 'US', platform: pl }, '155.0.8059.84'));
+  // gh/main's file, as is and minified as gh/main's image.ts minified it (whitespace and syntax, never
+  // made strict), beside this branch's source and its shipped (bundled) file.
+  const mainSrc = join(shipped, 'main-source.cjs'), mainMin = join(shipped, 'main-shipped.cjs');
+  writeFileSync(mainSrc, mainPart);
+  writeFileSync(mainMin, new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: false } } as ConstructorParameters<typeof Bun.Transpiler>[0]).transformSync(mainPart));
+  const [src, ship, mSrc, mShip] = [SOURCE, SHIPPED, mainSrc, mainMin].map((f) => scriptsInNode(f, fps));
+  expect(src.ptStealth).toBe(mSrc.ptStealth);
+  expect(src.scripts).toEqual(mSrc.scripts);
+  expect(ship.ptStealth).toBe(mShip.ptStealth);
+  expect(ship.scripts).toEqual(mShip.scripts);
+  expect(ship.ptStealth).not.toContain('use strict');
+  expect(ship.scripts.every((x) => x.startsWith(`(${ship.ptStealth})(`))).toBe(true);
+  // Any other value: off too. 3 (the create's PT_BROWSER_CAMO=3): the wave-3 script, strict, read at each call.
+  expect(scriptsInNode(SHIPPED, fps, '1').scripts).toEqual(mShip.scripts);
+  const on = scriptsInNode(SHIPPED, fps.map((_, i) => fingerprintFor(`pin-on-${i}`, { country: 'US', platform: 'linux' }, '155.0.8059.84', true)), '3');
+  expect(on.ptStealth3).toMatch(/^function ptStealth3\([^)]*\)\{"use strict";/);
+  expect(on.scripts.every((x) => x.startsWith(`(${on.ptStealth3})(`))).toBe(true);
 });

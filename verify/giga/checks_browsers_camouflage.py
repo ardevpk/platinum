@@ -8,15 +8,20 @@ On Dev (2026-12-04) every browser gave itself away to a page's own script:
     ModelContext and WebMCPEvent on every page (image.ts CHROMIUM_FLAGS).
   - WebGL reported SwiftShader's limits under a real GPU's name, and the cores were 4 to 16 on a
     2-vCPU guest.
-The check creates a browser as a customer does (the default Linux fingerprint), opens a page whose
-own script reads each of these with no gesture, then evaluates once as Playwright does (userGesture),
-and asserts the Chrome answer for each. The browser is deleted.
+Wave 3 ships off (browsers.camo_wave3); an org gets it with limits.org_overrides[org].camoWave3. The
+check grants it to its own org with the target's operator credential (Skip without one), creates a
+browser as a customer does (the default Linux fingerprint), opens a page whose own script reads each of
+these with no gesture, then evaluates once as Playwright does (userGesture), and asserts the Chrome
+answer for each. The browser is deleted and the org's grant put back as it was.
 """
+import contextlib
 import os
 import urllib.parse
 
-from checks_browsers import _Cdp, _resolves, browsers_on, failure_metric
+from checks_browsers import _Cdp, _operator_key, _resolves, browsers_on, failure_metric
 from core import Fail, Skip, check
+
+GRANT = "camoWave3"
 
 # The page's own script: no gesture, no client domain. Results in window.__pt (a promise: audio).
 PAGE = "data:text/html," + urllib.parse.quote("""<title>giga-camo</title><body><script>
@@ -43,8 +48,8 @@ window.__pt = (async () => {
   return r;
 })();
 </script>""")
-# The guest of a template from before this change still carries the switches.
-_OLD_GUEST = "grep -c -- --disable-popup-blocking /run/pt-browser/chromium.flags 2>/dev/null; true"
+# The guest of a template from before this change has no wave-3 switch list (image.ts chromium-camo3.flags).
+_OLD_GUEST = "test -f /run/pt-browser/chromium-camo3.flags && echo 0 || echo 1"
 # What Chrome answers: native toString frames, no lie, a blocked popup and autoplay, a 15 px headless
 # scrollbar, no WebMCP globals, a real GPU's limit and precision, the drawn 4 cores (Linux default).
 WANT = {"toStringFrame": "at Function.toString (<anonymous>)", "proxyFrame": "at Object.toString (<anonymous>)", "lies": 0,
@@ -92,12 +97,39 @@ def problems(r, gesture_popup):
     return None
 
 
+@contextlib.contextmanager
+def wave3_granted(ctx):
+    """The check's org has camouflage wave 3 for the length of the check (its override set to true by the
+    operator), and the override is put back as it was after. Skip without an operator credential."""
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip(f"no operator credential (meta.admin_key_file) to grant {GRANT} to the check's org")
+    code, me, _ = ctx.req("GET", "/v1/me", retry_503=False)
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}: no orgId")
+    auth = {"Authorization": f"Bearer {key}"}
+
+    def patch(body):
+        c, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", body, retry_503=False, headers=auth)
+        if c != 200 or not isinstance(b, dict):
+            raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {c}: {str(b)[:200]}")
+        return b
+
+    old = patch({"set": {GRANT: True}}).get("old")
+    had = old.get(GRANT) if isinstance(old, dict) else None
+    try:
+        yield
+    finally:
+        patch({"set": {GRANT: had}} if isinstance(had, bool) else {"unset": [GRANT]})
+
+
 @check("browsers.camouflage_page", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_camouflage_page(ctx):
-    """A page's own script reads Chrome's answers: native toString frames, no lie, a blocked popup and
-    autoplay, a 15 px scrollbar, no WebMCP globals, a real GPU's WebGL limits and precision, 4 cores;
-    an evaluate with userGesture (Playwright's) still opens a popup."""
-    with browsers_on(ctx), failure_metric(ctx):
+    """With its org granted camouflage wave 3, a page's own script reads Chrome's answers: native toString
+    frames, no lie, a blocked popup and autoplay, a 15 px scrollbar, no WebMCP globals, a real GPU's WebGL
+    limits and precision, 4 cores; an evaluate with userGesture (Playwright's) still opens a popup."""
+    with browsers_on(ctx), failure_metric(ctx), wave3_granted(ctx):
         ctx.reserve()
         code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-camo-{os.urandom(4).hex()}"}, timeout=240, retry_503=False)
         if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
@@ -109,7 +141,7 @@ def browsers_camouflage_page(ctx):
             if code != 201 or not isinstance(made, dict) or made.get("status") != "running" or not sid:
                 raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:160]}")
             if ctx.exec(sid, _OLD_GUEST)[0].strip() not in ("", "0"):
-                raise Skip("the browser runs a template from before the automation switches were dropped (the current one is building)")
+                raise Skip("the browser runs a template from before camouflage wave 3 (the current one is building)")
             url = made.get("cdp_url") or ""
             if not url.startswith(("wss://", "ws://")):
                 raise Fail(f"create returned cdp_url={url[:24]!r}")

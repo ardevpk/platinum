@@ -25,13 +25,13 @@ import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, 
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { cfgBool, K } from '../config';
+import { browserCamoWave3, cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CAMO_ENV, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   SUM_ENV,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
@@ -571,8 +571,11 @@ async function initialize(
     // Headful: the screen is the virtual display's and the window is maximized in its work area,
     // so the fingerprint says what the page will read (image.ts HEADFUL_SCREEN, HEADFUL_WORK_AREA)
     // rather than a drawn size.
+    // Camouflage wave 3 (browsers.camo_wave3, per org): the draw, Chromium's switches and the init
+    // script of a browser created with it on (image.ts CAMO_ENV); off, all three as they always were.
+    const camo = browserCamoWave3(auth.orgId);
     const draw = (fin: FingerprintInput): Fingerprint => {
-      const drawn = fingerprintFor(input.profileId ?? id, fin);
+      const drawn = fingerprintFor(input.profileId ?? id, fin, undefined, camo);
       return kind === 'headful' ? {
         ...drawn,
         screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
@@ -600,6 +603,7 @@ async function initialize(
     const envVars = withEnvSum({
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
+      ...(camo ? { [CAMO_ENV]: '3' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
     });
     const res = await sbxCall(auth, 'POST', '/', {

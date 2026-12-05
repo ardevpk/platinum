@@ -78,35 +78,21 @@ test('inputs are checked, and the env holds nothing a shell would read', () => {
 // What gh/main 552b38f6a drew for these seeds on every platform, before the generated rows: a
 // profile in one of the 33 hand-written countries must come back as the same machine. The key ''
 // is no country (US). The Chrome version is fixed, so moving the image's pin does not move these.
-// After a deliberate FINGERPRINT_VERSION bump, recompute them with pinDigest. Recomputed once over
-// the fields below (2026-12-04, wave 3): gh/main bc1a0ccca's draws give exactly these digests too.
+// After a deliberate FINGERPRINT_VERSION bump, recompute them with pinDigest.
 const PIN_SEEDS = ['bpf_01JPIN0000000000000000000', 'bpf_01JPIN0000000000000000001', 'brw_01JPIN0000000000000000002',
   'brw_01JPIN0000000000000000003', 'x', 'bpf_1'];
 const PINNED: Record<string, string> = {
-  '': '6845a05305111d06', US: '6845a05305111d06', CA: 'd42404fef3411c25', GB: '68b6505e1989bec8', IE: '073df30c7b8afabe',
-  AU: '7f2b96eef149bd54', NZ: '5907ba83f02d8730', IN: '2cd8c83527828e61', SG: 'b0b27da2e5a75c03', DE: 'dcf505142e558622',
-  AT: '5c80ae0b539ce67f', CH: 'df5abfbd15ab56b8', FR: 'fc7abe4a0c09f5da', BE: '09872231aff8299c', NL: 'd65cd09c23336ea2',
-  ES: 'b025008cef47a9bb', PT: '8dd9a5dd857a584f', IT: '8e2304befdd90f18', PL: 'ac28576f37f079b7', SE: '2413556433e05127',
-  NO: '1fac1b5f059a50b7', DK: '142b5c7394b0bdd4', FI: '424525bbb91dcc0e', BR: 'c035639fe9ad27a1', MX: 'd9aa40fae3ed2e53',
-  AR: '931439db6f03a31d', JP: '1f14dcb4e0217000', KR: 'fd924b97f2bc7ed6', TW: 'c9fcb3e4ae876bdd', HK: '30e5722e2ef293bf',
-  ZA: 'b30c390a659fd8e8', AE: 'a36b6bccaf02efaf', IL: '708ca6c707f31d24', TR: 'c5f80b66397e3f41',
+  '': 'd3fa9acb11194e83', US: 'd3fa9acb11194e83', CA: 'fbc46abb76d380a7', GB: '920bb699baaa5840', IE: '8312a39e0d31249d',
+  AU: 'a25b0ddeec3b4560', NZ: '4265b7acc725da49', IN: 'd23701dcee12df2a', SG: 'b7ff277b80f7e9f7', DE: '401548962c619b61',
+  AT: 'dbde36b5c8b925ba', CH: 'b75f7e3e27bab280', FR: 'cb1c4fa1be342c82', BE: 'ecb177f356819eda', NL: '1788fface124b4ac',
+  ES: 'a808b192919384e1', PT: 'c64b04de88448525', IT: '54d89333005d19fa', PL: 'c16475685baef391', SE: '07d34ece000033be',
+  NO: 'ff596f3ebc81616e', DK: '971bba376f901a85', FI: '8945e9816424018d', BR: '85f3fc14cfb113e4', MX: '7be5c8b350fc9952',
+  AR: '40ea924a04948bc7', JP: '5ea1002020d08384', KR: 'd0a1032ce17e86dc', TW: '0012fcdcdb2636bb', HK: 'd87d54fe31063fe3',
+  ZA: '107d2693fa6aac23', AE: '06f8db85681fb031', IL: 'ec0b0ccafe4f9416', TR: 'f8a7678ef78dca50',
 };
 // Over the fields drawn when these were pinned: navigator.connection's effective type and figures
-// per site came later (a new label of the draw for their salt), and move nothing here. So did the
-// heap limit and the WebGL profile (new fields). The cores moved on purpose (every Windows and Linux
-// machine has 4 now, what the guest's 2 vCPUs can show; tested below), and four GPU rows were
-// replaced in place (same index, same weight): a profile that drew one draws its replacement, which
-// the pin reads as the row it replaced. Everything else must not move.
-const REPLACED_GPUS: Record<string, string> = {
-  'ANGLE (Intel, Intel(R) HD Graphics 620 (0x00005916) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
-  'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F99) Direct3D11 vs_5_0 ps_5_0, D3D11)',
-  'ANGLE (AMD, AMD Radeon(TM) Vega 3 Graphics (0x000015DD) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)',
-  'ANGLE (Intel, Mesa Intel(R) HD Graphics 620 (KBL GT2), OpenGL 4.6)': 'ANGLE (Intel, Mesa Intel(R) Xe Graphics (TGL GT2), OpenGL 4.6)',
-};
-const pinned = (f: ReturnType<typeof fingerprintFor>) => ({
-  ...f, network: { rtt: f.network.rtt, downlink: f.network.downlink }, hardwareConcurrency: undefined, jsHeapSizeLimit: undefined,
-  webgl: { vendor: f.webgl.vendor, renderer: REPLACED_GPUS[f.webgl.renderer] ?? f.webgl.renderer },
-});
+// per site came later (a new label of the draw for their salt), and move nothing here.
+const pinned = (f: ReturnType<typeof fingerprintFor>) => ({ ...f, network: { rtt: f.network.rtt, downlink: f.network.downlink } });
 const pinDigest = (country: string) => createHash('sha256').update(JSON.stringify(PIN_SEEDS.flatMap((s) =>
   PLATFORMS.map((platform) => pinned(fingerprintFor(s, country ? { country, platform } : { platform }, '155.0.8059.84')))))).digest('hex').slice(0, 16);
 
@@ -192,7 +178,35 @@ test("navigator.connection: Chromium's effective type for the RTT, and its figur
   expect(fingerprintFor('p2', { platform: 'windows' }).network).toMatchObject({ rtt: 50, downlink: 5.65 });
 });
 
-// ── the machine a 2-vCPU guest can be ──────────────────────────────────────
+// ── camouflage wave 3 (browsers.camo_wave3) ─────────────────────────────────
+
+// With it on, the cores moved on purpose (4 on Windows and Linux, what the guest's 2 vCPUs can
+// show; 8 on Apple silicon), four GPU rows were replaced in place (same index, same weight: a
+// profile that drew one draws its replacement), and the heap limit and the WebGL profile are new.
+// Read back through that, every other field is the draw the 33 countries pinned above.
+const REPLACED_GPUS: Record<string, string> = {
+  'ANGLE (Intel, Intel(R) HD Graphics 620 (0x00005916) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F99) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'ANGLE (AMD, AMD Radeon(TM) Vega 3 Graphics (0x000015DD) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'ANGLE (Intel, Mesa Intel(R) HD Graphics 620 (KBL GT2), OpenGL 4.6)': 'ANGLE (Intel, Mesa Intel(R) Xe Graphics (TGL GT2), OpenGL 4.6)',
+};
+const sansWave3 = (f: ReturnType<typeof fingerprintFor>) => {
+  const { jsHeapSizeLimit: _, ...rest } = f;
+  return { ...pinned(rest as typeof f), hardwareConcurrency: undefined, webgl: { vendor: f.webgl.vendor, renderer: REPLACED_GPUS[f.webgl.renderer] ?? f.webgl.renderer } };
+};
+const digestOf = (country: string, map: (f: ReturnType<typeof fingerprintFor>) => unknown, camo: boolean) =>
+  createHash('sha256').update(JSON.stringify(PIN_SEEDS.flatMap((s) =>
+    PLATFORMS.map((platform) => map(fingerprintFor(s, country ? { country, platform } : { platform }, '155.0.8059.84', camo)))))).digest('hex').slice(0, 16);
+
+test('wave 3 moves only the cores and the replaced GPU rows, and adds the heap limit and the WebGL profile', () => {
+  for (const c of Object.keys(PINNED)) expect([c, digestOf(c, sansWave3, true)]).toEqual([c, digestOf(c, sansWave3, false)]);
+  // Off, nothing of wave 3 is drawn at all.
+  for (const platform of PLATFORMS) {
+    const f = fingerprintFor('w3-off', { platform });
+    expect('jsHeapSizeLimit' in f).toBe(false);
+    expect(Object.keys(f.webgl)).toEqual(['vendor', 'renderer']);
+  }
+});
 
 /** Chrome's navigator.deviceMemory for a memory in MiB (approximated_device_memory.cc, Chrome 155):
  *  the nearer power of two, from 2 to 32 GB on a desktop. */
@@ -207,14 +221,14 @@ test("V8's heap limit for a machine's memory is what Chrome 155 reports", () => 
   // Measured: Chrome for Testing 155.0.8059.84 on a 33288936 kB machine, and the Dev guest.
   expect(heapLimitFor(33288936 * 1024)).toBe(4395630592);
   expect(heapLimitFor(1878 * 2 ** 20)).toBe(1034944512);
-  // From 8 GiB of memory on the old generation is at its 4 GiB cap.
+  // From 8 GiB of memory on, the old generation is at its 4 GiB cap.
   expect(heapLimitFor(16 * 2 ** 30)).toBe(4395630592);
 });
 
-test('cores, memory, heap and GPU are one machine, and one a page timing the guest\'s 2 vCPUs can believe', () => {
+test('wave 3: cores, memory, heap and GPU are one machine, and one a page timing the guest\'s 2 vCPUs can believe', () => {
   const renderers = new Set<string>();
   for (let i = 0; i < 300; i++) for (const platform of PLATFORMS) {
-    const f = fingerprintFor(`hw_${i}`, { platform });
+    const f = fingerprintFor(`hw_${i}`, { platform }, undefined, true);
     // 4 threads on Windows and Linux (a 2-core, 4-thread laptop CPU); every Apple M1 to M3 has 8.
     expect(f.hardwareConcurrency).toBe(platform === 'mac' ? 8 : 4);
     // The heap limit is V8's for a memory Chrome rounds to deviceMemory, and below it (creepjs
@@ -222,7 +236,7 @@ test('cores, memory, heap and GPU are one machine, and one a page timing the gue
     const mib = [...Array(470).keys()].map((k) => 3500 + 10 * k).find((m) => heapLimitFor(m * 2 ** 20) === f.jsHeapSizeLimit);
     expect(mib).toBeDefined();
     expect(deviceMemoryOf(mib!)).toBe(f.deviceMemory);
-    expect(f.jsHeapSizeLimit / 2 ** 30).toBeLessThan(f.deviceMemory);
+    expect(f.jsHeapSizeLimit! / 2 ** 30).toBeLessThan(f.deviceMemory);
     renderers.add(`${platform}|${f.webgl.renderer}`);
     // Every drawn GPU has Chrome's WebGL profile for it.
     expect(f.webgl.params?.[GL.MAX_TEXTURE_SIZE]).toBe(16384);

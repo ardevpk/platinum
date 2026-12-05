@@ -1,5 +1,6 @@
-// What a page reads of the browser, run for real: a local Chromium started as the guest starts it
-// (image.ts CHROMIUM_FLAGS, the fingerprint's switches) behind the guest's CDP proxy, which injects
+// What a page reads of a browser with camouflage wave 3 (browsers.camo_wave3), run for real: a local
+// Chromium started as the guest starts it then (image.ts CHROMIUM_FLAGS_CAMO3, the fingerprint's
+// switches, a wave-3 draw) behind the guest's CDP proxy with PT_BROWSER_CAMO=3, which injects
 // the init script (stealth.cjs) into every page and worker. Beside it, for the checks that compare,
 // the same Chromium with the same switches and no proxy: what Chromium itself answers.
 //   - CreepJS's lie checks (fixtures/creepjs-lies.cjs) over the interfaces CreepJS probes and every
@@ -16,7 +17,7 @@ import { afterAll, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../image';
+import { CAMO_ENV, CHROMIUM_FLAGS_CAMO3, FINGERPRINT_FLAGS } from '../image';
 import { type Fingerprint, fingerprintEnv, fingerprintFor } from '../fingerprint';
 import { GL } from '../webglProfile';
 
@@ -57,8 +58,8 @@ let port = 24000 + Math.floor(Math.random() * 3000);
 async function browser(fp: Fingerprint | null) {
   const proxyPort = (port += 2), chromePort = proxyPort + 1;
   const profile = mkdtempSync(join(tmpdir(), 'pt-camo-test-'));
-  const env = { ...process.env, ...(fp ? fingerprintEnv(fp) : {}) } as Record<string, string>;
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${chromePort}`
+  const env = { ...process.env, ...(fp ? fingerprintEnv(fp) : {}), [CAMO_ENV]: '3' } as Record<string, string>;
+  const flags = CHROMIUM_FLAGS_CAMO3.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${chromePort}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
   const c = Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} about:blank ${fp ? FINGERPRINT_FLAGS : ''}`], { env, stdout: 'ignore', stderr: 'ignore' });
   const p = fp && Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
@@ -104,7 +105,7 @@ async function open(c: Client, url: string) {
 /** A fingerprint of the platform whose GPU's renderer matches `re` (the draw is by seed). */
 function drawn(platform: 'linux' | 'windows' | 'mac', re: RegExp) {
   for (let i = 0; i < 500; i++) {
-    const f = fingerprintFor(`camo-${platform}-${i}`, { country: 'US', platform }, version());
+    const f = fingerprintFor(`camo-${platform}-${i}`, { country: 'US', platform }, version(), true);
     if (re.test(f.webgl.renderer)) return f;
   }
   throw new Error(`no ${platform} draw matches ${re}`);

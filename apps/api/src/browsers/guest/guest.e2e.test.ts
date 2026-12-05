@@ -197,8 +197,7 @@ const PLATFORM_PROBE = `(async () => {
   spied.forEach(([o, k], i) => { o[k] = function (...a) { hits++; return RA(saved[i], this, a); }; });
   const read = { p: navigator.platform, dm: navigator.deviceMemory, t: RA(FTS, OD(Navigator.prototype, 'platform').get, []), own: RA(FTS, () => 1, []) };
   spied.forEach(([o, k], i) => { o[k] = saved[i]; });
-  // A wrong receiver: the error's stack is the call into the getter, as for one of Chromium's own
-  // (which has no frame of its own); Function.prototype.toString's starts with the native's frame.
+  // A wrong receiver: the error's stack is the call into the getter, as for one of Chromium's own.
   const stackOf = (f) => { try { RA(f, {}, []); return 'no error'; } catch (e) { return e.stack.split('\\n').slice(1).join('\\n'); } };
   const stacks = [OD(Navigator.prototype, 'platform').get, FTS, OD(Navigator.prototype, 'userAgent').get].map(stackOf);
   // What a page puts on Object.prototype or Array is never read: a console.log while the page has
@@ -215,7 +214,7 @@ const PLATFORM_PROBE = `(async () => {
   let defaults = 0; for (let i = 0; i < vs.length; i++) if (vs[i].default) defaults++;
   Error.prepareStackTrace = was; delete Object.prototype.get; delete Object.prototype.default;
   return { host: location.hostname, page: ptPlatform(), dedicated, nested, shared, service, framed, intercepted: { ...read, hits },
-    sameStacks: stacks[0] === stacks[2] && stacks[1] === '    at Object.toString (<anonymous>)\\n' + stacks[2], stacks, proto: { threw, fired, defaults } };
+    sameStacks: stacks[0] === stacks[2] && stacks[1] === stacks[2], stacks, proto: { threw, fired, defaults } };
 })()`;
 
 test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-site navigation, in the page, every kind of worker and a sandboxed frame, and no replaced builtin sees it', async () => {

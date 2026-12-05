@@ -27,7 +27,7 @@ test('a restricted browser\'s Chromium starts on about:blank, never its New Tab 
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
     const start = sup.split('\n').filter((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile'));
     expect(start).toHaveLength(1);
-    expect(start[0]).toContain(`$(cat $R/chromium.flags) ${CHROMIUM_START_URL} `);
+    expect(start[0]).toContain(`$(cat $R/$cf) ${CHROMIUM_START_URL} `);
     expect(CHROMIUM_START_URL).toBe('about:blank');
   }
 });

@@ -6,6 +6,7 @@
 // proxy it writes against a stand-in for Chromium's DevTools endpoint.
 
 import { afterAll, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +16,7 @@ import {
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
   UNBLOCK_PERMISSIONS,
+  CAMO_ENV, CHROMIUM_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3, strictStealth,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
 
@@ -58,7 +60,7 @@ test('every Chromium starts on about:blank, never its New Tab page, whatever the
   // page on its empty document (URL ''), which Playwright's connectOverCDP waited on forever.
   expect(CHROMIUM_START_URL).toBe('about:blank');
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_EXPANDED]) {
-    expect(sup).toContain(' /usr/bin/chromium $(cat $R/chromium.flags) about:blank ');
+    expect(sup).toContain(' /usr/bin/chromium $(cat $R/$cf) about:blank ');
     expect(sup).not.toContain(':+about:blank}');
   }
 });
@@ -74,7 +76,7 @@ test('each of the proxy\'s own CDP sessions forgets an answer once it arrives', 
 
 test('the guest starts Chromium as the unprivileged user and nothing of the image entrypoint', () => {
   expect(BROWSER_TEMPLATE_BUILD.base_image).toContain('@sha256:');
-  expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/chromium.flags) ');
+  expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/$cf) ');
   expect(guestFiles(BROWSER_SUPERVISOR)['chromium.flags']).toStartWith('--headless=new --remote-debugging-port=9222 ');
   expect(BROWSER_SUPERVISOR).not.toContain('--remote-allow-origins');
   expect(BROWSER_SUPERVISOR).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
@@ -332,7 +334,7 @@ test('the headful supervisor reaches the guest unchanged and starts its display 
   const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups --';
   const xvfb = HEADFUL_EXPANDED.indexOf(`${asBrowser} Xvfb :1 -screen 0 1920x1080x24 -dpi 96 -ac -nolisten tcp`);
   const wm = HEADFUL_EXPANDED.indexOf(`DISPLAY=:1 ${asBrowser} openbox --sm-disable`);
-  const chromium = HEADFUL_EXPANDED.indexOf(`DISPLAY=:1 TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${asBrowser} /usr/bin/chromium $(cat $R/chromium.flags)`);
+  const chromium = HEADFUL_EXPANDED.indexOf(`DISPLAY=:1 TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${asBrowser} /usr/bin/chromium $(cat $R/$cf)`);
   expect(xvfb).toBeGreaterThan(0);
   expect(wm).toBeGreaterThan(xvfb);
   expect(chromium).toBeGreaterThan(wm);
@@ -346,7 +348,7 @@ test('the headful supervisor reaches the guest unchanged and starts its display 
 });
 
 test('headful Chromium draws a maximized X11 window with WebGL, and keeps every other headless flag', () => {
-  const dropped = ['--headless=new', '--ozone-platform=headless'];
+  const dropped = ['--headless=new', '--ozone-platform=headless', '--hide-scrollbars'];
   for (const f of [...dropped, '--window-size=1920,1080', '--disable-software-rasterizer']) expect(HEADFUL_FLAGS).not.toContain(f);
   for (const f of ['--ozone-platform=x11', '--start-maximized', '--enable-unsafe-swiftshader']) expect(HEADFUL_FLAGS).toContain(f);
   expect(HEADFUL_FLAGS.filter((f) => !CHROMIUM_FLAGS.includes(f)).sort()).toEqual(['--ozone-platform=x11', '--start-maximized']);
@@ -572,4 +574,45 @@ test('the boot policy edit: permissions at their defaults, new tabs blank, no fi
     expect(p.PasswordManagerEnabled).toBe(false);
     expect(readFileSync(f, 'utf8').match(/AllowFileSelectionDialogs/g)).toHaveLength(1);
   }
+});
+
+// ── camouflage wave 3 (browsers.camo_wave3) ─────────────────────────────────
+
+const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
+
+test('wave 3 off: Chromium gets the switches it had before, byte for byte; on: the same less six', () => {
+  // gh/main bc1a0ccca's CHROMIUM_FLAGS and HEADFUL_FLAGS, joined as the guest's chromium.flags.
+  expect([sha(CHROMIUM_FLAGS.join(' ')), sha(HEADFUL_FLAGS.join(' '))]).toEqual(['448f8b345d62d081', '9a606dbd29ecbedb']);
+  for (const [sup, off, on] of [[BROWSER_SUPERVISOR, CHROMIUM_FLAGS, CHROMIUM_FLAGS_CAMO3], [HEADFUL_SUPERVISOR, HEADFUL_FLAGS, HEADFUL_FLAGS_CAMO3]] as const) {
+    const files = guestFiles(sup);
+    expect(files['chromium.flags']).toBe(off.join(' '));
+    expect(files['chromium-camo3.flags']).toBe(on.join(' '));
+    const gone = off.filter((f) => !on.includes(f)), added = on.filter((f) => !off.includes(f));
+    expect(gone.filter((f) => !/^--(disable|enable)-features=/.test(f)).sort()).toEqual(
+      ['--autoplay-policy=no-user-gesture-required', '--disable-ipc-flooding-protection', '--disable-popup-blocking',
+        ...(sup === BROWSER_SUPERVISOR ? ['--hide-scrollbars'] : [])].sort());
+    // The feature lists lose one feature each and keep the rest in order.
+    const list = (flags: readonly string[], k: string) => flags.find((f) => f.startsWith(k))!.slice(k.length).split(',');
+    expect(list(on, '--disable-features=')).toEqual(list(off, '--disable-features=').filter((x) => x !== 'ThirdPartyStoragePartitioning'));
+    expect(list(on, '--enable-features=')).toEqual(['DevToolsWebMCPSupport']);
+    expect(added.every((f) => /^--(disable|enable)-features=/.test(f))).toBe(true);
+  }
+});
+
+test('the supervisor starts Chromium with the wave-3 switches only when the create asked for them', () => {
+  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('cf=chromium.flags'))!;
+  expect(line).toContain(`"$${CAMO_ENV}" = 3`);
+  for (const [v, want] of [['', 'chromium.flags'], ['3', 'chromium-camo3.flags'], ['1', 'chromium.flags']] as const) {
+    const r = Bun.spawnSync(['sh', '-c', `${line}; printf %s "$cf"`], { env: { PATH: process.env.PATH!, ...(v ? { [CAMO_ENV]: v } : {}) } });
+    expect([v, r.stdout.toString()]).toEqual([v, want]);
+  }
+  expect(BROWSER_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
+  expect(HEADFUL_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
+});
+
+test('the shipped init script: wave 3 strict, the script every other browser gets as it shipped before', () => {
+  const s = guestFiles(BROWSER_SUPERVISOR)['stealth.cjs'];
+  expect(s).toMatch(/function ptStealth3\([^)]*\)\{"use strict";/);
+  expect(s).toMatch(/^function ptStealth\(fp,inWorker,workerHost\)\{const g=globalThis/);
+  expect(() => strictStealth('function other(){}')).toThrow(/ptStealth3/);
 });

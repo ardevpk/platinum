@@ -170,9 +170,12 @@ Plan for that page in your client:
 - After you close the last page, `context.waitForEvent('page')` can return the blank page.
 - To work in a fresh page, call `context.newPage()` instead of closing every page first.
 
-### Pages get Chrome's defaults
+### Pages get Chrome's defaults (camouflage wave 3, per organization)
 
-A page sees what it would see in Chrome, so some things wait for a user gesture:
+This is off by default. Platinum turns it on for one organization at a time. It then applies to
+headless and headful browsers created after that; a browser keeps what it was created with.
+
+With it on, a page sees what it would see in Chrome, so some things wait for a user gesture:
 
 - A popup opens, and media plays with sound, only after a gesture. A click your client sends is one. So is an evaluate with `userGesture: true`, which Playwright and Puppeteer send with every `evaluate`. A raw `Runtime.evaluate` without it gets `null` from `window.open`.
 - A headless page that scrolls shows a 15 px scrollbar, as a headful one does. Screenshots keep their size.

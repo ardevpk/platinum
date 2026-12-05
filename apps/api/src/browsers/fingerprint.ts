@@ -68,9 +68,10 @@ export type Fingerprint = {
   hardwareConcurrency: number;
   deviceMemory: number;
   /** performance.memory.jsHeapSizeLimit: V8's heap limit on a machine of deviceMemory's size
-   *  (heapLimitFor). The guest's own (987 MiB on 2 GiB) says a 2 GiB machine. */
-  jsHeapSizeLimit: number;
-  /** The unmasked WebGL strings, and what Chrome's WebGL reports on that GPU (webglProfile.ts). */
+   *  (heapLimitFor). The guest's own (987 MiB on 2 GiB) says a 2 GiB machine. Camouflage wave 3 only. */
+  jsHeapSizeLimit?: number;
+  /** The unmasked WebGL strings, and with camouflage wave 3, what Chrome's WebGL reports on that GPU
+   *  (webglProfile.ts). */
   webgl: { vendor: string; renderer: string } & Partial<WebglProfile>;
   /** navigator.connection: the network's RTT (ms) and downlink (Mbit/s), the effective type of
    *  that RTT, and what a page reads of them on each site (`sites`, siteFigures). */
@@ -163,7 +164,25 @@ function voicesFor(platform: Platform, locale: string): Fingerprint['voices'] {
     .map((v) => v.name === lead?.name ? { ...v, default: true } : v);
 }
 
-// Cores: what a page measures. The guest has 2 vCPUs, and a page that times the same work in 1 to 8
+// The draw every browser gets while camouflage wave 3 (browsers.camo_wave3) is off: the cores and
+// GPUs as they were, so a fingerprint drawn without it is the one it always was (macOS's GPUs did
+// not change).
+const CORES_V1: readonly (readonly [number, number])[] = [[4, 25], [8, 40], [12, 15], [16, 20]];
+const GPUS_V1: Record<'windows' | 'linux', readonly (readonly [{ vendor: string; renderer: string }, number])[]> = {
+  windows: [
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 30],
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
+    [{ vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F99) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 20],
+    [{ vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
+  ],
+  linux: [
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)' }, 40],
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) Xe Graphics (TGL GT2), OpenGL 4.6)' }, 30],
+    [{ vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon Graphics (radeonsi, renoir, LLVM 15.0.7, DRM 3.54, 6.5.0-35-generic), OpenGL 4.6)' }, 30],
+  ],
+};
+
+// Camouflage wave 3. Cores: what a page measures. The guest has 2 vCPUs, and a page that times the same work in 1 to 8
 // workers sees them: 2, 4 and 8 workers finish 1.6 to 2.0 times the work of one (Dev, 2026-12-04),
 // where 8 or more cores finish 4 times as much and more. 4 is a 2-core, 4-thread laptop's (whose
 // second threads add a quarter), the CPU every drawn Windows and Linux GPU below ships with
@@ -499,8 +518,9 @@ const OS: Record<Platform, { ua: string; navigator: string; ch: string; versions
   mac: { ua: 'Macintosh; Intel Mac OS X 10_15_7', navigator: 'MacIntel', ch: 'macOS', versions: [['15.5.0', 40], ['14.6.1', 35], ['26.1.0', 25]], arch: 'arm' },
 };
 
-/** The fingerprint for a seed. Same seed and input, same fingerprint. */
-export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullVersion = CHROME_FULL_VERSION): Fingerprint {
+/** The fingerprint for a seed. Same seed and input, same fingerprint. `camo`: camouflage wave 3
+ *  (browsers.camo_wave3) for this browser's org; off, the draw is the one it always was. */
+export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullVersion = CHROME_FULL_VERSION, camo = false): Fingerprint {
   checkFingerprintInput(input);
   const platform = input.platform ?? 'linux';
   const pick = picker(`${seed}:${platform}`);
@@ -516,10 +536,9 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
   const screen = pick('screen', SCREENS[platform]);
   const workArea = WORK_AREA[platform];
   const rtt = pick('rtt', RTTS), downlink = pick('downlink', DOWNLINKS);
-  const deviceMemory = pick('memory', MEMORY), gpu = pick('gpu', GPUS[platform]);
-  const [lo, hi] = PHYSICAL_MIB[deviceMemory];
-  const physicalMiB = pick('physmem', Array.from({ length: (hi - lo) / 10 + 1 }, (_, i) => [lo + 10 * i, 1] as const));
-  return {
+  const deviceMemory = pick('memory', MEMORY);
+  const gpu = pick('gpu', (camo ? GPUS : { ...GPUS, ...GPUS_V1 })[platform]);
+  const fp: Fingerprint = {
     v: FINGERPRINT_VERSION,
     platform,
     userAgent: `Mozilla/5.0 (${os.ua}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
@@ -538,13 +557,16 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
       width: Math.min(screen.width, MAX_WINDOW.width),
       height: Math.min(screen.height - workArea.top - workArea.bottom, MAX_WINDOW.height),
     },
-    hardwareConcurrency: pick('cores', CORES[platform]),
+    hardwareConcurrency: pick('cores', camo ? CORES[platform] : CORES_V1),
     deviceMemory,
-    jsHeapSizeLimit: heapLimitFor(physicalMiB * 1024 * 1024),
-    webgl: { ...gpu, ...webglProfileFor(gpu.renderer) },
+    webgl: gpu,
     network: { rtt, downlink, effectiveType: effectiveTypeOf(rtt), sites: siteFigures(rtt, downlink, pick('netsalt', NET_SALTS)) },
     voices: voicesFor(platform, languages[0]),
   };
+  if (!camo) return fp;
+  const [lo, hi] = PHYSICAL_MIB[deviceMemory];
+  const physicalMiB = pick('physmem', Array.from({ length: (hi - lo) / 10 + 1 }, (_, i) => [lo + 10 * i, 1] as const));
+  return { ...fp, webgl: { ...gpu, ...webglProfileFor(gpu.renderer) }, jsHeapSizeLimit: heapLimitFor(physicalMiB * 1024 * 1024) };
 }
 
 /**

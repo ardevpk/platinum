@@ -133,32 +133,13 @@ const APP_LOG = '/var/log/pt-app.log';
  * and --disable-software-rasterizer without --enable-unsafe-swiftshader (together: no WebGL at
  * all; with SwiftShader allowed, WebGL renders on the CPU, and only on pages that ask for it).
  * They carry its stealth settings (no AutomationControlled, hover and pointer types of a
- * desktop) and leave out the GPU. Ours on top: the profile, the DevTools port, and fake capture
- * devices, so enumerateDevices lists the microphone, camera and speaker any desktop has
- * (unlabelled until a page is granted them, which a headless browser never is). The window,
- * screen, languages and UA come from the fingerprint (FINGERPRINT_FLAGS). IsolateSandboxedIframes is off, so a sandboxed srcdoc iframe stays in its
+ * desktop) and leave out the GPU. Ours on top: the profile, the DevTools port, media that may
+ * autoplay with sound (as before), and fake capture devices, so enumerateDevices lists the
+ * microphone, camera and speaker any desktop has (unlabelled until a page is granted them, which
+ * a headless browser never is). The window, screen, languages and UA come from the fingerprint
+ * (FINGERPRINT_FLAGS). IsolateSandboxedIframes is off, so a sandboxed srcdoc iframe stays in its
  * page's renderer and gets the page's init script (guest/stealth.cjs) before its own inline
  * script; in a renderer of its own, that script ran first and read Chromium's real values.
- *
- * Left out of the wrapper's list, because a page reads each of them and no desktop Chrome has it
- * (rebrowser's bot detector flags the first three; Dev, 2026-12-04, A/B on live browsers):
- *   --disable-popup-blocking: window.open with no user gesture opened a window (brotector's
- *     default mode then killed the tab's renderer: 11 of 12 runs, 0 of 3 without it). A click a
- *     client sends (Input.dispatchMouseEvent) is a gesture, and so is an evaluate with userGesture,
- *     which is how Playwright and Puppeteer evaluate: their window.open still opens.
- *   --disable-ipc-flooding-protection: 300 history.replaceState calls in a row all went through,
- *     where Chrome ignores those past 200 in 10 s.
- *   ThirdPartyStoragePartitioning (in --disable-features): a frame of a site nested in another
- *     site's read the first site's own localStorage. Chrome partitions it by the top-level site.
- *   --autoplay-policy=no-user-gesture-required: media played with sound before any gesture.
- *     Chrome's own policy plays it muted, or after a gesture (a click, an evaluate with userGesture).
- *   --hide-scrollbars: a scrollbar 0 px wide (Chrome's on Linux: 15 px). Headless screenshots of a
- *     page that scrolls now show its scrollbar, as headful ones always did; their size is the same.
- * And WebMCPTesting in --enable-features: it put ModelContext and WebMCPEvent on every page, which
- * Chrome 155 has only behind an origin trial (runtime_enabled_features.json5: "experimental"). A
- * page that holds the trial's token still gets them. DevToolsWebMCPSupport stays: a page sees
- * nothing of it, and the WebMCP CDP domain (which restricted CDP allows, cdp-filter.cjs) answers
- * with or without either (Chrome for Testing 155, 2026-12-04).
  *
  * --no-sandbox stays: the browser runs as the image's unprivileged user, and Chromium's own
  * sandbox needs unprivileged user namespaces, which this change has not proven in our guest
@@ -166,7 +147,7 @@ const APP_LOG = '/var/log/pt-app.log';
  */
 export const CHROMIUM_FLAGS = [
   '--headless=new', `--remote-debugging-port=${CHROMIUM_CDP_PORT}`, `--user-data-dir=${PROFILE_DIR}`,
-  '--use-fake-device-for-media-stream', '--enable-unsafe-swiftshader',
+  '--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--enable-unsafe-swiftshader',
   '--disable-background-networking', '--disable-component-update',
   '--allow-pre-commit-input',
   '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
@@ -177,21 +158,22 @@ export const CHROMIUM_FLAGS = [
   '--disable-features=AcceptCHFrame,AutoExpandDetailsElement,AvoidUnnecessaryBeforeUnloadCheckSync,'
     + 'CertificateTransparencyComponentUpdater,DeferRendererTasksAfterInput,DestroyProfileOnBrowserClose,'
     + 'DialMediaRouteProvider,ExtensionManifestV2Disabled,GlobalMediaControls,HttpsUpgrades,ImprovedCookieControls,'
-    + 'IsolateSandboxedIframes,LazyFrameLoading,LensOverlay,MediaRouter,PaintHolding,Translate',
+    + 'IsolateSandboxedIframes,LazyFrameLoading,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,Translate',
   '--disable-field-trial-config', '--disable-gcm-registration', '--disable-gpu', '--disable-gpu-compositing',
-  '--disable-hang-monitor',
+  '--disable-hang-monitor', '--disable-ipc-flooding-protection', '--disable-popup-blocking',
   '--disable-prompt-on-repost', '--disable-renderer-backgrounding', '--disable-search-engine-choice-screen',
-  '--enable-features=DevToolsWebMCPSupport',
+  '--enable-features=WebMCPTesting,DevToolsWebMCPSupport',
   '--enable-use-zoom-for-dsf=false', '--export-tagged-pdf', '--force-color-profile=srgb',
-  '--hide-crash-restore-bubble', '--disable-gpu-process-crash-limit', '--disable-infobars', '--metrics-recording-only', '--no-default-browser-check',
+  '--hide-crash-restore-bubble', '--hide-scrollbars', '--disable-gpu-process-crash-limit', '--disable-infobars', '--metrics-recording-only', '--no-default-browser-check',
   '--no-first-run', '--no-sandbox', '--no-service-autorun', '--ozone-platform=headless', '--password-store=basic',
   '--silent-debugger-extension-api', '--unsafely-disable-devtools-self-xss-warnings', '--use-angle=swiftshader',
   '--use-gl=angle', '--use-mock-keychain',
 ];
 
 /**
- * The headful browser's flags: the headless list without what makes it headless. No --headless,
- * an X11 window instead of the headless platform.
+ * The headful browser's flags: the headless list without what makes it headless and what a
+ * desktop Chromium never has. No --headless, an X11 window instead of the headless platform,
+ * and scrollbars kept (a desktop Chromium's take 15 px of the viewport; none at all is a tell).
  * The window is maximized by the window manager, so outerWidth/outerHeight are the work area's
  * (HEADFUL_WORK_AREA); with --window-size beside it Chromium mapped a 1919x1079 window that was
  * never maximized (rig, 2026-11-29), so it has none.
@@ -200,11 +182,47 @@ export const CHROMIUM_FLAGS = [
  * carries --enable-unsafe-swiftshader and no --disable-software-rasterizer). The GPU process runs unsandboxed like every other Chromium
  * process here (--no-sandbox); the boundary stays the VM.
  */
-const HEADFUL_DROPPED = new Set(['--headless=new', '--ozone-platform=headless']);
+const HEADFUL_DROPPED = new Set(['--headless=new', '--ozone-platform=headless', '--hide-scrollbars']);
 export const HEADFUL_FLAGS = [
   ...CHROMIUM_FLAGS.filter((f) => !HEADFUL_DROPPED.has(f)),
   '--ozone-platform=x11', '--start-maximized',
 ];
+
+/**
+ * Camouflage wave 3 (browsers.camo_wave3, off by default): a browser whose create has it on for its
+ * org gets CAMO_ENV=3 in its env, and its supervisor starts Chromium with these lists instead (the
+ * file chromium-camo3.flags beside chromium.flags), and its CDP proxy injects the wave-3 init script
+ * (guest/stealth.cjs ptStealth3). With it off, Chromium's switches and the init script are the ones
+ * every browser had before, byte for byte (image.test.ts, stealth-lies.test.ts).
+ *
+ * Left out of the image wrapper's list, because a page reads each of them and no desktop Chrome has
+ * it (rebrowser's bot detector flags the first three; Dev, 2026-12-04, A/B on live browsers):
+ *   --disable-popup-blocking: window.open with no user gesture opened a window (brotector's
+ *     default mode then killed the tab's renderer: 11 of 12 runs, 0 of 3 without it). A click a
+ *     client sends (Input.dispatchMouseEvent) is a gesture, and so is an evaluate with userGesture,
+ *     which is how Playwright and Puppeteer evaluate: their window.open still opens.
+ *   --disable-ipc-flooding-protection: 300 history.replaceState calls in a row all went through,
+ *     where Chrome ignores those past 200 in 10 s.
+ *   ThirdPartyStoragePartitioning (in --disable-features): a frame of a site nested in another
+ *     site's read the first site's own localStorage. Chrome partitions it by the top-level site.
+ *   --autoplay-policy=no-user-gesture-required: media played with sound before any gesture.
+ *     Chrome's own policy plays it muted, or after a gesture (a click, an evaluate with userGesture).
+ *   --hide-scrollbars (headless): a scrollbar 0 px wide (Chrome's on Linux: 15 px). Viewport
+ *     screenshots keep their size; a full-page one of a page that scrolls is 15 px narrower, as a
+ *     headful browser's always was.
+ * And WebMCPTesting in --enable-features: it put ModelContext and WebMCPEvent on every page, which
+ * Chrome 155 has only behind an origin trial (runtime_enabled_features.json5: "experimental"). A
+ * page that holds the trial's token still gets them. DevToolsWebMCPSupport stays: a page sees
+ * nothing of it, and the WebMCP CDP domain (which restricted CDP allows, cdp-filter.cjs) answers
+ * with or without either (Chrome for Testing 155, 2026-12-04).
+ */
+export const CAMO_ENV = 'PT_BROWSER_CAMO';
+const CAMO3_DROPPED = new Set(['--disable-popup-blocking', '--disable-ipc-flooding-protection', '--autoplay-policy=no-user-gesture-required', '--hide-scrollbars']);
+const camo3 = (flags: readonly string[]) => flags.filter((f) => !CAMO3_DROPPED.has(f)).map((f) =>
+  f.startsWith('--disable-features=') ? `--disable-features=${f.slice(19).split(',').filter((x) => x !== 'ThirdPartyStoragePartitioning').join(',')}`
+    : f.startsWith('--enable-features=') ? `--enable-features=${f.slice(18).split(',').filter((x) => x !== 'WebMCPTesting').join(',')}` : f);
+export const CHROMIUM_FLAGS_CAMO3 = camo3(CHROMIUM_FLAGS);
+export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
 
 /**
  * The page every Chromium start opens, headless or headful, full or restricted CDP. Without one,
@@ -416,21 +434,22 @@ const minifier = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, 
 /** The same with local names shortened too, for the programs node runs (never the page script,
  *  whose function names a page can read). */
 const shrinker = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: true } } as TranspilerOpts);
-/** The page script minified, still strict. Bun's transpiler drops every "use strict" (it writes
- *  modules, which are strict anyway), but the page gets ptStealth's own text, called on its own: a
- *  sloppy function. Sloppy, its toString boxed a primitive receiver (a page read "String.toString"
- *  where Chrome says "Function.toString"), and its once-per-realm check never matched, so a service
- *  worker reached twice got two copies (creepjs: 7 lies there, Dev 2026-12-04). */
+/** The page script minified, the wave-3 one still strict. Bun's transpiler drops every
+ *  "use strict" (it writes modules, which are strict anyway), but the page gets the function's own
+ *  text, called on its own: a sloppy function. Sloppy, ptStealth3's toString would box a primitive
+ *  receiver and its once-per-realm check would never match, so a service worker reached twice got
+ *  two copies (creepjs: 7 lies there, Dev 2026-12-04). ptStealth (wave 3 off) stays as it shipped. */
 export function strictStealth(minified: string): string {
-  const out = minified.replace(/^function ptStealth\(([^)]*)\)\{/, (m) => `${m}"use strict";`);
-  if (out === minified) throw new Error('stealth.cjs: no ptStealth( at the start of the minified file to make strict');
+  const out = minified.replace(/function ptStealth3\(([^)]*)\)\{/, (m) => `${m}"use strict";`);
+  if (out === minified) throw new Error('stealth.cjs: no ptStealth3( in the minified file to make strict');
   return out;
 }
 
 /** Every guest file the supervisor writes into the run directory, in one packed JSON object
  *  that the image's node unpacks: one stream compresses across the files. */
-const guestBundle = (flags: readonly string[], extra: Record<string, string> = {}) => brotliCompressSync(JSON.stringify({
+const guestBundle = (flags: readonly string[], camoFlags: readonly string[], extra: Record<string, string> = {}) => brotliCompressSync(JSON.stringify({
   'chromium.flags': flags.join(' '),
+  'chromium-camo3.flags': camoFlags.join(' '),
   'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
   'stealth.cjs': strictStealth(minifier.transformSync(STEALTH_JS)),
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
@@ -453,7 +472,7 @@ for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRI
   if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
 }
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
-for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS, ...CHROMIUM_FLAGS_CAMO3, ...HEADFUL_FLAGS_CAMO3]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
 
 /** Set in the capture builder's environment only (BROWSER_RECIPE.capture_env). */
 const CAPTURE_ENV = 'PT_BROWSER_CAPTURE';
@@ -610,7 +629,7 @@ const guestScripts = (display: boolean, capture: boolean): Record<string, string
  * the fingerprint's switches and TZ, so they win; a browser with a fingerprint gets none for its
  * languages or timezone (service.ts setUpProxy), only the proxy's own.
  */
-function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
+function supervisor(flags: readonly string[], camoFlags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
   return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR} L=${LAUNCH_DIR}
 ${DROP_IMAGE_CA}
@@ -619,7 +638,7 @@ rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
 chmod 711 $L
 chmod 700 ${WBA_DIR}
-echo ${guestBundle(flags, guestScripts(display, capture))} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
+echo ${guestBundle(flags, camoFlags, guestScripts(display, capture))} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
 sh $R/policy.sh
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
@@ -648,7 +667,8 @@ while :; do
   fi
   x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL} ${fingerprintFlags} $x &
+  cf=chromium.flags; [ "$${CAMO_ENV}" = 3 ] && cf=chromium-camo3.flags
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!
@@ -659,9 +679,9 @@ ${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROW
 done`;
 }
 
-export const BROWSER_SUPERVISOR = supervisor(CHROMIUM_FLAGS, FINGERPRINT_FLAGS, false, true);
+export const BROWSER_SUPERVISOR = supervisor(CHROMIUM_FLAGS, CHROMIUM_FLAGS_CAMO3, FINGERPRINT_FLAGS, false, true);
 /** The headful browser's: the same, plus its display, and Chromium drawing on it. */
-export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, HEADFUL_FINGERPRINT_FLAGS, true, true);
+export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, HEADFUL_FLAGS_CAMO3, HEADFUL_FINGERPRINT_FLAGS, true, true);
 
 /** The build writes an explicit entrypoint into the guest as `exec sh -c "<entrypoint>"`
  *  (infra/scripts/template-from-docker.sh), so the script goes in escaped for double quotes. */
