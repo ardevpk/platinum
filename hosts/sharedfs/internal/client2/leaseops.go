@@ -429,7 +429,17 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 		for s := range snap {
 			list = append(list, s)
 		}
-		miss, err := c.st.missing(ctx, list)
+		// One chunk (an fsync of a small write): PUT it without asking
+		// first. A chunk just written is almost never stored already, and
+		// a PUT of one that is costs its bytes, not correctness (metad
+		// claims the stored copy as /chunks/missing would); the question
+		// is a round trip on every fsync.
+		miss, err := list, error(nil)
+		if len(list) > 1 {
+			tm := track("c:up_missing")
+			miss, err = c.st.missing(ctx, list)
+			tm.done()
+		}
 		pctx, stop := c.progressCtx()
 		defer stop()
 		if err == nil {
@@ -442,7 +452,9 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 				go func(s string) {
 					defer func() { <-sem; wg.Done() }()
 					cctx, cancel := context.WithTimeout(pctx, putMax(c))
+					tp := track("c:up_put")
 					e := c.st.putChunk(cctx, s, snap[s])
+					tp.done()
 					cancel()
 					if e != nil {
 						emu.Lock()

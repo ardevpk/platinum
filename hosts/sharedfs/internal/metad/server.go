@@ -536,6 +536,13 @@ func (s *Server) httpHandler() http.Handler {
 		if !ok {
 			return
 		}
+		// counted from here, its body still arriving: an upload batch
+		// waits for it rather than leaving without it (packer.go)
+		arrived := func() {}
+		if r.Header.Get("X-Sfs-Replica") == "" {
+			arrived = cs.arrival()
+		}
+		defer arrived()
 		b, err := readChunkBody(r)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
@@ -551,7 +558,7 @@ func (s *Server) httpHandler() http.Handler {
 			err = cs.putLocalF(sha, b, false, false, fc)
 			w.Header().Set("X-Sfs-Durability", "node")
 		} else {
-			err = cs.putReplicatedF(sha, b, false, fc)
+			err = cs.putReplicatedA(sha, b, false, fc, arrived)
 			w.Header().Set("X-Sfs-Durability", cs.Durability())
 		}
 		if errors.Is(err, ErrDiskLow) {
