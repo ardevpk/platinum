@@ -1,5 +1,5 @@
 // The CDP proxy on the browser's one exposed port (image.ts BROWSER_PORT), run by node from the
-// image as the browser user. Five jobs:
+// image as the browser user. Six jobs:
 //
 // 1. Clients. Chromium's DevTools server stays on 127.0.0.1 and accepts a WebSocket only at
 //    /devtools/browser/<id>, with a Host of an IP or localhost; a client's URL is the edge's host
@@ -87,6 +87,15 @@
 //    at once. A client that closes its last page and opens another within that second is never
 //    fought. A page counts until Chromium destroys it: a crashed tab is still a tab. Clients and
 //    connections play no part, and the keeper never closes a page.
+//
+// 6. A live link limited to origins (origin-guard.cjs). The control plane opens such a link's
+//    connection with `?pt_origins=<rules>`. Before it reaches Chromium, a session of the guard's
+//    own pauses every document request in the browser, and a top-level one the rules do not allow
+//    is aborted (the tab stays where it was) and the connection is told; the connection's own
+//    navigation to such a URL is answered with an error. It hears its rules first, after the
+//    handshake, and the control plane waits for exactly them; a guard that cannot start refuses
+//    the connection (503), and one that stops closes it. Other connections' navigations leave
+//    tickets, so the agent is not limited. The pause ends with the last limited connection.
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -400,7 +409,7 @@ const FLUSH = 'function (k, n) { const q = this(k); if (Array.isArray(q)) for (c
 /** Relays one client connection (c, the client's side; u, Chromium's socket with the upgrade
  *  request written) and answers the client's Runtime.enable on pages, frames and workers itself
  *  (part 4). Chromium's handshake answer goes on as it is; any error closes both. */
-function hide(c, u, first) {
+function hide(c, u, first, guarded) {
   const sessions = new Map(), mine = new Map(), worlds = new Map();
   let next = FIRST_ID, gen = 0;
   const close = (e) => { if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG); c.destroy(); u.destroy(); };
@@ -493,6 +502,7 @@ function hide(c, u, first) {
   const fromClient = frames(true, (p, raw, op) => {
     if (!p) return write(u, c, raw);
     const text = p.toString();
+    if (originGuard && originGuard.command(text, guarded, sessions, toClient)) return;
     let m = null;
     if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)
       || text.includes('--playwright--set--content--')) {
@@ -576,6 +586,8 @@ function hide(c, u, first) {
         answer = null;
         // A refusal (no WebSocket) goes on as it came.
         if (!ok) { u.removeAllListeners('data'); u.on('data', (x) => write(c, u, x)); return write(c, u, rest); }
+        // A limited live link's connection hears its rules before anything of Chromium's (part 6).
+        if (guarded) guarded.attach(toClient);
         d = rest;
       }
       if (d.length) fromChromium(d);
@@ -602,11 +614,23 @@ function cdpFilter() {
 }
 
 const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+
+// A live link limited to origins (part 6, origin-guard.cjs), beside this file as stealth.cjs is. A
+// proxy without it serves every other connection and refuses a limited one (503).
+let guardJs = null, originGuard = null;
+try {
+  guardJs = require(path.join(path.dirname(process.argv[1]), 'origin-guard.cjs'));
+  originGuard = guardJs.createGuard({ browserPath, port: CHROMIUM_PORT, log });
+} catch (e) { log('origin guard: not loaded, limited live links are refused:', e.message); }
 const srv = http.createServer((q, r) => { r.writeHead(404, { 'content-length': 0 }).end(); });
 srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
   if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
+  // A limited live link's rules (part 6): none asked, or a list that is not one is refused.
+  if (!guardJs && /pt_origins/i.test(q.url || '')) return refuse(c, '503 Service Unavailable');
+  const rules = guardJs ? guardJs.rulesOf(q.url || '/') : undefined;
+  if (rules === null) return refuse(c, '400 Bad Request');
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   for (const end = Date.now() + INJECTOR_WAIT_MS; !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
   let path = await browserPath();
@@ -618,10 +642,19 @@ srv.on('upgrade', async (q, c, head) => {
   // Asked last, so a filter the create wrote while this upgrade waited is the one it gets.
   const f = cdpFilter(), events = consoleEvents();
   if (f === false) return refuse(c, '503 Service Unavailable');
+  // Its pause is on before the connection reaches Chromium; a guard that cannot start refuses it.
+  let guarded;
+  if (rules) {
+    const held = await originGuard.open(rules, { kill: () => c.destroy() });
+    if (!held) return refuse(c, '503 Service Unavailable');
+    if (c.destroyed) return held.close();
+    c.on('close', held.close);
+    guarded = { rules, attach: held.attach };
+  }
   let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:' + CHROMIUM_PORT + '\r\n';
   for (let i = 0; i < q.rawHeaders.length; i += 2) {
     const h = q.rawHeaders[i].toLowerCase();
-    if (keep.has(h) && !(h === 'sec-websocket-extensions' && (f || !events))) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
+    if (keep.has(h) && !(h === 'sec-websocket-extensions' && (f || !events || guarded))) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
   }
   const u = net.connect(CHROMIUM_PORT, '127.0.0.1');
   const end = () => { u.destroy(); c.destroy(); };
@@ -629,15 +662,15 @@ srv.on('upgrade', async (q, c, head) => {
   u.on('connect', () => {
     u.setNoDelay(true); c.setNoDelay(true);
     u.write(req + '\r\n');
-    if (events) {
+    if (events && !guarded) {
       if (f) return f.relay(c, u, head, log);
       if (head && head.length) u.write(head);
       return void (u.pipe(c), c.pipe(u));
     }
-    if (!f) return hide(c, u, head);
+    if (!f) return hide(c, u, head, guarded);
     const [a, b] = require('stream').duplexPair();
     f.relay(c, a, head, log);
-    hide(b, u);
+    hide(b, u, undefined, guarded);
   });
 });
 srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0');
