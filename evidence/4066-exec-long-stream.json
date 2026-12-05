@@ -1,7 +1,7 @@
 {
  "schema": "platinum.feature-evidence/v1",
  "feature": "exec-long-stream",
- "pr": 4105,
+ "pr": 4066,
  "commit": "ec2460185c687962a583f32d76ab715f0519f955",
  "claim": "An org with execLongStream runs a command up to 290 s over one /exec, streamed; others keep the ~85 s clamp exactly as on main.",
  "metrics": [
@@ -97,10 +97,11 @@
  ],
  "rollback": "Unset execLongStream for the org (flags.exec_long_stream is off by default): its calls are clamped to ~85 s again. Or revert this PR.",
  "links": [
-  "https://github.com/kortix-ai/platinum/pull/4105",
+  "https://github.com/kortix-ai/platinum/pull/4066",
   "apps/api/src/api/sandboxes.ts",
   "apps/api/src/streamHolds.ts",
   "verify/giga/checks_exec.py",
-  "docs/exec.md"
+  "docs/exec.md",
+  "folded from #4105"
  ]
 }

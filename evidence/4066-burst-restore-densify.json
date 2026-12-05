@@ -1,7 +1,7 @@
 {
  "schema": "platinum.feature-evidence/v1",
  "feature": "burst-restore-densify",
- "pr": 4068,
+ "pr": 4066,
  "commit": "e2e14119efe332567e4a516b75327997f56d1137",
  "claim": "An org with templateDensify / restoreFastNet gets a dense capture rootfs (slowest burst clone 1,290 to 14 ms) and restores without the shell MAC stamp; off unless set.",
  "metrics": [
@@ -107,8 +107,9 @@
  ],
  "rollback": "Unset templateDensify / restoreFastNet for the org (both flags default off): captures stay sparse and restores run the MAC stamp. Captures already densified stay dense (same bytes). Or revert this PR.",
  "links": [
-  "https://github.com/kortix-ai/platinum/pull/4068",
+  "https://github.com/kortix-ai/platinum/pull/4066",
   "hosts/host-agent/cmd/host-agent/densify.go",
-  "verify/giga/checks_stateful_template.py"
+  "verify/giga/checks_stateful_template.py",
+  "folded from #4068"
  ]
 }

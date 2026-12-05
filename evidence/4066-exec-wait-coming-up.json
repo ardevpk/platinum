@@ -1,7 +1,7 @@
 {
  "schema": "platinum.feature-evidence/v1",
  "feature": "exec-wait-coming-up",
- "pr": 4101,
+ "pr": 4066,
  "commit": "735958dd1c4ed6389ed39570f99ef9abe9e99af5",
  "claim": "An org with execWaitComingUp gets its command run right after POST /resume instead of 409 sandbox_not_running; off unless set for the org.",
  "metrics": [
@@ -59,8 +59,9 @@
  ],
  "rollback": "Revert this PR, or unset execWaitComingUp for the org: with flags.exec_wait_coming_up off (the default) every call is answered as on main.",
  "links": [
-  "https://github.com/kortix-ai/platinum/pull/4101",
+  "https://github.com/kortix-ai/platinum/pull/4066",
   "apps/api/src/api/sandboxes.ts",
-  "verify/giga/checks_exec_coming_up.py"
+  "verify/giga/checks_exec_coming_up.py",
+  "folded from #4101"
  ]
 }
