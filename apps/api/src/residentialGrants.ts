@@ -212,7 +212,7 @@ export const RESIDENTIAL_EXIT_KEY = 'residentialExitKey';
 export const RESIDENTIAL_EXIT_RACE_KEY = 'residentialExitRaceUntil';
 const EXIT_KEY_SHAPE = /^[0-9a-f]{16}$/;
 /** The longest a grant waits for a race, whatever the race's own deadline says. */
-export const EXIT_RACE_GRANT_WAIT_MS = 3_000;
+export const EXIT_RACE_GRANT_WAIT_MS = 4_500;
 const EXIT_RACE_POLL_MS = 40;
 
 /** The race winner recorded on a sandbox row, or null. Never for a browser from a saved

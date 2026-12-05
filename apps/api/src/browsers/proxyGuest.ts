@@ -21,7 +21,7 @@
 //
 //   node fwd.js serve <conf>        listen on 127.0.0.1:<conf.l> until killed
 //   node fwd.js probe <conf>|direct <url>  one HTTPS GET of <url> through the upstream; prints
-//                                   {"ok":true,"status":n,"body":{...}|null} or
+//                                   {"ok":true,"status":n,"body":{...}|null[,"text":"..."]} or
 //                                   {"ok":false,"code":"proxy_auth_failed"|"proxy_unreachable"|"proxy_refused","error":"..."}
 //
 // Nothing it prints or logs carries the credentials.
@@ -188,7 +188,9 @@ async function probe() {
     }
     let json = null;
     try { json = JSON.parse(body.toString('utf8')); } catch {}
-    say({ ok: true, status, body: json && typeof json === 'object' ? json : null });
+    // A body that is not JSON (the exit check's trace: ip=, loc=) comes back as its first 2 KB of text.
+    const obj = json && typeof json === 'object' ? json : null;
+    say(obj || !status || !body.length ? { ok: true, status, body: obj } : { ok: true, status, body: null, text: body.subarray(0, 2048).toString('utf8') });
   });
 }
 

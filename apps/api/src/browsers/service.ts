@@ -25,7 +25,7 @@ import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, 
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { cfgBool, K } from '../config';
+import { browserExitRaceEnabled, cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -37,7 +37,7 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
-import { startExitRace } from './exitRace';
+import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -529,11 +529,23 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null, launch = true,
+  follow?: (geo: Geo) => Fingerprint | null, launch = true, raced?: Promise<ExitRaceSettled> | null, parallel = false,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch }); }
-  catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
+  try {
+    // With the exit race on (exitRace.ts), its answer is the exit check: the winner's IP and
+    // country, through the session the sandbox now uses. No exit within its budget fails the
+    // create at once, with what each try saw. A winner the sandbox could not keep (a grant took
+    // its own session first) leaves the check to the guest, as with the race off.
+    const r = raced ? await raced : null;
+    if (r && !r.win && r.tried > 0) {
+      throw new BrowserError(502, 'proxy_exit_unreachable',
+        `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
+        + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). Create the browser again${r.country ? ', or pick another country' : ''}`);
+    }
+    const exit = r?.win && r.kept ? { ip: r.win.ip, country: r.win.country } : undefined;
+    applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch, exit, parallel });
+  } catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
@@ -628,7 +640,12 @@ async function initialize(
     });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     // The winner goes on the sandbox as soon as both exist; its first grant waits for it.
-    if (race && sandboxId) void race.settle(sandboxId);
+    // The winner goes on the sandbox as soon as both exist (its first grant waits for it); the exit
+    // step reads the outcome. With the race on and no race (a profile's browser), the guest's
+    // lookup and check run side by side (proxy.ts `parallel`).
+    const raced = race && sandboxId ? race.settle(sandboxId) : null;
+    if (raced) raced.catch(() => {});
+    const parallelCheck = !race && proxy?.type === 'managed' && browserExitRaceEnabled(auth.orgId);
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.
@@ -658,7 +675,7 @@ async function initialize(
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false, raced, parallelCheck);
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
@@ -666,7 +683,7 @@ async function initialize(
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy, raced, parallelCheck);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

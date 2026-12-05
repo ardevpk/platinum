@@ -686,6 +686,63 @@ dbTest('a managed proxy whose exit answers nothing fails the create with proxy_e
   exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 }, 30_000);
 
+dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exit_ip recorded); no exit within its budget fails the create at once', async () => {
+  const { exitRaceSeams, EXIT_RACE_BUDGET_MS } = await import('../browsers/exitRace');
+  const { cfgJson } = await import('../config');
+  const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...before, [orgA]: { ...((before as any)[orgA] ?? {}), browserExitRace: true } }, 'browsers.int.test');
+  await loadConfig();
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+  exitRaceSeams.allowed = async () => true;
+  exitRaceSeams.candidates = (_o, _c, keys) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) });
+  let asked: string | null | undefined;
+  try {
+    exitRaceSeams.race = async (c, opts) => {
+      asked = opts?.country;
+      return { win: { key: c[1]!.key, index: 1, ms: 640, ip: '198.51.100.61', country: 'BA', wrongCountry: false }, tried: 2, seen: ['a', 'b'], ms: 640 };
+    };
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'raced', proxy: { type: 'managed', country: 'BA' } });
+    expect(r.status).toBe(201);
+    expect(asked).toBe('ba');
+    expect(r.body.proxy.exit_ip).toBe('198.51.100.61');
+    expect(r.body.proxy.country).toBe('BA');
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe')).toEqual([]);
+    const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
+    expect(typeof create.service.residentialExitRaceUntil).toBe('number');
+    const [sbx] = await pg`SELECT metadata FROM sandboxes WHERE id = ${r.body.sandbox_id}`;
+    expect(sbx.metadata.residentialExitKey).toMatch(/^[0-9a-f]{16}$/);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+
+    guestCalls.length = 0; calls.length = 0;
+    exitRaceSeams.race = async () => ({ win: null, tried: 4, seen: ['no answer within 4000 ms after 4000 ms', 'the proxy answered 502 after 900 ms'], ms: EXIT_RACE_BUDGET_MS });
+    const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'no-exit', proxy: { type: 'managed', country: 'ME' } });
+    expect([dead.status, dead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect(dead.body.error).toContain(`no residential exit in ME answered within ${EXIT_RACE_BUDGET_MS} ms (4 tried`);
+    expect(dead.body.error).toContain('the proxy answered 502');
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe')).toEqual([]);
+    const [row] = await pg`SELECT sandbox_id, failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'no-exit'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
+
+    // A profile's browser is not raced: its guest runs the lookup and the check side by side.
+    guestCalls.length = 0;
+    let raced = 0;
+    exitRaceSeams.race = async () => { raced++; return { win: null, tried: 0, seen: [], ms: 0 }; };
+    const p = await call(orgA, 'POST', '/v1/browsers/profiles', { name: `race-profile-${Date.now()}` });
+    const pr = await call(orgA, 'POST', '/v1/browsers', { name: 'profiled', profile_id: p.body.id, proxy: { type: 'managed', country: 'US' } });
+    expect(pr.status).toBe(201);
+    expect(raced).toBe(0);
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path).sort()).toEqual([EXIT_CHECK_URL, GEO_LOOKUP_URL].sort());
+    await call(orgA, 'DELETE', `/v1/browsers/${pr.body.id}`);
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${p.body.id}`);
+  } finally {
+    delete exitRaceSeams.race; delete exitRaceSeams.allowed; delete exitRaceSeams.candidates;
+    await setConfig(K.ORG_OVERRIDES, before, 'browsers.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
 dbTest('after an upgrade changes the recipe, creates use the previous template and build the current one once', async () => {
   await setFlag(true);
   bootState = 'running';

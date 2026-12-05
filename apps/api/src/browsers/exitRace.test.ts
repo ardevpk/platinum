@@ -1,7 +1,9 @@
-// The exit race (exitRace.ts): the probe opens what Chromium's first connection opens through a
-// residential exit (a CONNECT, then TLS with the target over it), and the race keeps the session
-// whose probe finished first, closing the others at that moment. Driven here through local
-// stand-ins: HTTP CONNECT proxies with a chosen delay or answer, in front of a real TLS server.
+// The exit race (exitRace.ts): the probe makes the smallest real request a page would through a
+// residential exit (a CONNECT, TLS with the target over it, one GET of the trace that names the
+// exit's IP and country), and the race keeps the first session that answers from the asked
+// country, hedging with more sessions when the first ones are slow, all within its budget.
+// Driven here through local stand-ins: HTTP CONNECT proxies with a chosen delay or answer, in
+// front of real TLS servers that answer a trace for a chosen country.
 //
 // Run: cd apps/api && bun test src/browsers/exitRace.test.ts
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -10,16 +12,40 @@ import tls from 'node:tls';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EXIT_RACE_CANDIDATES, EXIT_RACE_HOLD_MS, probeExit, raceExits, startExitRace } from './exitRace';
+import {
+  EXIT_RACE_BUDGET_MS, EXIT_RACE_CANDIDATES, EXIT_RACE_HOLD_MS, parseTrace, probeExit, raceExits, startExitRace,
+  type ExitRaceOutcome, type ExitTarget,
+} from './exitRace';
 import { exitRaceSessionKey } from '../residentialProxy';
 
-let dir = '', ca = '', tlsServer: tls.Server, tlsPort = 0;
-const target = { host: 'localhost', port: 0 };
+let dir = '', ca = '', key: Buffer;
+const servers = new Map<string, { srv: tls.Server; port: number }>();
+const target: ExitTarget = { host: 'localhost', port: 443, path: '/cdn-cgi/trace' };
+
+/** A TLS server that answers every GET with a trace from `country` ('' = no ip line, 'http500' = a 500). */
+async function exitSite(country: string): Promise<number> {
+  const had = servers.get(country);
+  if (had) return had.port;
+  const srv = tls.createServer({ key, cert: ca }, (s) => {
+    s.on('error', () => {});
+    s.once('data', () => {
+      if (country === 'http500') return void s.end('HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n');
+      const body = country ? `fl=1\nh=www.cloudflare.com\nip=203.0.113.${country.charCodeAt(0)}\nts=1\nloc=${country}\ntls=TLSv1.3\n` : 'fl=1\nloc=US\n';
+      s.end(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as net.AddressInfo).port;
+  servers.set(country, { srv, port });
+  return port;
+}
 
 type Proxy = { url: string; heads: string[]; closed: number; open: number; close: () => void };
-/** A CONNECT proxy that answers `answer` after `delayMs` (or never, with 'stall'), then relays to the TLS server. */
-async function proxy(delayMs: number, answer: 200 | 407 | 502 | 'stall' = 200, auth = 'u:p'): Promise<Proxy> {
+/** A CONNECT proxy that answers `answer` after `delayMs` (or never, with 'stall'), then relays to
+ *  the exit site of `country`. */
+async function proxy(delayMs: number, answer: 200 | 407 | 502 | 'stall' = 200, auth = 'u:p', country = 'US'): Promise<Proxy> {
   const p: Proxy = { url: '', heads: [], closed: 0, open: 0, close: () => {} };
+  const sitePort = await exitSite(country);
   const srv = net.createServer((c) => {
     p.open++;
     c.on('close', () => { p.closed++; });
@@ -35,7 +61,7 @@ async function proxy(delayMs: number, answer: 200 | 407 | 502 | 'stall' = 200, a
       setTimeout(() => {
         if (c.destroyed) return;
         if (answer !== 200) { c.end(`HTTP/1.1 ${answer} No\r\nContent-Length: 0\r\n\r\n`); return; }
-        const up = net.connect({ host: '127.0.0.1', port: tlsPort }, () => {
+        const up = net.connect({ host: '127.0.0.1', port: sitePort }, () => {
           c.write('HTTP/1.1 200 Connection established\r\n\r\n');
           c.pipe(up); up.pipe(c);
         });
@@ -58,36 +84,48 @@ beforeAll(async () => {
     '-addext', 'subjectAltName=DNS:localhost', '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')]);
   if (gen.exitCode !== 0) throw new Error(`openssl: ${gen.stderr.toString()}`);
   ca = readFileSync(join(dir, 'cert.pem'), 'utf8');
-  tlsServer = tls.createServer({ key: readFileSync(join(dir, 'key.pem')), cert: ca }, (s) => { s.on('error', () => {}); });
-  await new Promise<void>((r) => tlsServer.listen(0, '127.0.0.1', r));
-  tlsPort = (tlsServer.address() as net.AddressInfo).port;
-  target.port = 443;
+  key = readFileSync(join(dir, 'key.pem'));
 });
-afterAll(() => { tlsServer?.close(); rmSync(dir, { recursive: true, force: true }); });
+afterAll(() => { for (const { srv } of servers.values()) srv.close(); rmSync(dir, { recursive: true, force: true }); });
 
 const trust = () => ({ ca });
+const probe = (u: string, t: ExitTarget, ms: number, sig: AbortSignal) => probeExit(u, t, ms, sig, trust());
+const cand = (i: number, p: Proxy) => ({ key: String.fromCharCode(97 + i).repeat(16), url: p.url });
+
+test('parseTrace: the exit IP and its country from Cloudflare\'s trace; no IP is no answer', () => {
+  expect(parseTrace('fl=1\nip=93.87.1.2\nloc=RS\n')).toEqual({ ip: '93.87.1.2', country: 'RS' });
+  expect(parseTrace('ip=2001:db8::1\nloc=XX\n')).toEqual({ ip: '2001:db8::1', country: null });
+  expect(parseTrace('ip=1.2.3.4\n')).toEqual({ ip: '1.2.3.4', country: null });
+  expect(parseTrace('loc=US\n')).toBeNull();
+  expect(parseTrace('ip=<script>\n')).toBeNull();
+});
 
 describe('probeExit', () => {
-  test('a CONNECT to the target with the grant\'s credentials, then a checked TLS handshake: resolves its time', async () => {
-    const p = await proxy(50, 200, 'us@r:p:ss/w');
-    const ms = await probeExit(p.url, target, 5000, undefined, trust());
-    expect(ms).toBeGreaterThanOrEqual(45);
-    expect(ms).toBeLessThan(3000);
+  test('a CONNECT with the grant\'s credentials, a checked TLS handshake and one GET: resolves its time, the exit IP and country', async () => {
+    const p = await proxy(50, 200, 'us@r:p:ss/w', 'BA');
+    const a = await probeExit(p.url, target, 5000, undefined, trust());
+    expect(a.ms).toBeGreaterThanOrEqual(45);
+    expect(a.ms).toBeLessThan(3000);
+    expect(a).toMatchObject({ ip: `203.0.113.${'B'.charCodeAt(0)}`, country: 'BA' });
     expect(p.heads[0]).toStartWith('CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n');
     expect(p.heads[0]).toContain(`Proxy-Authorization: Basic ${Buffer.from('us@r:p:ss/w').toString('base64')}`);
     p.close();
   });
 
-  test('a refused CONNECT, an untrusted certificate, a stall and an abort each reject, and close the connection', async () => {
+  test('a refused CONNECT, an untrusted certificate, a 500, an answer with no IP, a stall and an abort each reject, and close', async () => {
     const refused = await proxy(0, 502);
     await expect(probeExit(refused.url, target, 5000, undefined, trust())).rejects.toThrow(/answered 502/);
     const auth = await proxy(0, 407);
     await expect(probeExit(auth.url, target, 5000, undefined, trust())).rejects.toThrow(/answered 407/);
     const ok = await proxy(0);
     await expect(probeExit(ok.url, target, 5000)).rejects.toThrow(); // no test CA: the certificate is checked
+    const five = await proxy(0, 200, 'u:p', 'http500');
+    await expect(probeExit(five.url, target, 5000, undefined, trust())).rejects.toThrow(/answered 500/);
+    const noIp = await proxy(0, 200, 'u:p', '');
+    await expect(probeExit(noIp.url, target, 5000, undefined, trust())).rejects.toThrow(/no exit IP/);
     const stall = await proxy(0, 'stall');
     const t0 = Date.now();
-    await expect(probeExit(stall.url, target, 300, undefined, trust())).rejects.toThrow(/timed out/);
+    await expect(probeExit(stall.url, target, 300, undefined, trust())).rejects.toThrow(/no answer within 300 ms/);
     expect(Date.now() - t0).toBeLessThan(2000);
     const ac = new AbortController();
     const pending = probeExit(stall.url, target, 10_000, ac.signal, trust());
@@ -95,7 +133,7 @@ describe('probeExit', () => {
     await expect(pending).rejects.toThrow(/aborted/);
     await Bun.sleep(100);
     expect(stall.closed).toBe(stall.open);
-    for (const p of [refused, auth, ok, stall]) p.close();
+    for (const p of [refused, auth, ok, five, noIp, stall]) p.close();
   });
 
   test('a URL that is not http://host:port is refused before any dial', async () => {
@@ -105,30 +143,80 @@ describe('probeExit', () => {
 });
 
 describe('raceExits', () => {
-  test('the session whose handshake finishes first wins, at that moment, and the slower one is closed', async () => {
-    const slow = await proxy(1200), fast = await proxy(30);
+  test('the first answer from the asked country wins at that moment, and the slower one is closed', async () => {
+    const slow = await proxy(1200, 200, 'u:p', 'BA'), fast = await proxy(30, 200, 'u:p', 'BA');
     const t0 = Date.now();
-    const w = await raceExits([{ key: 'aaaaaaaaaaaaaaaa', url: slow.url }, { key: 'bbbbbbbbbbbbbbbb', url: fast.url }],
-      { target, budgetMs: 5000, probe: (u, t, ms, sig) => probeExit(u, t, ms, sig, trust()) });
-    expect(w?.key).toBe('bbbbbbbbbbbbbbbb');
-    expect(w?.index).toBe(1);
+    const o = await raceExits([cand(0, slow), cand(1, fast)], { target, budgetMs: 5000, hedgeMs: 3000, country: 'ba', probe });
+    expect(o.win).toMatchObject({ key: 'b'.repeat(16), index: 1, country: 'BA', wrongCountry: false });
+    expect(o.tried).toBe(2);
     expect(Date.now() - t0).toBeLessThan(1000);
     await Bun.sleep(100);
     expect(slow.closed).toBe(slow.open); // aborted when the other won, not left to finish
     slow.close(); fast.close();
   });
 
-  test('a failed candidate is passed over; none at all, or none within the budget, is no winner', async () => {
-    const bad = await proxy(0, 502), good = await proxy(200);
-    const probe = (u: string, t: typeof target, ms: number, sig: AbortSignal) => probeExit(u, t, ms, sig, trust());
-    expect((await raceExits([{ key: 'a'.repeat(16), url: bad.url }, { key: 'b'.repeat(16), url: good.url }], { target, budgetMs: 5000, probe }))?.key).toBe('b'.repeat(16));
-    expect(await raceExits([{ key: 'a'.repeat(16), url: bad.url }], { target, budgetMs: 5000, probe })).toBeNull();
-    const stall = await proxy(0, 'stall');
+  test('an exit from another country does not win while one from the asked country may still answer', async () => {
+    const wrong = await proxy(20, 200, 'u:p', 'DE'), right = await proxy(400, 200, 'u:p', 'MK');
+    const o = await raceExits([cand(0, wrong), cand(1, right)], { target, budgetMs: 5000, hedgeMs: 3000, country: 'MK', probe });
+    expect(o.win).toMatchObject({ index: 1, country: 'MK', wrongCountry: false });
+    wrong.close(); right.close();
+  });
+
+  test('only exits from another country: the first of them, marked, once every try is over', async () => {
+    const a = await proxy(20, 200, 'u:p', 'DE'), b = await proxy(60, 200, 'u:p', 'AT');
+    const o = await raceExits([cand(0, a), cand(1, b)], { target, budgetMs: 5000, hedgeMs: 3000, country: 'ME', probe });
+    expect(o.win).toMatchObject({ index: 0, country: 'DE', wrongCountry: true });
+    expect(o.seen).toHaveLength(2);
+    a.close(); b.close();
+  });
+
+  test('the hedge: slow first sessions get two more beside them at hedgeMs, and the fastest of all wins', async () => {
+    const s1 = await proxy(0, 'stall'), s2 = await proxy(0, 'stall'), h1 = await proxy(50, 200, 'u:p', 'AL'), h2 = await proxy(2000, 200, 'u:p', 'AL');
     const t0 = Date.now();
-    expect(await raceExits([{ key: 'a'.repeat(16), url: stall.url }], { target, budgetMs: 250, probe })).toBeNull();
+    const o = await raceExits([cand(0, s1), cand(1, s2), cand(2, h1), cand(3, h2)], { target, budgetMs: 4000, hedgeMs: 300, country: 'AL', probe });
+    const took = Date.now() - t0;
+    expect(o.win).toMatchObject({ index: 2, country: 'AL' });
+    expect(o.tried).toBe(4);
+    expect(took).toBeGreaterThanOrEqual(300);
+    expect(took).toBeLessThan(1500);
+    await Bun.sleep(100);
+    for (const p of [s1, s2, h2]) expect(p.closed).toBe(p.open);
+    for (const p of [s1, s2, h1, h2]) p.close();
+  });
+
+  test('first sessions that fail at once start the rest before the hedge', async () => {
+    const r1 = await proxy(0, 502), r2 = await proxy(0, 502), good = await proxy(30, 200, 'u:p', 'RS');
+    const t0 = Date.now();
+    const o = await raceExits([cand(0, r1), cand(1, r2), cand(2, good)], { target, budgetMs: 4000, hedgeMs: 2500, country: 'RS', probe });
+    expect(o.win).toMatchObject({ index: 2, country: 'RS' });
     expect(Date.now() - t0).toBeLessThan(1500);
-    expect(await raceExits([], { target, probe })).toBeNull();
-    for (const p of [bad, good, stall]) p.close();
+    expect(o.seen[0]).toMatch(/answered 502/);
+    for (const p of [r1, r2, good]) p.close();
+  });
+
+  test('the worst case is the budget: every session stalls, the race ends with no winner within it, all closed', async () => {
+    const ps = await Promise.all([0, 1, 2, 3].map(() => proxy(0, 'stall')));
+    const t0 = Date.now();
+    const o: ExitRaceOutcome = await raceExits(ps.map((p, i) => cand(i, p)), { target, budgetMs: 800, hedgeMs: 200, country: 'BA', probe });
+    const took = Date.now() - t0;
+    expect(o.win).toBeNull();
+    expect(o.tried).toBe(4);
+    expect(took).toBeGreaterThanOrEqual(780);
+    expect(took).toBeLessThan(1300);
+    await Bun.sleep(100);
+    for (const p of ps) { expect(p.closed).toBe(p.open); p.close(); }
+  });
+
+  test('a failed candidate is passed over; none at all is no winner, at once', async () => {
+    const bad = await proxy(0, 502), good = await proxy(200);
+    expect((await raceExits([cand(0, bad), cand(1, good)], { target, budgetMs: 5000, probe })).win?.key).toBe('b'.repeat(16));
+    const t0 = Date.now();
+    const o = await raceExits([cand(0, bad)], { target, budgetMs: 5000, probe });
+    expect(o.win).toBeNull();
+    expect(o.tried).toBe(1);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(await raceExits([], { target, probe })).toEqual({ win: null, tried: 0, seen: [], ms: 0 });
+    for (const p of [bad, good]) p.close();
   });
 });
 
@@ -137,6 +225,9 @@ describe('startExitRace', () => {
   const on = () => true;
   const yes = async () => true;
   const plan = (_org: string, _country: string | null, keys: string[]) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) });
+  const won = (c: Array<{ key: string }>, i: number): ExitRaceOutcome => ({
+    win: { key: c[i]!.key, index: i, ms: 321, ip: '198.51.100.9', country: 'US', wrongCountry: false }, tried: 2, seen: ['x', 'y'], ms: 321,
+  });
 
   test('only a managed-proxy browser without a profile, of an org that has the race', () => {
     expect(startExitRace('org_a', BRW, { country: 'US' }, null, { enabled: () => false, candidates: plan })).toBeNull();
@@ -145,39 +236,58 @@ describe('startExitRace', () => {
     expect(startExitRace('org_a', BRW, { country: 'US' }, null, { enabled: on, candidates: () => null })).toBeNull();
   });
 
-  test('races the browser\'s own candidate sessions, in the proxy\'s country, and records the winner with its provider', async () => {
+  test('races the browser\'s own candidate sessions in the proxy\'s country, records the winner with its provider, and answers it', async () => {
     let asked: { country: string | null; keys: string[] } | null = null;
+    let raceCountry: string | null | undefined;
     const recorded: unknown[] = [];
     const race = startExitRace('org_a', BRW, { country: 'US' }, null, {
       enabled: on, allowed: yes, now: () => 1_000,
       candidates: (o, country, keys) => { asked = { country, keys }; return plan(o, country, keys); },
-      race: async (c) => ({ key: c[1].key, index: 1, ms: 321 }),
-      record: async (sid, won) => { recorded.push([sid, won]); return true; },
+      race: async (c, opts) => { raceCountry = opts?.country; return won(c, 1); },
+      record: async (sid, w) => { recorded.push([sid, w]); return true; },
     })!;
     expect(race.until).toBe(1_000 + EXIT_RACE_HOLD_MS);
+    expect(EXIT_RACE_HOLD_MS).toBeGreaterThan(EXIT_RACE_BUDGET_MS);
     expect(asked!.country).toBe('us');
     expect(asked!.keys).toEqual(Array.from({ length: EXIT_RACE_CANDIDATES }, (_, i) => exitRaceSessionKey(BRW, i)));
     expect(new Set(asked!.keys).size).toBe(EXIT_RACE_CANDIDATES);
-    await race.settle('sbx_a');
+    const s = await race.settle('sbx_a');
+    expect(raceCountry).toBe('us');
     expect(recorded).toEqual([['sbx_a', { key: exitRaceSessionKey(BRW, 1), provider: 'iproyal' }]]);
+    expect(s).toMatchObject({ kept: true, tried: 2, country: 'US', win: { ip: '198.51.100.9', country: 'US', provider: 'iproyal' } });
   });
 
-  test('an org the residential gates refuse races nothing, and its race ends with no winner', async () => {
+  test('a winner the sandbox could not keep is answered as not kept', async () => {
+    const s = await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: on, allowed: yes, candidates: plan, race: async (c) => won(c, 0), record: async () => false,
+    })!.settle('sbx_a');
+    expect(s.kept).toBe(false);
+    expect(s.win?.ip).toBe('198.51.100.9');
+  });
+
+  test('an org the residential gates refuse races nothing: no winner and nothing tried', async () => {
     let raced = 0;
     const recorded: unknown[] = [];
-    await startExitRace('org_a', BRW, { country: 'US' }, null, {
+    const s = await startExitRace('org_a', BRW, { country: 'US' }, null, {
       enabled: on, allowed: async () => false, candidates: plan,
-      race: async () => { raced++; return null; }, record: async (sid, won) => { recorded.push([sid, won]); return true; },
+      race: async () => { raced++; return { win: null, tried: 0, seen: [], ms: 0 }; }, record: async (sid, w) => { recorded.push([sid, w]); return true; },
     })!.settle('sbx_a');
     expect(raced).toBe(0);
     expect(recorded).toEqual([['sbx_a', null]]);
+    expect(s).toMatchObject({ win: null, kept: false, tried: 0 });
   });
 
-  test('no winner records the end of the race only, and a race that throws counts as no winner', async () => {
+  test('no winner records the end of the race only and answers what was tried; a race that throws counts as nothing tried', async () => {
     const recorded: unknown[] = [];
-    const record = async (sid: string, won: unknown) => { recorded.push([sid, won]); return true; };
-    await startExitRace('org_a', BRW, { country: null }, null, { enabled: on, allowed: yes, candidates: plan, race: async () => null, record })!.settle('sbx_a');
-    await startExitRace('org_a', BRW, { country: null }, null, { enabled: on, allowed: yes, candidates: plan, race: async () => { throw new Error('x'); }, record })!.settle('sbx_b');
+    const record = async (sid: string, w: unknown) => { recorded.push([sid, w]); return true; };
+    const none = await startExitRace('org_a', BRW, { country: 'BA' }, null, {
+      enabled: on, allowed: yes, candidates: plan, race: async () => ({ win: null, tried: 4, seen: ['a', 'b', 'c', 'd'], ms: 4000 }), record,
+    })!.settle('sbx_a');
+    const threw = await startExitRace('org_a', BRW, { country: null }, null, {
+      enabled: on, allowed: yes, candidates: plan, race: async () => { throw new Error('x'); }, record,
+    })!.settle('sbx_b');
     expect(recorded).toEqual([['sbx_a', null], ['sbx_b', null]]);
+    expect(none).toMatchObject({ win: null, tried: 4, country: 'BA' });
+    expect(threw).toMatchObject({ win: null, tried: 0 });
   });
 });

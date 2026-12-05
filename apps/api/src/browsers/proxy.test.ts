@@ -13,7 +13,7 @@ import net from 'node:net';
 import http from 'node:http';
 import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, PARALLEL_CHECK_MS, traceAnswer, switchesInForceCmd, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
@@ -24,7 +24,7 @@ const SECRET = 'hunter2-sekr3t';
 
 // The guest as applyProxy sees it: a probe answers what `guestProbe` says for its URL (an Error
 // is an exec that fails), every other step succeeds. `probed` is each probe's [conf, url].
-type Answer = { exit_code?: number; stdout?: string } | Error;
+type Answer = { exit_code?: number; stdout?: string; delayMs?: number } | Error;
 let guestProbe: (url: string) => Answer = () => ({ exit_code: 0, stdout: '' });
 const probed: [string, string][] = [];
 const wroteFlags: string[] = [];
@@ -39,6 +39,7 @@ mock.module('../invmAgent', () => ({
     probed.push([m[1], m[2]]);
     const a = guestProbe(m[2]);
     if (a instanceof Error) throw a;
+    if (a.delayMs) await Bun.sleep(a.delayMs);
     return { ok: true, ...a };
   },
   writeFile: async (_sid: string, path: string, body: Uint8Array) => { if (path.endsWith('/flags')) wroteFlags.push(new TextDecoder().decode(body).trim()); },
@@ -187,6 +188,58 @@ test('a managed exit that answers neither request fails with 502 proxy_exit_unre
   }
 });
 
+const TRACE = { ok: true, status: 200, body: null, text: 'fl=1\nh=www.cloudflare.com\nip=203.0.113.9\nts=1\nloc=BA\n' };
+
+test('a lookup that does not answer, through an exit whose check names itself (the trace), records the exit IP and country', async () => {
+  guest((url) => (url === GEO_LOOKUP_URL ? say(NO_ANSWER) : say(TRACE)));
+  const r = await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ type: 'managed', country: 'BA' })));
+  expect(r.exitIp).toBe('203.0.113.9');
+  expect(r.geo.country).toBe('BA');
+  expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+  // An older guest's probe has no text: as before, no exit IP.
+  expect(traceAnswer({ ok: true, status: 200, body: null })).toEqual({ ok: true, status: 0, body: null });
+});
+
+test('the exit race\'s answer is the check: nothing is asked in the guest, and the exit IP is the race\'s', async () => {
+  guest(() => new Error('no probe may run'));
+  const r = await applyProxy('sbx_t', managed(), { geo: false, launch: false, exit: { ip: '198.51.100.77', country: 'US' } });
+  expect(r.exitIp).toBe('198.51.100.77');
+  expect(r.geo.country).toBe('US');
+  expect(probed).toEqual([]);
+  expect(wroteFlags).toEqual([]);
+  // With the geo to apply, the launch settings are written as before (after the supervisor is up).
+  const g = await applyProxy('sbx_t', managed(), { geo: true, exit: { ip: '198.51.100.77', country: 'US' } });
+  expect(g.exitIp).toBe('198.51.100.77');
+  expect(probed).toEqual([]);
+  expect(wroteFlags).toHaveLength(1);
+});
+
+test('parallel: the check and the lookup at once; the check\'s trace answers when the lookup hangs, the lookup when it comes soon after', async () => {
+  // The lookup hangs (an exit that ipinfo.io does not answer): the check alone settles it, at its own pace.
+  guest((url) => (url === GEO_LOOKUP_URL ? { ...say(NO_ANSWER), delayMs: 3000 } : { ...say(TRACE), delayMs: 100 }));
+  let t0 = Date.now();
+  let r = await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ type: 'managed', country: 'BA' })), { geo: false, launch: false, parallel: true });
+  expect(Date.now() - t0).toBeLessThan(1500);
+  expect(r.exitIp).toBe('203.0.113.9');
+  expect(probed.map(([, u]) => u).sort()).toEqual([EXIT_CHECK_URL, GEO_LOOKUP_URL].sort());
+  // The lookup comes within the grace: its timezone is taken.
+  guest((url) => (url === GEO_LOOKUP_URL ? { ...say(LOOKUP), delayMs: 150 } : say(TRACE)));
+  r = await applyProxy('sbx_t', managed(), { parallel: true });
+  expect(r.exitIp).toBe('198.51.100.20');
+  expect(r.geo.timezone).toBe('America/Chicago');
+  // The check does not answer but the lookup does: the lookup.
+  guest((url) => (url === GEO_LOOKUP_URL ? say(LOOKUP) : say(NO_ANSWER)));
+  r = await applyProxy('sbx_t', managed(), { parallel: true });
+  expect(r.exitIp).toBe('198.51.100.20');
+  // Neither: 502, saying each was bounded.
+  guest(() => new Error('exec timed out'));
+  t0 = Date.now();
+  const e = await applyProxy('sbx_t', managed(), { parallel: true }).then(() => null, (x: unknown) => x) as BrowserError;
+  expect([e.status, e.code]).toEqual([502, 'proxy_exit_unreachable']);
+  expect(e.message).toContain(`within ${PARALLEL_CHECK_MS} ms`);
+  expect(PARALLEL_CHECK_MS).toBeLessThan(15_000);
+});
+
 test('a managed check with the switches already in Chromium writes nothing and restarts nothing', async () => {
   guestProbe = () => ({ exit_code: 0, stdout: JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.30', country: 'US' } }) });
   probed.length = 0; wroteFlags.length = 0;
@@ -293,8 +346,8 @@ async function forwarder(scheme: 'http' | 'socks5', port: number, password = SEC
 }
 
 /** The check, as the control plane runs it in the guest. Async: the upstreams live in this process. */
-async function probe(conf: string, url: string): Promise<{ out: string; err: string }> {
-  const p = Bun.spawn(['node', fwdPath, 'probe', conf, url], { stdout: 'pipe', stderr: 'pipe' });
+async function probe(conf: string, url: string, env?: Record<string, string>): Promise<{ out: string; err: string }> {
+  const p = Bun.spawn(['node', fwdPath, 'probe', conf, url], { stdout: 'pipe', stderr: 'pipe', ...(env ? { env: { ...process.env, ...env } } : {}) });
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   await p.exited;
   return { out, err };
@@ -368,6 +421,24 @@ test('straight out (a managed proxy), a connection the host takes and then close
   expect(JSON.parse((await probe('direct', `https://127.0.0.1:${port}/`)).out)).toEqual({ ok: true, status: 0, body: null });
   // Nothing listening at all (the guest cannot connect) is ok: false.
   expect(JSON.parse((await probe('direct', 'https://127.0.0.1:1/')).out)).toMatchObject({ ok: false, code: 'proxy_unreachable' });
+}, 30_000);
+
+test('straight out, an answer that is not JSON (the exit check\'s trace) comes back as its text', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'pt-trace-'));
+  const gen = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
+    '-addext', 'subjectAltName=DNS:localhost', '-keyout', join(d, 'k.pem'), '-out', join(d, 'c.pem')]);
+  expect(gen.exitCode).toBe(0);
+  const tls = await import('node:tls');
+  const { readFileSync } = await import('node:fs');
+  const site = tls.createServer({ key: readFileSync(join(d, 'k.pem')), cert: readFileSync(join(d, 'c.pem')) }, (c) => {
+    c.on('error', () => {});
+    c.once('data', () => c.end('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nfl=1\nip=203.0.113.44\nloc=MK\n'));
+  });
+  servers.push(site);
+  const port = await listen(site);
+  const out = JSON.parse((await probe('direct', `https://localhost:${port}/cdn-cgi/trace`, { NODE_EXTRA_CA_CERTS: join(d, 'c.pem') })).out);
+  expect(out).toEqual({ ok: true, status: 200, body: null, text: 'fl=1\nip=203.0.113.44\nloc=MK\n' });
+  expect(traceAnswer(out)).toEqual({ ok: true, status: 200, body: { ip: '203.0.113.44', country: 'MK' } });
 }, 30_000);
 
 // ── the identity follows the exit ──────────────────────────────────────────

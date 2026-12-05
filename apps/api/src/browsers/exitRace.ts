@@ -13,19 +13,31 @@
 // n = 9-10 per arm) took the first navigation's commit from p50 1717 to 1165 ms headless and
 // 2107 to 1152 ms headful, and its p90 from 9085 to 2153 ms headful.
 //
-// So a create with the race on asks the provider for EXIT_RACE_CANDIDATES sessions at
-// once, from the control plane, as soon as the create starts: through each it opens what
-// Chromium's first connection opens, a CONNECT to EXIT_RACE_TARGET and a TLS handshake
-// over it, and sends nothing more. The first session whose handshake completes is the
-// browser's; the other connections are closed and their sessions never used again. The
-// race runs beside the restore, so the create waits for nothing; the host's first grant of
-// the sandbox waits for the winner (residentialGrants.ts settleExitRaces), at most until
-// EXIT_RACE_HOLD_MS after the create began. A race with no winner leaves the browser on its
-// own session, as with the race off.
+// So a create with the race on asks the provider for fresh sessions from the control plane as
+// soon as the create starts, and through each one makes the smallest real request a page would:
+// a CONNECT to EXIT_RACE_TARGET, a TLS handshake (certificate checked), and one GET of
+// Cloudflare's trace, which answers the exit's IP and country (`ip=`, `loc=`). Two sessions start
+// at once; if neither has answered by EXIT_RACE_HEDGE_MS, two more start beside them. The first
+// session that answers from the asked country is the browser's, at that moment, and every other
+// connection is closed. A session that answers from another country is kept only as a last
+// resort: when nothing from the asked country has answered by the end. The whole race ends
+// within EXIT_RACE_BUDGET_MS. Its answer IS the create's exit check (proxy.ts applyProxy `exit`):
+// the browser's exit IP and country come from it, and no lookup runs in the guest.
 //
-// Not raced: a browser from a saved profile (its exit is the profile's, by design), a
-// custom proxy, any create while no provider would grant a new session, and an org that may
-// not use the residential proxy (the grant's own gates: budget, credit, payment).
+// The tail this bounds (Prod, 2026-12-05 13:00Z, managed BA): a create took 29.8 s, its exit IP
+// unknown. One guest lookup through the exit (ipinfo.io) waited out its 15 s, then the check URL
+// took the rest; the host's CONNECT through the provider may take 15 s and be tried once more.
+// With the race on, a create that gets no exit from the asked country, nor any, within the budget
+// fails at once with 502 proxy_exit_unreachable naming the country and what each try saw.
+//
+// The race runs beside the restore, so the create waits only for what is left of it once the
+// guest is up; the host's first grant of the sandbox waits for the winner
+// (residentialGrants.ts settleExitRaces), at most until EXIT_RACE_HOLD_MS after the create began.
+//
+// Not raced: a browser from a saved profile (its exit is the profile's, by design: its create
+// runs the guest's lookup and check side by side instead, proxy.ts `parallel`), a custom proxy,
+// any create while no provider would grant a new session, and an org that may not use the
+// residential proxy (the grant's own gates: budget, credit, payment).
 
 import net from 'node:net';
 import tls from 'node:tls';
@@ -33,29 +45,42 @@ import { browserExitRaceEnabled } from '../config';
 import { creditGateBlockReason } from '../billingGate';
 import { exitRaceCandidates, recordExitRace, residentialBudgetRefusal, residentialProxyPaidFor } from '../residentialGrants';
 import { exitRaceSessionKey } from '../residentialProxy';
+import { parseTrace } from './geo';
 
-/** How many sessions a create races. Each costs one CONNECT and one TLS handshake (~6 KB). */
-export const EXIT_RACE_CANDIDATES = 2;
-/** What each candidate connects to: the exit lookup's own host (proxy.ts), which every
- *  managed create already reaches through its exit. Only the handshake: no request. */
-export const EXIT_RACE_TARGET = { host: 'ipinfo.io', port: 443 } as const;
-/** A candidate that has not finished its handshake by then is out. */
-export const EXIT_RACE_BUDGET_MS = 2_500;
+export { parseTrace };
+
+/** How many sessions a create may race in all: the first wave, then the hedge. Each costs one
+ *  CONNECT, one TLS handshake and one small GET (~7 KB through the provider). */
+export const EXIT_RACE_CANDIDATES = 4;
+/** How many start at once. The rest start at EXIT_RACE_HEDGE_MS, or as soon as these all failed. */
+export const EXIT_RACE_FIRST_WAVE = 2;
+export const EXIT_RACE_HEDGE_MS = 1_500;
+/** What each candidate asks through its exit: Cloudflare's trace (not on the residential bypass
+ *  list, so a browser's own requests to it leave through the same exit). */
+export const EXIT_RACE_TARGET = { host: 'www.cloudflare.com', port: 443, path: '/cdn-cgi/trace' } as const;
+/** The race is over by then, with or without a winner. */
+export const EXIT_RACE_BUDGET_MS = 4_000;
 /** The race's deadline as the sandbox records it: a grant waits for the winner until then. */
-export const EXIT_RACE_HOLD_MS = 3_000;
-/** The longest CONNECT answer head read from the provider. */
+export const EXIT_RACE_HOLD_MS = 4_500;
+/** The longest CONNECT answer head, and the longest trace answer, read from the far end. */
 const MAX_HEAD = 8192;
+const MAX_ANSWER = 16384;
+
+export type ExitTarget = { host: string; port: number; path?: string };
+/** What one exit answered: the time from the dial to the whole answer, its IP and country. */
+export type ExitAnswer = { ms: number; ip: string; country: string | null };
 
 /**
- * Opens a CONNECT tunnel through the HTTP proxy at `proxyUrl` (http://user:pass@host:port,
- * the shape every provider grant has) to `target`, then a TLS handshake with the target over
- * it, certificate checked. Resolves the milliseconds from the dial to the finished handshake.
- * Rejects on a refused CONNECT, a failed handshake, the timeout or the abort. Always closes.
- * `trust` adds certificate authorities (tests only).
+ * Opens a CONNECT tunnel through the HTTP proxy at `proxyUrl` (http://user:pass@host:port, the
+ * shape every provider grant has) to `target`, a TLS handshake with the target over it
+ * (certificate checked), and one HTTP/1.0 GET of `target.path`. Resolves the time from the dial to
+ * the whole answer, with the exit's IP and country from it (parseTrace). Rejects on a refused
+ * CONNECT, a failed handshake, an answer that is not 200 or names no IP, the timeout or the abort.
+ * Always closes. `trust` adds certificate authorities (tests only).
  */
 export function probeExit(
-  proxyUrl: string, target: { host: string; port: number }, timeoutMs: number, signal?: AbortSignal, trust?: { ca: string | Buffer },
-): Promise<number> {
+  proxyUrl: string, target: ExitTarget, timeoutMs: number, signal?: AbortSignal, trust?: { ca: string | Buffer },
+): Promise<ExitAnswer> {
   return new Promise((resolve, reject) => {
     let u: URL;
     try { u = new URL(proxyUrl); } catch { reject(new Error('unusable proxy URL')); return; }
@@ -64,19 +89,19 @@ export function probeExit(
     const raw = net.connect({ host: u.hostname, port: Number(u.port) });
     let sec: tls.TLSSocket | null = null;
     let settled = false;
-    const done = (err: Error | null, ms?: number) => {
+    const done = (err: Error | null, a?: ExitAnswer) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       sec?.destroy();
       raw.destroy();
-      if (err) reject(err); else resolve(ms!);
+      if (err) reject(err); else resolve(a!);
     };
     const onAbort = () => done(new Error('aborted'));
     if (signal?.aborted) { done(new Error('aborted')); return; }
     signal?.addEventListener('abort', onAbort);
-    const timer = setTimeout(() => done(new Error('timed out')), timeoutMs);
+    const timer = setTimeout(() => done(new Error(`no answer within ${timeoutMs} ms`)), timeoutMs);
     raw.on('error', (e) => done(e));
     raw.on('close', () => done(new Error('closed by the proxy')));
     raw.once('connect', () => {
@@ -105,44 +130,99 @@ export function probeExit(
       if (rest.length) raw.unshift(rest);
       raw.removeAllListeners('close');
       sec = tls.connect({ socket: raw, servername: target.host, ALPNProtocols: ['http/1.1'], ...(trust ? { ca: trust.ca } : {}) });
-      sec.once('secureConnect', () => done(null, Math.round(performance.now() - t0)));
+      let answer = Buffer.alloc(0);
+      sec.once('secureConnect', () => {
+        // HTTP/1.0: the far end closes after one answer, with no chunked body to decode.
+        sec!.write(`GET ${target.path ?? '/'} HTTP/1.0\r\nHost: ${target.host}\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
+      });
+      sec.on('data', (d: Buffer) => {
+        answer = Buffer.concat([answer, d]);
+        if (answer.length > MAX_ANSWER) done(new Error('the answer is too long'));
+      });
       sec.once('error', (e) => done(e));
-      sec.once('close', () => done(new Error('closed during the handshake')));
+      sec.once('close', () => {
+        const text = answer.toString('latin1');
+        const st = /^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1];
+        if (!st) { done(new Error(answer.length ? 'the answer is not HTTP' : 'closed with no answer')); return; }
+        if (st !== '200') { done(new Error(`${target.host} answered ${st}`)); return; }
+        const at = parseTrace(text.slice(text.indexOf('\r\n\r\n') + 4));
+        if (!at) { done(new Error(`${target.host} answered no exit IP`)); return; }
+        done(null, { ms: Math.round(performance.now() - t0), ...at });
+      });
     };
     raw.on('data', onData);
   });
 }
 
-export type ExitRaceWin = { key: string; index: number; ms: number };
-type Probe = (url: string, target: { host: string; port: number }, timeoutMs: number, signal: AbortSignal) => Promise<number>;
+export type ExitRaceWin = {
+  key: string; index: number;
+  /** From the race's start to this exit's whole answer. */
+  ms: number;
+  ip: string; country: string | null;
+  /** No exit from the asked country answered in time: this one is from another. */
+  wrongCountry: boolean;
+};
+/** A race's end: the winner (or none), how many sessions it tried, and what each one did. */
+export type ExitRaceOutcome = { win: ExitRaceWin | null; tried: number; seen: string[]; ms: number };
+type Probe = (url: string, target: ExitTarget, timeoutMs: number, signal: AbortSignal) => Promise<ExitAnswer>;
 
 /**
- * Races the candidates: the first whose probe resolves wins, and every other probe is aborted
- * at that moment. null when none resolves within `budgetMs`.
+ * Races the candidates (the file's top): EXIT_RACE_FIRST_WAVE at once, the rest at `hedgeMs` or
+ * as soon as every started one failed. The first answer from `country` (any, when null) wins at
+ * that moment and every other probe is aborted; an answer from another country is the winner only
+ * when nothing from `country` answered by the end. Over within `budgetMs`.
  */
 export function raceExits(
   candidates: Array<{ key: string; url: string }>,
-  opts: { target?: { host: string; port: number }; budgetMs?: number; probe?: Probe } = {},
-): Promise<ExitRaceWin | null> {
+  opts: { target?: ExitTarget; budgetMs?: number; hedgeMs?: number; firstWave?: number; country?: string | null; probe?: Probe } = {},
+): Promise<ExitRaceOutcome> {
   const target = opts.target ?? EXIT_RACE_TARGET, budgetMs = opts.budgetMs ?? EXIT_RACE_BUDGET_MS, probe = opts.probe ?? probeExit;
-  if (!candidates.length) return Promise.resolve(null);
+  const hedgeMs = opts.hedgeMs ?? EXIT_RACE_HEDGE_MS, firstWave = Math.max(1, opts.firstWave ?? EXIT_RACE_FIRST_WAVE);
+  const want = opts.country ? opts.country.toUpperCase() : null;
+  if (!candidates.length) return Promise.resolve({ win: null, tried: 0, seen: [], ms: 0 });
   const ac = new AbortController();
+  const t0 = performance.now();
   return new Promise((resolve) => {
-    let left = candidates.length, over = false;
-    const finish = (w: ExitRaceWin | null) => {
+    let started = 0, failed = 0, answered = 0, over = false;
+    let fallback: ExitRaceWin | null = null;
+    const seen: string[] = [];
+    const elapsed = () => Math.round(performance.now() - t0);
+    const finish = (win: ExitRaceWin | null) => {
       if (over) return;
       over = true;
-      clearTimeout(timer);
+      clearTimeout(budget); clearTimeout(hedge);
       ac.abort();
-      resolve(w);
+      resolve({ win, tried: started, seen, ms: elapsed() });
     };
-    const timer = setTimeout(() => finish(null), budgetMs);
-    candidates.forEach((c, index) => {
-      probe(c.url, target, budgetMs, ac.signal).then(
-        (ms) => finish({ key: c.key, index, ms }),
-        () => { if (--left === 0) finish(null); },
-      );
-    });
+    const settledAll = () => failed + answered === started;
+    const next = () => {
+      if (over || !settledAll()) return;
+      if (started < candidates.length) wave(candidates.length - started);
+      else finish(fallback);
+    };
+    const start = (index: number) => {
+      started++;
+      const c = candidates[index]!;
+      probe(c.url, target, Math.max(1, budgetMs - elapsed()), ac.signal).then((a) => {
+        if (over) return;
+        answered++;
+        const right = !want || a.country === want;
+        seen[index] = `${a.ip} ${a.country ?? '??'} in ${elapsed()} ms`;
+        const w = { key: c.key, index, ms: elapsed(), ip: a.ip, country: a.country, wrongCountry: !right };
+        if (right) return finish(w);
+        if (!fallback) fallback = w;
+        next();
+      }, (e: Error) => {
+        if (over) return;
+        failed++;
+        seen[index] = `${String(e?.message ?? e).slice(0, 80)} after ${elapsed()} ms`;
+        next();
+      });
+    };
+    const wave = (n: number) => { const from = started; for (let i = from; i < Math.min(candidates.length, from + n); i++) start(i); };
+    const budget = setTimeout(() => finish(fallback), budgetMs);
+    const hedge = setTimeout(() => { if (!over && started < candidates.length) wave(candidates.length - started); }, hedgeMs);
+    wave(firstWave);
   });
 }
 
@@ -156,14 +236,30 @@ async function raceAllowed(orgId: string): Promise<boolean> {
   } catch { return false; }
 }
 
+/** What the create reads once the race is recorded on its sandbox. */
+export type ExitRaceSettled = {
+  /** The winner, or null: no exit answered within the budget (tried > 0), or no race ran (tried 0). */
+  win: (ExitRaceWin & { provider: string }) | null;
+  /** The winner is the sandbox's exit: written before any grant of the sandbox took its own session. */
+  kept: boolean;
+  tried: number;
+  /** What each tried session did, for the create's error and the log line. */
+  seen: string[];
+  /** The managed proxy's country, upper case, or null for any. */
+  country: string | null;
+};
+
 export type ExitRace = {
   /** The sandbox's race deadline (epoch ms): residentialExitRaceUntil on the create. */
   until: number;
-  /** Records the outcome on the sandbox once the race is over. Never throws. */
-  settle: (sandboxId: string) => Promise<void>;
-  /** The race itself: the winner and its provider, or null. */
-  result: Promise<(ExitRaceWin & { provider: string }) | null>;
+  /** Records the outcome on the sandbox once the race is over, and answers it. Never throws. */
+  settle: (sandboxId: string) => Promise<ExitRaceSettled>;
+  /** The race itself. */
+  result: Promise<ExitRaceOutcome & { provider: string }>;
 };
+
+/** Test seams: what startExitRace uses when its caller passes none (the create passes none). */
+export const exitRaceSeams: { candidates?: typeof exitRaceCandidates; allowed?: (orgId: string) => Promise<boolean>; race?: typeof raceExits } = {};
 
 /**
  * Starts a browser's exit race, or null when it does not apply: the org does not have it, the
@@ -180,23 +276,31 @@ export function startExitRace(
   if (!managed || profileId || !(deps.enabled ?? browserExitRaceEnabled)(orgId)) return null;
   const country = managed.country ? managed.country.toLowerCase() : null;
   const keys = Array.from({ length: EXIT_RACE_CANDIDATES }, (_, i) => exitRaceSessionKey(browserId, i));
-  const plan = (deps.candidates ?? exitRaceCandidates)(orgId, country, keys);
+  const plan = (deps.candidates ?? exitRaceSeams.candidates ?? exitRaceCandidates)(orgId, country, keys);
   if (!plan) return null;
   const t0 = (deps.now ?? Date.now)();
-  const race = deps.race ?? raceExits;
-  const result = (deps.allowed ?? raceAllowed)(orgId)
-    .then((ok) => (ok ? race(plan.candidates) : null))
-    .then((w) => (w ? { ...w, provider: plan.provider } : null), () => null);
+  const race = deps.race ?? exitRaceSeams.race ?? raceExits;
+  const none = { win: null, tried: 0, seen: [], ms: 0 };
+  const result = (deps.allowed ?? exitRaceSeams.allowed ?? raceAllowed)(orgId)
+    .then((ok) => (ok ? race(plan.candidates, { country }) : none))
+    .then((o) => ({ ...o, provider: plan.provider }), (e) => ({ ...none, seen: [`the race failed: ${String((e as Error)?.message ?? e).slice(0, 80)}`], provider: plan.provider }));
   const record = deps.record ?? recordExitRace;
+  const cc = country ? country.toUpperCase() : null;
   return {
     until: t0 + EXIT_RACE_HOLD_MS,
     result,
     settle: async (sandboxId) => {
-      const w = await result;
+      const o = await result;
+      const w = o.win ? { ...o.win, provider: o.provider } : null;
       const kept = await record(sandboxId, w ? { key: w.key, provider: w.provider } : null).catch(() => false);
+      const tries = o.seen.map((x, i) => `#${i + 1} ${x}`).filter(Boolean).join('; ');
       console.log(w
-        ? `[exit-race] ${browserId} ${sandboxId}: exit ${w.index + 1} of ${keys.length} won in ${w.ms} ms (${plan.provider})${kept ? '' : '; not kept: the sandbox was granted its own session first'}`
-        : `[exit-race] ${browserId} ${sandboxId}: no exit finished within ${EXIT_RACE_BUDGET_MS} ms; the browser keeps its own session`);
+        ? `[exit-race] ${browserId} ${sandboxId}: exit ${w.index + 1} of ${o.tried} tried won in ${w.ms} ms, ${w.ip} ${w.country ?? '??'}`
+          + `${w.wrongCountry ? ` (none from ${cc} answered)` : ''} (${o.provider})${kept ? '' : '; not kept: the sandbox was granted its own session first'} [${tries}]`
+        : o.tried
+          ? `[exit-race] ${browserId} ${sandboxId}: no exit${cc ? ` in ${cc}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${o.tried} tried) [${tries}]`
+          : `[exit-race] ${browserId} ${sandboxId}: not raced${o.seen.length ? ` (${o.seen[0]})` : ' (the residential gates refused it)'}`);
+      return { win: w, kept: !!w && kept, tried: o.tried, seen: o.seen, country: cc };
     },
   };
 }

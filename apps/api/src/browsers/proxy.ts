@@ -37,7 +37,7 @@ import { decryptWithAad, encryptWithAad } from '../secrets';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
 import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
-import { launchGeo, parseLookup, type Geo } from './geo';
+import { launchGeo, parseLookup, parseTrace, type Geo } from './geo';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
 
@@ -197,6 +197,10 @@ export const GEO_LOOKUP_URL = 'https://ipinfo.io/json';
  */
 export const EXIT_CHECK_URL = 'https://www.cloudflare.com/cdn-cgi/trace';
 const STEP_TIMEOUT_MS = 45_000;
+/** With opts.parallel, the longest each of the two requests through a managed exit may take. */
+export const PARALLEL_CHECK_MS = 6_000;
+/** With opts.parallel, how long the lookup may come after the check answered (for the timezone). */
+const LOOKUP_GRACE_MS = 600;
 const UPSTREAM_FILE = `${LAUNCH_DIR}/upstream.json`;
 const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
 
@@ -315,11 +319,22 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
  * Chromium's env, and the check alone runs.
  */
 export async function applyProxy(
-  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean } = {},
+  sandboxId: string, p: ResolvedProxy,
+  opts: {
+    geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean;
+    /** A managed proxy's exit as the exit race found it (exitRace.ts), through the session the
+     *  sandbox uses: it is the check, and no lookup runs in the guest. */
+    exit?: { ip: string; country: string | null };
+    /** A managed proxy's lookup and check side by side, each within PARALLEL_CHECK_MS. */
+    parallel?: boolean;
+  } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
-  // The supervisor makes the launch directory and writes the forwarder at boot.
-  await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
   let answer: any;
+  if (p.type === 'managed' && opts.exit) {
+    answer = { ok: true, status: 200, body: { ip: opts.exit.ip, ...(opts.exit.country ? { country: opts.exit.country } : {}) } };
+    return finishProxy(sandboxId, p, opts, answer, false);
+  }
+  await supervisorUp(sandboxId);
   if (p.type === 'custom') {
     const tmp = `${UPSTREAM_FILE}.new`;
     await writeFile(sandboxId, tmp, Buffer.from(forwarderConfig(p.upstream)), 0o600, 15_000);
@@ -340,21 +355,60 @@ export async function applyProxy(
     // The host re-originates both requests through the residential exit (EXIT_CHECK_URL says
     // why there are two). A lookup that fails only leaves the geo to the caller's country; an
     // exit that answers neither request is dead, and fails the create.
-    const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), STEP_TIMEOUT_MS).then(answerOf)
+    const run = (url: string, ms = STEP_TIMEOUT_MS): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), ms).then(answerOf)
       .catch((e) => ({ ok: false, error: `the check could not run (${(e as Error).message})` }));
-    answer = await run(GEO_LOOKUP_URL);
-    if (!answered(answer)) {
-      const second = await run(EXIT_CHECK_URL);
-      if (!answered(second)) {
-        const why = second.ok ? '' : ` (${String(second.error ?? 'no answer').slice(0, 300)})`;
-        throw new BrowserError(502, 'proxy_exit_unreachable',
-          `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. Create the browser again for a new exit`);
+    const dead = (second: any) => {
+      const why = second.ok ? '' : ` (${String(second.error ?? 'no answer').slice(0, 300)})`;
+      return new BrowserError(502, 'proxy_exit_unreachable',
+        `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it`
+        + `${opts.parallel ? ` within ${PARALLEL_CHECK_MS} ms` : ''}${why}. Create the browser again for a new exit`);
+    };
+    if (opts.parallel) {
+      // Both at once, each bounded: the check URL proves the exit (and names its IP and country,
+      // traceAnswer), the lookup adds the timezone when it answers soon after. One that hangs
+      // through an exit that blocks it no longer holds the create for its whole timeout first.
+      const lookup = run(GEO_LOOKUP_URL, PARALLEL_CHECK_MS), check = run(EXIT_CHECK_URL, PARALLEL_CHECK_MS);
+      const second = await check;
+      if (answered(second)) {
+        const first = await Promise.race([lookup, Bun.sleep(LOOKUP_GRACE_MS).then(() => null)]);
+        answer = first && answered(first) ? first : traceAnswer(second);
+      } else {
+        answer = await lookup;
+        if (!answered(answer)) throw dead(second);
+      }
+    } else {
+      answer = await run(GEO_LOOKUP_URL);
+      if (!answered(answer)) {
+        const second = await run(EXIT_CHECK_URL);
+        if (!answered(second)) throw dead(second);
+        // The lookup did not answer: the exit's IP and country from the check's trace, when it says them.
+        answer = traceAnswer(second);
       }
     }
   }
+  return finishProxy(sandboxId, p, opts, answer, true);
+}
+
+/** Cloudflare's trace (`ip=`, `loc=`), as the probe returns a body that is not JSON (its `text`),
+ *  in the lookup's shape: the exit's IP and country when it says them, else an answer with no body. */
+export function traceAnswer(a: any): any {
+  const t = typeof a?.text === 'string' ? parseTrace(a.text) : null;
+  return t ? { ok: true, status: 200, body: { ip: t.ip, ...(t.country ? { country: t.country } : {}) } } : { ok: true, status: 0, body: null };
+}
+
+/** The supervisor makes the launch directory and writes the forwarder at boot. */
+const supervisorUp = (sandboxId: string) =>
+  sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
+
+async function finishProxy(
+  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean }, answer: any, up: boolean,
+): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);
   const followed = opts.follow?.(geo) ?? null;
+  // Anything written to the launch directory waits for the supervisor (the race's answer skipped it).
+  const quick = !followed && opts.launch === false && opts.geo === false;
+  if (!up && !quick) await supervisorUp(sandboxId);
   if (followed) {
     const id = fingerprintLaunch(followed);
     await applyLaunch(sandboxId, { flags: [...launchFlags(null, p.type), ...id.flags], env: id.env, fp: id.fp });
