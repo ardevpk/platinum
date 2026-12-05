@@ -2843,6 +2843,15 @@ func handle(ctx context.Context, c hostCommand) {
 			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
 		}
 	}
+	// The org's own disk limits for the VM this command brings up, or none:
+	// recorded before the command runs, so every disk the boot or restore
+	// builds gets them (vm_disklimits.go). A command without them forgets any.
+	if vmLifecycleOps[c.Op] {
+		noteSandboxDiskLimits(c.Op, sbxLabel, c.Payload)
+	}
+	if c.Op == "sandbox.delete" || c.Op == "sandbox.archive" {
+		defer forgetSandboxDiskLimits(sbxLabel)
+	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
 	// startup recovery finds the marker and terminalizes the command 'failed' at once
@@ -6163,8 +6172,10 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	}
 	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
 	// above and the NIC below, never on the module disk or the vsock. All off
-	// leaves every spec exactly as built.
-	rateLimits := vmRateLimitsFromEnv()
+	// leaves every spec exactly as built. The sandbox's org may have its own
+	// disk numbers in place of the host's (vm_disklimits.go); the NIC's are
+	// always the host's.
+	rateLimits := vmRateLimitsFor(sandboxID)
 	if rateLimits.enabled() {
 		log.Printf("[host-agent] %s boot with rate limits: net=%d Mb/s each way, disk=%d MB/s %d IOPS each (0 = unlimited)",
 			sandboxID, rateLimits.NetMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)

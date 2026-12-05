@@ -843,6 +843,11 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
  *  left out, the guest came back with empty directories at its mount paths
  *  while every mount still read `mounted`. */
 export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+
+/** Every op that brings a sandbox's VM up, the host agent's vmLifecycleOps
+ *  (recovery_pending.go): each carries the org's own disk limits when it has
+ *  them (withDiskLimits), so every disk of every boot and restore gets them. */
+export const DISK_LIMIT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone']);
 /** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
  *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
 export const SCRATCH_BOOT_OPS = new Set(['sandbox.create']);
@@ -874,6 +879,7 @@ import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import type { DestroyReason } from './destruction';
+import { anyOrgDiskLimits, orgDiskLimits } from './config';
 
 /**
  * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
@@ -1310,7 +1316,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       undefined, ctx, plan => { heldStart = plan; });
     const replay = await withEgressReplay(db, buildArgs);
     return { id: `cmd_${ulid()}`, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
-      payload: { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true },
+      payload: await withDiskLimits(db, args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }),
       visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
       status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
   })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
@@ -1417,6 +1423,41 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
 
 type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: string; payload: unknown; status: string; visibilityTimeoutS: number; maxAttempts: number };
 
+// A sandbox's org never changes: one read per sandbox per process at most,
+// and only while some org has its own disk limits. Oldest entries go first.
+const sandboxOrgs = new Map<string, string>();
+const SANDBOX_ORGS_MAX = 50_000;
+
+/**
+ * The org's own disk limits on a command that brings a VM up (DISK_LIMIT_OPS),
+ * as `diskLimits: {mbps?, iops?}` (host-agent vm_disklimits.go), and on no other
+ * payload. Recomputed on every enqueue, so a retry that copies an older payload
+ * follows the org's current setting. While no org has the setting (the
+ * default) nothing is read and every payload is unchanged. The org comes from
+ * the payload when it names one (create, restore_clone), else from the
+ * sandbox row.
+ */
+async function withDiskLimits(dbOrTx: any, args: EnqueueArgs, payload: unknown): Promise<unknown> {
+  if (!args.sandboxId || !DISK_LIMIT_OPS.has(args.op)) return payload;
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const p = payload as Record<string, unknown>;
+  const { diskLimits: _previous, ...rest } = p;
+  const unchanged = 'diskLimits' in p ? rest : payload;
+  if (!anyOrgDiskLimits()) return unchanged;
+  const id = typeof p.sandboxId === 'string' && p.sandboxId ? p.sandboxId : args.sandboxId;
+  let orgId = typeof p.orgId === 'string' && p.orgId ? p.orgId : sandboxOrgs.get(id);
+  if (!orgId) {
+    const rows = await dbOrTx.execute(sql`SELECT org_id AS "orgId" FROM ${sandboxes} WHERE id = ${id} LIMIT 1`) as Array<{ orgId: string | null }>;
+    orgId = rows[0]?.orgId ?? undefined;
+    if (orgId) {
+      if (sandboxOrgs.size >= SANDBOX_ORGS_MAX) sandboxOrgs.delete(sandboxOrgs.keys().next().value!);
+      sandboxOrgs.set(id, orgId);
+    }
+  }
+  const limits = orgDiskLimits(orgId);
+  return limits ? { ...rest, diskLimits: limits } : unchanged;
+}
+
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
 async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
 async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null>;
@@ -1516,6 +1557,7 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     }
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
+  payload = await withDiskLimits(dbOrTx, args, payload);
   return {
     id,
     hostId: args.hostId,
