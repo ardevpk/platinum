@@ -1,5 +1,5 @@
 -- Browser profile accounts: the indexes of the two columns drizzle migration
--- 0232_browser_profile_accounts added (apps/api/src/browsers/schema.ts).
+-- 0233_browser_profile_accounts added (apps/api/src/browsers/schema.ts).
 --
 -- browser_profiles_org_external_uniq: one saved profile per (org, external_id). A create that
 -- names an external_id already there answers that profile (browsers/profiles.ts createProfile);
