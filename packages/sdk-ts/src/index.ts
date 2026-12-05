@@ -1278,6 +1278,22 @@ export interface BrowserProfile {
   created?: boolean;
 }
 
+/** GET /v1/browsers/profiles/:id/usage: what the browsers started from a saved profile sent (browser
+ *  profile accounts). This region's browsers, deleted ones included; network only (a browser's compute
+ *  is on its own `usage`). An estimate: the newest minute or two is not in it. */
+export interface BrowserProfileUsage {
+  profile_id: string;
+  estimate: true;
+  /** This region's browsers started from the profile, deleted ones included. */
+  browsers: number;
+  /** Bytes those browsers sent out, the residential proxy's included. */
+  egress_bytes: number;
+  /** Bytes through the residential (managed) proxy, both directions: the profile's exit. */
+  residential_bytes: number;
+  estimated_cost_usd: number;
+  breakdown_usd: { egress: number; residential: number };
+}
+
 /** Playwright's storageState JSON: what `context.storageState()` writes and
  *  `browser.newContext({ storageState })` reads. Cookies and localStorage only. */
 export interface BrowserStorageState {
@@ -1878,6 +1894,11 @@ export class Platinum {
       },
       get: async (id: string): Promise<BrowserProfile> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** GET /v1/browsers/profiles/:id/usage — what the browsers started from it sent, through the residential
+       *  proxy too: this region's, deleted ones included. Needs the organization's browserAccounts grant
+       *  (403 `browser_accounts_not_enabled` without it). */
+      usage: async (id: string): Promise<BrowserProfileUsage> =>
+        this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/usage`),
       /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good), replace its metadata, or set or clear its external_id. */
       update: async (id: string, patch: BrowserProfileUpdate): Promise<BrowserProfile> =>
         this.request('PATCH', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`, patch),

@@ -333,7 +333,7 @@ curl "$PT_API_URL/v1/billing/events?event_type=sandbox.residential_proxy&limit=5
 | `event_type` | Only this type, such as `sandbox.residential_proxy` or `volume.storage` |
 | `limit` | 1 to 500, default 100 |
 | `cursor` | Start after this event |
-| `include` | `browser`: each charge of a browser's sandbox carries `browser`, with its `id` and `metadata`; `null` on other charges. Enabled per organization with [browser profile accounts](browsers-profiles.md#run-one-profile-per-user-account) |
+| `include` | `browser`: each charge of a browser's sandbox carries `browser`, with its `id`, `metadata` and the saved profile it started from (`profile_id`, or `null`); `null` on other charges. Enabled per organization with [browser profile accounts](browsers-profiles.md#run-one-profile-per-user-account) |
 
 Each `id` is stable, so use it as your idempotency key. A charge appears 2 minutes after it settles.
 

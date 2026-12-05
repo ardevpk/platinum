@@ -404,6 +404,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/signing-keys": {
         parameters: {
             query?: never;
@@ -1965,6 +1981,26 @@ export interface components {
             /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
             created?: boolean;
         };
+        /** @description The network part of the estimate, in US dollars at the list per-GiB prices. */
+        BrowserProfileCostBreakdown: {
+            egress: number;
+            residential: number;
+        };
+        /** @description What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it. */
+        BrowserProfileUsage: {
+            profile_id: string;
+            /** @description Always true: these numbers are an estimate, not the bill. */
+            estimate: boolean;
+            /** @description This region's browsers started from the profile, deleted ones included. */
+            browsers: number;
+            /** @description Bytes those browsers sent out, the residential proxy's included. */
+            egress_bytes: number;
+            /** @description Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress. */
+            residential_bytes: number;
+            /** @description The sum of breakdown_usd. */
+            estimated_cost_usd: number;
+            breakdown_usd: components["schemas"]["BrowserProfileCostBreakdown"];
+        };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
             cookies?: {
@@ -2223,12 +2259,14 @@ export interface components {
             ts: string;
             /** @description Set on `volume.storage` events; null on the others. */
             resource: components["schemas"]["BillingEventResource"] | null;
-            /** @description Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox. */
+            /** @description Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox. */
             browser?: {
                 id: string;
                 metadata: {
                     [key: string]: string;
                 };
+                /** @description The saved profile (bpf_…) the browser started from; null when none. */
+                profile_id: string | null;
             } | null;
         };
         BillingEventPage: {
@@ -5213,6 +5251,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfileUsage"];
                 };
             };
             /** @description Unauthorized */

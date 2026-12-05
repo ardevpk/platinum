@@ -53,3 +53,11 @@ test('browsers.create sends exclusive only when given', async () => {
     ['POST', '/v1/browsers', { profile_id: 'bpf_1' }],
   ]);
 });
+
+test('profiles.usage: one GET of the profile\'s usage; a bad id throws before any request', async () => {
+  const { sent, dn } = recorder();
+  await dn.browsers.profiles.usage('bpf_1');
+  expect(sent).toEqual([['GET', '/v1/browsers/profiles/bpf_1/usage', '', undefined]]);
+  await expect(dn.browsers.profiles.usage('../x')).rejects.toThrow();
+  expect(sent).toHaveLength(1);
+});

@@ -11,6 +11,8 @@
 - `browsers.create(profile_id=..., exclusive=True)`: the browser holds the profile until it is deleted; any other
   create from it answers 409 `profile_in_use` with the holder's `browser_id`. Profiles read `exclusive_browser_id`, and
   a deleted browser's `usage` reads `final`. Same grant; the async client has it too.
+- `browsers.profiles.usage(profile_id)`: what the browsers started from a profile sent (`browsers`, `egress_bytes`,
+  `residential_bytes`, `estimated_cost_usd`), this region's, deleted ones included. Same grant; the async client has it too.
 
 ## 0.9.0
 

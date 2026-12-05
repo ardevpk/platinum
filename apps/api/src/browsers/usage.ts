@@ -106,6 +106,46 @@ export async function meteringDone(sandboxId: string, deletedAt: Date, now = Dat
   return r?.finalized !== false && (r?.quiet_ms === null || r?.quiet_ms === undefined || Number(r.quiet_ms) >= METER_QUIET_MS);
 }
 
+/** A saved profile's network use: what its browsers sent, and through the residential proxy. */
+export type ProfileUsage = {
+  estimate: true;
+  /** This region's browsers started from the profile, deleted ones included. */
+  browsers: number;
+  egress_bytes: number;
+  residential_bytes: number;
+  estimated_cost_usd: number;
+  breakdown_usd: { egress: number; residential: number };
+};
+
+/**
+ * The bytes of every browser this region started from a saved profile (browser profile accounts,
+ * the org's browserAccounts grant): the managed proxy keys their exit by the profile
+ * (residentialGrants.ts browserProfileOf), so this is the profile's residential bill. A browser's
+ * sandbox carries its profile in reserved metadata (api/sandboxes.ts serviceMetadataOf; a caller
+ * cannot set it), so no browser row needs a column: the read goes through the org's sandboxes
+ * from the profile's creation on (an hour earlier, for the clocks of the global and regional
+ * databases), then one PK range of sandbox_egress_hourly each. Hourly rows are kept 30 days
+ * after they settle (egressMetering.ts pruneEgressMetering), so older bytes drop out.
+ */
+export async function profileUsage(orgId: string, profileId: string, profileCreatedAt: Date): Promise<ProfileUsage> {
+  const [r] = await db.execute(sql`
+    SELECT COUNT(*)::int AS browsers,
+           COALESCE(SUM(h.egress), 0)::bigint AS egress, COALESCE(SUM(h.residential), 0)::bigint AS residential
+      FROM sandboxes s
+      LEFT JOIN LATERAL (SELECT SUM(bytes) AS egress, SUM(residential_bytes) AS residential
+                           FROM sandbox_egress_hourly WHERE sandbox_id = s.id) h ON true
+     WHERE s.org_id = ${orgId}
+       AND s.created_at >= ${profileCreatedAt.toISOString()}::timestamptz - interval '1 hour'
+       AND s.metadata->>'browser_profile_id' = ${profileId}`) as unknown as { browsers: number; egress: string; residential: string }[];
+  const bytes = { egress: Number(r?.egress ?? 0), residential: Number(r?.residential ?? 0) };
+  const egress = chargeMicros(bytes.egress, meterPrice(K.EGRESS_PRICE), 'egress_bytes');
+  const residential = chargeMicros(bytes.residential, meterPrice(K.RESIDENTIAL_PRICE), 'residential_bytes');
+  return {
+    estimate: true, browsers: Number(r?.browsers ?? 0), egress_bytes: bytes.egress, residential_bytes: bytes.residential,
+    estimated_cost_usd: usd(egress + residential), breakdown_usd: { egress: usd(egress), residential: usd(residential) },
+  };
+}
+
 /** The browser's usage since it was created; zero before it has a sandbox. */
 export async function browserUsage(b: { orgId: string; sandboxId: string | null; createdAt: Date; deletedAt?: Date | null }, cpu: number | null): Promise<BrowserUsage> {
   const prices = { egress: meterPrice(K.EGRESS_PRICE), residential: meterPrice(K.RESIDENTIAL_PRICE) };

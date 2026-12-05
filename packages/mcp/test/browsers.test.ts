@@ -118,6 +118,22 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('browser_get says when a deleted browser\'s usage is final (browser profile accounts) and passes final through', async () => {
+    const base = { estimate: true, since: '2026-12-03T08:00:00Z', running_seconds: 600, egress_bytes: 2 ** 20, residential_bytes: 2 ** 20,
+      estimated_cost_usd: 0.02, breakdown_usd: { compute: 0.01, storage: 0, requests: 0, egress: 0, residential: 0.01 } };
+    const { c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/brw_d', respond: () => ({ json: row({ id: 'brw_d', status: 'deleted', usage: { ...base, final: true } }) }) },
+      { method: 'GET', path: '/v1/browsers/brw_n', respond: () => ({ json: row({ id: 'brw_n', status: 'deleted', usage: { ...base, final: false } }) }) },
+    ]);
+    const d = await call('browser_get', { browser_id: 'brw_d' });
+    expect(d.structuredContent.usage).toMatchObject({ residential_bytes: 2 ** 20, final: true });
+    expect(d.text).toContain('about $0.0200 in all (final: it no longer changes)');
+    const n = await call('browser_get', { browser_id: 'brw_n' });
+    expect(n.structuredContent.usage.final).toBe(false);
+    expect(n.text).toContain('about $0.0200 so far (an estimate)');
+    await c.close();
+  });
+
   it('a page tool on a failed browser explains instead of connecting; on an unresponsive one it tries and says what it saw', async () => {
     const { m, c, call } = await server([
       { method: 'GET', path: '/v1/browsers/brw_f', respond: () => ({ json: row({ id: 'brw_f', status: 'failed', last_error: 'chromium crashed' }) }) },

@@ -164,11 +164,31 @@ A platform that signs in to sites for its users can keep each user's account as 
 2. **Let the person sign in.** Create a browser from the profile with `cdp_access: "restricted"` and the [managed proxy](browsers-identity.md#use-the-managed-residential-proxy). Mint a `drive` [live link](browsers-manage.md#share-a-live-view) and embed its page. Open the site's sign-in page with `Page.navigate` or `Target.createTarget` on the link's `cdp_url`. When the person is done, `save-profile`, then delete the browser.
 3. **Run an agent as the account.** Create a browser from the profile, with the same proxy `country`. Hand the agent its CDP URL. Save the profile before you delete the browser.
 4. **Keep one browser per account.** Create each browser from the profile with `exclusive: true`. Until that browser is deleted, paused or not, any other create from the profile answers 409 `profile_in_use` with the holder's `browser_id`. The profile shows the holder as `exclusive_browser_id`.
-5. **Bill the account.** Tag each browser with the account id in `metadata`. After the delete, poll `GET /v1/browsers/{id}` until `usage.final` is `true`, then bill its `running_seconds` and `residential_bytes`. Or read the charges themselves from `GET /v1/billing/events?include=browser`: each charge of a browser's sandbox carries `browser` with its `id` and `metadata`.
+5. **Bill the account.** Tag each browser with the account id in `metadata`. After the delete, poll `GET /v1/browsers/{id}` until `usage.final` is `true`, then bill its `running_seconds` and `residential_bytes`. Or read the charges themselves from `GET /v1/billing/events?include=browser`: each charge of a browser's sandbox carries `browser` with its `id`, `metadata` and `profile_id`.
+6. **Show what the account used.** `GET /v1/browsers/profiles/{id}/usage` adds up the bytes of every browser started from the profile, deleted ones included (see below).
 
 Browsers started from one profile with the same proxy `country` leave from the same residential address, while the provider keeps that address online. Sites see the same network place and the same [fingerprint](browsers-identity.md) at each sign-in.
 
 A deleted browser's `usage` keeps growing for a short while, as the last proxy bytes are counted. On Development, one browser's count read at the delete was 20% of its final count. Both browsers measured had their final count 2 minutes after the delete, unchanged at 12 minutes. `usage.final` turns `true` once nothing more is expected: 2 minutes or more after the delete, with its compute closed out and its proxy meter quiet for a minute. A host that could not be reached at the delete reports its last bytes when it is back. `usage` is an estimate; the billing feed holds the charges.
+
+### Read a profile's network use
+
+`GET /v1/browsers/profiles/{id}/usage` answers what the browsers started from the profile sent: `browsers` (this region's, deleted ones included), `egress_bytes`, `residential_bytes` (the profile's managed exit) and an `estimated_cost_usd` with its `breakdown_usd`. Compute is not in it; each browser's `usage` has its own. It counts the hourly meter rows, which are kept 30 days after they are billed, so older bytes drop out of it. Like a browser's `usage`, it is an estimate, and the newest minute or two is not in it yet.
+
+```ts
+const used = await client.browsers.profiles.usage(profile.id);
+console.log(used.browsers, used.residential_bytes);
+```
+```python
+used = client.browsers.profiles.usage(profile["id"])
+print(used["browsers"], used["residential_bytes"])
+```
+```bash
+pt api "/v1/browsers/profiles/$PROFILE_ID/usage"
+```
+```curl
+curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/usage" -H "Authorization: Bearer $PT_TOKEN"
+```
 
 ## Seal a profile
 
@@ -218,7 +238,7 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
 | `browser_not_running` | 409 | `save-profile` needs a `running` browser. |
-| `browser_accounts_not_enabled` | 403 | `external_id` or `exclusive` is not enabled for your organization. |
+| `browser_accounts_not_enabled` | 403 | `external_id`, `exclusive`, `include=browser` or a profile's `usage` is not enabled for your organization. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. With `external_id` enabled, `profile_id` names it. |
 | `external_id_taken` | 409 | Another profile has that `external_id`. `profile_id` names it. |
 | `profile_in_use` | 409 | Another browser holds the profile (`exclusive: true`). `browser_id` names it. |

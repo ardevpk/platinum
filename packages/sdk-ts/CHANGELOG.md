@@ -11,6 +11,8 @@
 - `browsers.create({ profile_id, exclusive: true })`: the browser holds the profile until it is deleted; any other
   create from it answers 409 `profile_in_use` with the holder's `browser_id`. `BrowserProfile.exclusive_browser_id`
   names the holder, and `BrowserUsage.final` says a deleted browser's usage no longer changes. Same grant.
+- `browsers.profiles.usage(id)`: what the browsers started from a profile sent (`BrowserProfileUsage`: `browsers`,
+  `egress_bytes`, `residential_bytes`, `estimated_cost_usd`), this region's, deleted ones included. Same grant.
 
 ## 0.11.0
 

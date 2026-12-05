@@ -268,6 +268,27 @@ class BrowserProfile(BaseModel):
     created: bool | None = Field(None, description='Only on a create that named an external_id: true when this create made the profile, false when it already existed.')
 
 
+class BrowserProfileCostBreakdown(BaseModel):
+    """
+    The network part of the estimate, in US dollars at the list per-GiB prices.
+    """
+    egress: float
+    residential: float
+
+
+class BrowserProfileUsage(BaseModel):
+    """
+    What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it.
+    """
+    profile_id: str
+    estimate: bool = Field(..., description='Always true: these numbers are an estimate, not the bill.')
+    browsers: int = Field(..., description="This region's browsers started from the profile, deleted ones included.")
+    egress_bytes: int = Field(..., description="Bytes those browsers sent out, the residential proxy's included.")
+    residential_bytes: int = Field(..., description="Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress.")
+    estimated_cost_usd: float = Field(..., description='The sum of breakdown_usd.')
+    breakdown_usd: BrowserProfileCostBreakdown
+
+
 class SameSite(Enum):
     Strict = 'Strict'
     Lax = 'Lax'
@@ -567,10 +588,11 @@ class BillingEventResource(BaseModel):
 
 class Browser1(BaseModel):
     """
-    Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox.
+    Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.
     """
     id: str
     metadata: dict[str, str]
+    profile_id: str | None = Field(..., description='The saved profile (bpf_…) the browser started from; null when none.')
 
 
 class BillingEvent(BaseModel):
@@ -587,7 +609,7 @@ class BillingEvent(BaseModel):
     amount_micros: int = Field(..., description='The metered charge in µ$.')
     ts: AwareDatetime = Field(..., description='When the charge settled.')
     resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
-    browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox.')
+    browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.')
 
 
 class BillingEventPage(BaseModel):

@@ -314,6 +314,27 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'external_id', 'exclusive_browser_id'],
   },
+  BrowserProfileCostBreakdown: {
+    type: 'object',
+    description: 'The network part of the estimate, in US dollars at the list per-GiB prices.',
+    properties: { egress: { type: 'number' }, residential: { type: 'number' } },
+    required: ['egress', 'residential'],
+  },
+  BrowserProfileUsage: {
+    type: 'object',
+    description: 'What the browsers started from a saved profile sent: this region\'s browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). '
+      + 'Network only; a browser\'s compute is in GET /v1/browsers/{id} usage. An estimate, like a browser\'s: the newest minute or two is not in it.',
+    properties: {
+      profile_id: { type: 'string' },
+      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
+      browsers: { type: 'integer', description: 'This region\'s browsers started from the profile, deleted ones included.' },
+      egress_bytes: { type: 'integer', description: 'Bytes those browsers sent out, the residential proxy\'s included.' },
+      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions: the profile\'s exit. Billed on top of egress.' },
+      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
+      breakdown_usd: ref('BrowserProfileCostBreakdown'),
+    },
+    required: ['profile_id', 'estimate', 'browsers', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
+  },
   BrowserStorageState: {
     type: 'object',
     description: 'Playwright\'s storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.',
@@ -554,8 +575,15 @@ export const COMPONENTS: Record<string, JSON> = {
       ts: { type: 'string', format: 'date-time', description: 'When the charge settled.' },
       resource: { oneOf: [ref('BillingEventResource'), { type: 'null' }], description: 'Set on `volume.storage` events; null on the others.' },
       browser: {
-        oneOf: [{ type: 'object', properties: { id: { type: 'string' }, metadata: { type: 'object', additionalProperties: { type: 'string' } } }, required: ['id', 'metadata'] }, { type: 'null' }],
-        description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox.',
+        oneOf: [{
+          type: 'object',
+          properties: {
+            id: { type: 'string' }, metadata: { type: 'object', additionalProperties: { type: 'string' } },
+            profile_id: { type: ['string', 'null'], description: 'The saved profile (bpf_…) the browser started from; null when none.' },
+          },
+          required: ['id', 'metadata', 'profile_id'],
+        }, { type: 'null' }],
+        description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.',
       },
     },
     required: ['id', 'cursor', 'sandbox_id', 'event_type', 'size_class', 'quantity', 'unit_price_micros', 'amount_micros', 'ts', 'resource'],
@@ -2252,6 +2280,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles/{id}/usage': { '200': ref('BrowserProfileUsage') },
   'PATCH /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
   'DELETE /v1/browsers/profiles/{id}': {
     '200': {

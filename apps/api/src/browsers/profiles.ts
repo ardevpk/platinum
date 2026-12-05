@@ -36,6 +36,7 @@ import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { BrowserError, getBrowser } from './service';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
+import { type ProfileUsage, profileUsage } from './usage';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
 export const MAX_PROFILE_STATE_BYTES = 4 * 1024 * 1024;
@@ -212,6 +213,12 @@ export async function listProfiles(auth: AuthCtx, limit: number, offset: number,
 
 export async function getProfile(auth: AuthCtx, id: string): Promise<ProfileView> {
   return view(await load(auth, id));
+}
+
+/** The profile's network use across this region's browsers started from it (browsers/usage.ts profileUsage). */
+export async function getProfileUsage(auth: AuthCtx, id: string): Promise<{ profile_id: string } & ProfileUsage> {
+  const row = await load(auth, id);
+  return { profile_id: row.id, ...(await profileUsage(row.orgId, row.id, row.createdAt)) };
 }
 
 /**

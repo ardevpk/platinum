@@ -767,6 +767,14 @@ class _AsyncBrowserProfiles:
     async def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
 
+    async def usage(self, profile_id: str) -> dict[str, Any]:
+        """What the browsers started from the profile sent, through the residential proxy too:
+        ``{browsers, egress_bytes, residential_bytes, estimated_cost_usd, breakdown_usd}`` over this
+        region's browsers, deleted ones included. Needs the organization's browserAccounts grant
+        (403 ``browser_accounts_not_enabled`` without it)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/usage"))
+
     async def update(self, profile_id: str, exportable: Optional[bool] = None,
                metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None,
                clear_external_id: bool = False) -> dict[str, Any]:

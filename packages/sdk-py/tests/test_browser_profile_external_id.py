@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from platinum import Platinum
+from platinum import Platinum, ValidationError
 from platinum.aio import AsyncPlatinum
 
 EXPECTED = [
@@ -90,3 +90,19 @@ def test_create_sends_exclusive_only_when_given():
         ("POST", "/v1/browsers", {"profile_id": "bpf_1"}),
         ("POST", "/v1/browsers", {"profile_id": "bpf_1", "exclusive": True}),
     ]
+
+
+def test_profile_usage_is_one_get_sync_and_async():
+    seen = []
+    dn = Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_handler(seen)))
+    dn.browsers.profiles.usage("bpf_1")
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_handler(seen))) as adn:
+            await adn.browsers.profiles.usage("bpf_1")
+
+    asyncio.run(go())
+    assert seen == [("GET", "/v1/browsers/profiles/bpf_1/usage", "", None)] * 2
+    with pytest.raises(ValidationError):
+        dn.browsers.profiles.usage("../x")
+    assert len(seen) == 2

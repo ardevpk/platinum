@@ -54,7 +54,8 @@ async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
 
 // Browser profile accounts are off unless the org has limits.org_overrides[org].browserAccounts (config.ts).
 export const ACCOUNTS_NOT_ENABLED = 'browser_accounts_not_enabled';
-// The same grant turns on exclusive creates (api/browsers.ts) and usage.final (browsers/usage.ts).
+// The same grant turns on exclusive creates (api/browsers.ts), usage.final (browsers/usage.ts) and
+// GET /profiles/:id/usage.
 export const accountsOn = (auth: AuthCtx) => browserAccountsEnabled(auth.orgId, auth.role === 'admin');
 export const accountsOff = (c: any, what = 'external_id on browser profiles') => c.json({
   error: `${what} is not enabled for this organization`, code: ACCOUNTS_NOT_ENABLED,
@@ -100,6 +101,13 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/profiles/:id', (c) => answer(c, () => profiles.getProfile(c.get('auth'), c.req.param('id'))))
+
+  // What the profile's browsers sent, through the residential proxy too (browser profile accounts).
+  .get('/profiles/:id/usage', (c) => {
+    const auth = c.get('auth');
+    if (!accountsOn(auth)) return accountsOff(c, 'usage of browser profiles');
+    return answer(c, () => profiles.getProfileUsage(auth, c.req.param('id')));
+  })
 
   .patch('/profiles/:id', async (c) => {
     const pid = c.req.param('id');
