@@ -62,6 +62,23 @@ const list = defineCommand({
     morePages(ctx, r, args.offset);
   }),
 });
+/** `--captcha auto|manual|off` and its caps, as the create's `captcha` object. */
+export function captchaArg(args: { captcha?: unknown; 'captcha-max-solves'?: unknown; 'captcha-max-spend'?: unknown }): Record<string, unknown> {
+  const solve = String(args.captcha);
+  if (solve !== 'auto' && solve !== 'manual' && solve !== 'off') throw new CliError('--captcha must be auto, manual or off');
+  const out: Record<string, unknown> = { solve };
+  if (args['captcha-max-solves'] !== undefined) {
+    const n = Number(args['captcha-max-solves']);
+    if (!Number.isInteger(n) || n < 1) throw new CliError('--captcha-max-solves must be a positive whole number');
+    out.max_solves = n;
+  }
+  if (args['captcha-max-spend'] !== undefined) {
+    const n = Number(args['captcha-max-spend']);
+    if (!(n > 0)) throw new CliError('--captcha-max-spend must be a positive number of USD');
+    out.max_spend_usd = n;
+  }
+  return out;
+}
 const create = defineCommand({
   meta: { name: 'create', description: 'Create a browser and print its CDP URL (a credential).' },
   args: {
@@ -79,6 +96,9 @@ const create = defineCommand({
     'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
     'solve-captchas': { type: 'boolean', description: 'The browser clicks Cloudflare Turnstile and challenge checkboxes itself' },
+    captcha: { type: 'string', description: 'Solve CAPTCHAs: auto (recommended, the browser solves what it meets), manual (only on `pt browser captcha solve`) or off. Granted per organization; billed per success' },
+    'captcha-max-solves': { type: 'string', description: 'With --captcha: at most this many solves in the browser\'s life' },
+    'captcha-max-spend': { type: 'string', description: 'With --captcha: at most this many USD spent on solves in the browser\'s life' },
     record: { type: 'boolean', description: 'Record every running period as an H.264 MP4 (pt browser recording list)' },
     viewport: { type: 'string', description: 'The page viewport of a headless browser, WIDTHxHEIGHT (e.g. 1280x720)' },
     metadata: METADATA,
@@ -91,6 +111,7 @@ const create = defineCommand({
     else if (args['web-bot-auth']) body.web_bot_auth = true;
     if (args.headful) body.headful = true;
     if (args['solve-captchas']) body.solve_captchas = true;
+    if (args.captcha !== undefined) body.captcha = captchaArg(args);
     const metadata = metadataPairs(args.metadata);
     if (metadata) body.metadata = metadata;
     if (args.name) body.name = args.name;
@@ -548,6 +569,32 @@ const keyRm = defineCommand({
     note(ctx, paint.green('✓') + ` deleted ${id}`);
   }),
 });
+const captchaSolve = defineCommand({
+  meta: { name: 'solve', description: 'Solve the CAPTCHAs open in a browser now (billed per success).' },
+  args: { ...GLOBAL_ARGS, id: ID, type: { type: 'string', description: 'Only this kind: recaptcha_v2, recaptcha_v3, turnstile, cloudflare_challenge, aws_waf, geetest' }, action: { type: 'string', description: 'reCAPTCHA v3: the action the site asks its token for' } },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    if (args.type) body.type = args.type;
+    if (args.action) body.action = args.action;
+    const r = await ctx.client.post(`/v1/browsers/${resourceIdSegment(args.id, 'browser id')}/captcha/solve`, body);
+    render(ctx.output === 'table' ? (r.captchas ?? []).map((c: any) => ({ type: c.type, outcome: c.outcome, code: c.code ?? '', ms: c.ms ?? '' })) : r, ctx.output);
+  }),
+});
+const captchaShow = defineCommand({
+  meta: { name: 'show', description: 'What a browser solved, passed and spent on CAPTCHAs.' },
+  args: { ...GLOBAL_ARGS, id: ID, limit: { type: 'string', description: 'Most solves to list (1-200, default 50)' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/${resourceIdSegment(args.id, 'browser id')}/captcha`, { limit: args.limit });
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render((r.solves ?? []).map((c: any) => ({ id: c.id, type: c.type, status: c.status, host: c.host ?? '', usd: c.price_usd, created: c.created_at })), ctx.output);
+    const t = r.totals ?? {};
+    note(ctx, `${r.settings?.solve ?? 'off'}: ${t.solved ?? 0} solved, ${t.passed ?? 0} passed by themselves, ${t.failed ?? 0} failed (free), $${Number(t.spend_usd ?? 0).toFixed(4)} spent`);
+  }),
+});
+const captcha = defineCommand({
+  meta: { name: 'captcha', description: 'CAPTCHA solving for a browser created with --captcha.' },
+  subCommands: { solve: captchaSolve, show: captchaShow },
+});
 const signingKey = defineCommand({
   meta: { name: 'signing-key', description: 'Manage your organization\'s Web Bot Auth signing keys.' },
   subCommands: { create: keyCreate, list: keyList, ls: keyList, get: keyGet, rotate: keyRotate, rm: keyRm, delete: keyRm },
@@ -555,7 +602,7 @@ const signingKey = defineCommand({
 
 export const browserCommand = defineCommand({
   meta: { name: 'browser', description: 'Manage browsers (headless Chromium driven over CDP).' },
-  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, profile, 'signing-key': signingKey, rm, delete: rm },
+  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, captcha, profile, 'signing-key': signingKey, rm, delete: rm },
 });
 
 // Live links and the handoff (defined above, beside cdp-url).
