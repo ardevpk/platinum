@@ -246,6 +246,16 @@ export interface NetworkConfig {
 export interface ResidentialProxyConfig {
   /** ISO 3166-1 alpha-2 exit country, e.g. `'us'`. Absent = any country. */
   country?: string;
+  /** ISO 3166-2 exit state or region, e.g. `'US-CA'`. Targeting: off until the deployment turns it on. */
+  state?: string;
+  /** Exit city as commonly spelled in English, e.g. `'New York'`. Needs a country or a state. */
+  city?: string;
+  /** Autonomous system number of the exit's network, e.g. `7922` or `'AS7922'`. */
+  asn?: number | string;
+  /** `'residential'` (the default) or `'mobile'`. */
+  network?: 'residential' | 'mobile';
+  /** `true`: refuse an exit the lookup places outside the state or city (502 `proxy_exit_outside_target`). */
+  strict_target?: boolean;
   /** Hosts dialed directly, exact or `*.wildcard`. Added to the defaults. */
   bypass?: string[];
 }
@@ -1109,8 +1119,24 @@ export interface BrowserCustomProxy {
  *  available once the organization has bought credits. */
 export interface BrowserManagedProxy {
   type: 'managed';
-  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country. */
+  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country (or the state's). */
   country?: string;
+  /** ISO 3166-2 state or region, e.g. `US-CA` (or `CA` with country `US`). Sets the browser's
+   *  timezone where the state names one (US, CA, AU). */
+  state?: string;
+  /** City as commonly spelled in English, e.g. `New York`. Needs a country or a state; the
+   *  fingerprint follows the exit the lookup finds. */
+  city?: string;
+  /** Autonomous system number of the exit's network, e.g. `7922` or `"AS7922"`. */
+  asn?: number | string;
+  /** `residential` (the default) or `mobile`: exits on mobile carriers. */
+  network?: 'residential' | 'mobile';
+  /** `true`: fail the create (502 `proxy_exit_outside_target`) when the exit lookup places the
+   *  exit outside the `state` or `city`, instead of reporting it. Needs a state or a city. */
+  strict_target?: boolean;
+  // A combination no residential provider of the deployment serves is refused with
+  // 400 residential_targeting_unsupported, naming each provider's limit. An exit in another
+  // network than `asn` fails the create with 502 proxy_exit_asn_mismatch.
 }
 export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy;
 
@@ -1128,6 +1154,22 @@ export interface BrowserProxyView {
   timezone: string | null;
   /** BCP 47 locale the browser runs in, e.g. `de-DE`. */
   locale: string | null;
+  /** A managed proxy with targeting only: what was asked for. */
+  state?: string | null;
+  city?: string | null;
+  asn?: number | null;
+  network?: 'residential' | 'mobile';
+  /** Present (true) only when the create asked for it. */
+  strict_target?: true;
+  /** A managed proxy with targeting only: where an exit-IP lookup placed the exit. */
+  exit_city?: string | null;
+  exit_region?: string | null;
+  /** The autonomous system number of the exit's network, as the lookup named it. */
+  exit_asn?: number | null;
+  /** True when the lookup placed the exit in the state, city and ASN asked for, false when not,
+   *  null when it did not say. An ASN outside fails the create; a state or city outside only
+   *  with `strict_target`. */
+  exit_in_target?: boolean | null;
 }
 
 /** A live link: the browser's screen for someone who must not hold its CDP URL. The control

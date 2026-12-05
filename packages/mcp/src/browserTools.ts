@@ -510,6 +510,11 @@ export function registerBrowserTools(
     proxy: z.object({
       type: z.string(), server: z.string().nullable(), authenticated: z.boolean(), exit_ip: z.string().nullable(),
       country: z.string().nullable(), timezone: z.string().nullable(), locale: z.string().nullable(),
+      // A managed proxy with targeting only: what was asked, and where the exit lookup placed it.
+      state: z.string().nullable().optional(), city: z.string().nullable().optional(), asn: z.number().int().nullable().optional(),
+      network: z.string().optional(), strict_target: z.boolean().optional(), exit_city: z.string().nullable().optional(),
+      exit_region: z.string().nullable().optional(), exit_asn: z.number().int().nullable().optional(),
+      exit_in_target: z.boolean().nullable().optional(),
     }).nullable().optional(),
   };
   const row = (b: Browser) => ({
@@ -619,6 +624,12 @@ export function registerBrowserTools(
         z.object({
           type: z.literal('managed'),
           country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe("Exit country, ISO 3166-1 alpha-2, e.g. 'US'."),
+          state: z.string().max(16).optional().describe("Exit state or region, ISO 3166-2, e.g. 'US-CA'. Sets the timezone where it names one."),
+          city: z.string().max(200).optional().describe("Exit city as commonly spelled in English, e.g. 'New York'. Needs a country or a state."),
+          asn: z.union([z.number().int().min(1), z.string().max(16)]).optional().describe("Exit network's autonomous system number, e.g. 7922 or 'AS7922'."),
+          network: z.enum(['residential', 'mobile']).optional().describe("Exit pool: 'residential' (default) or 'mobile' (mobile carriers)."),
+          strict_target: z.boolean().optional().describe('true: fail the create when the exit lookup places the exit outside the state or city, '
+            + 'instead of reporting it. Only when the user asks for it; needs a state or a city.'),
         }).strict(),
         z.object({
           type: z.literal('custom').optional(),
@@ -629,7 +640,8 @@ export function registerBrowserTools(
         }).strict(),
       ]).optional().describe(
         "Route the browser through a proxy. {type:'managed', country:'US'} is Platinum's residential proxy (billed per GiB, "
-        + "needs an org that has bought credits); {server, username, password} is the user's own. Only pass credentials the "
+        + "needs an org that has bought credits), targeted further with state, city, asn or network:'mobile' only when the user asks "
+        + "(a combination the deployment's providers do not serve is refused, saying which); {server, username, password} is the user's own. Only pass credentials the "
         + 'user gave you for this. The timezone and languages follow the proxy country, else the exit country; WebRTC cannot leak around it. '
         + 'Reads never show the credentials.'),
       headful: z.boolean().optional()
@@ -687,7 +699,8 @@ export function registerBrowserTools(
       const idle = r.idle_timeout_minutes ? `pauses itself after ${r.idle_timeout_minutes}m idle` : 'never pauses by itself';
       const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
       const via = r.proxy ? `, via ${r.proxy.type === 'managed' ? 'the residential proxy' : r.proxy.server}`
-        + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}` : '';
+        + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.exit_city ? `, ${r.proxy.exit_city}` : ''}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}`
+        + `${r.proxy.exit_in_target === false ? ' [the exit lookup places it outside the state, city or ASN asked for]' : ''}` : '';
       return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`
         + (start_url ? `, on ${start_url}` : ''),
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);

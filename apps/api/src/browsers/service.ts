@@ -50,12 +50,13 @@ import {
 import type { Geo } from './geo';
 import {
   EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
-  type Follow, type ProxyRequest, type ResolvedProxy,
+  resolvedTarget, type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
 import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
 import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
+import { targetFields, targetZone, type ResidentialTarget } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
@@ -872,7 +873,7 @@ export async function createBrowser(
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha
     || !!input.record || !!input.viewport || !!input.extensions?.length);
   const id = `brw_${ulid()}`;
-  const proxy = input.proxy ? resolveProxy(input.proxy) : null;
+  const proxy = input.proxy ? resolveProxy(input.proxy, auth.orgId) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
   const cap = input.captcha ? mintCaptchaToken(id) : null;
   // The machine it presents (fingerprint.ts machineFor), drawn only for the current recipe's
@@ -1012,13 +1013,25 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
   // through the session the sandbox now uses. No exit in the asked country within its budget fails
   // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
   // its own session first) leaves the lookup to the guest, as with the race off.
+  // A targeted race passed over exits in the country but outside the rest of the target (its ASN, or
+  // with strict_target its state or city): with none left, the create fails with that target's code,
+  // as the guest's check would after the same tries.
   const r = opts.race?.settled ? await opts.race.settled : null;
   if (r && !r.win && r.tried > 0) {
+    const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
+    const miss = r.missed[0];
+    if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
     throw new BrowserError(502, 'proxy_exit_unreachable',
       `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
       + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
   }
-  const exit = r?.win && r.kept ? { ip: r.win.ip, country: r.win.country } : undefined;
+  // The exit the race kept is the one used: its IP and country, and for a targeted race its city,
+  // region, AS number and zone too, are what the browser's read records (proxyView: exit_ip, and
+  // exit_city, exit_region, exit_asn, exit_in_target).
+  const exit = r?.win && r.kept
+    ? { ip: r.win.ip, country: r.win.country, timezone: r.win.timezone ?? null,
+      ...(r.win.city ? { city: r.win.city } : {}), ...(r.win.region ? { region: r.win.region } : {}), ...(r.win.asn != null ? { asn: r.win.asn } : {}) }
+    : undefined;
   const applied = await applyProxy(sandboxId, proxy, {
     geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
     saver: opts.saver ?? false, ads: opts.ads ?? false,
@@ -1045,13 +1058,19 @@ const validZone = (tz: unknown): tz is string => {
   try { checkFingerprintInput({ timezone: tz }); return true; } catch { return false; }
 };
 
+/** A managed target as a short stable string: its fields in a fixed order, hashed. */
+const targetKeyOf = (proxy: Extract<ResolvedProxy, { type: 'managed' }>): string =>
+  createHash('sha256').update(JSON.stringify(Object.entries(targetFields(resolvedTarget(proxy))).sort(([x], [y]) => (x < y ? -1 : 1)))).digest('hex').slice(0, 12);
+
 /** The proxy session a profile's exit belongs to, which keys its remembered zone. A managed exit
  *  is kept per (org, profile, requested country) (residentialGrants.ts); a custom proxy is its type,
  *  host and port (hashed, never its credentials) and requested country. Not the country the exit
  *  lands in: a run that names no country, or another proxy, exiting in the same country would
  *  otherwise overwrite this session's zone. */
 function exitSessionKey(proxy: ResolvedProxy, country: string): string {
-  if (proxy.type === 'managed') return `managed:${country}`;
+  // A targeted exit (a state, city, ASN or the mobile pool) is its own session: the same profile in two
+  // cities remembers two exits (residentialTargeting.ts targetedSessionKey keeps the provider's apart).
+  if (proxy.type === 'managed') return proxy.target ? `managed:${country}:${targetKeyOf(proxy)}` : `managed:${country}`;
   const where = createHash('sha256').update(`${proxy.upstream.host.toLowerCase()}:${proxy.upstream.port}`).digest('hex').slice(0, 16);
   return `custom:${where}:${country}`;
 }
@@ -1214,9 +1233,14 @@ async function initializeSteps(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}), ...(machine ? { platform: machine.platform } : {}) };
     const placeNamed = !!(fpIn.country || fpIn.timezone || fpIn.locale);
     const proxyCountry = proxy?.country?.toUpperCase() ?? null;
+    // A targeted state names the zone too (residentialTargeting.ts targetZone). A targeted city is
+    // always left to the exit, state or not (El Paso is in Texas and on Mountain time): the fingerprint
+    // follows the zone the lookup gives, with the state's only when it gives none (proxy.ts geoLookupFor).
+    const proxyZone = proxy?.type === 'managed' ? targetZone(proxy.target) : null;
     if (!placeNamed && input.fingerprint !== false) {
       if (proxy) {
         if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry)) fpIn.country = proxyCountry;
+        if (proxyZone && fpIn.country && !(proxy.type === 'managed' && proxy.target?.city)) fpIn.timezone = proxyZone;
       } else if (!input.profileId) {
         // The region the sandbox create lands in: the one asked for, else the template's, else this
         // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
@@ -1257,7 +1281,7 @@ async function initializeSteps(
       ? (geo, lookup) => {
         if (!geo.country || !SUPPORTED_COUNTRIES.includes(geo.country)) return null;
         const found = lookup?.country === geo.country && geo.timezone && lookup.timezone === geo.timezone ? geo.timezone : null;
-        if (found && lookup?.ip && exitKey) seen.exit = { ip: lookup.ip, tz: found };
+        if (found && lookup?.ip && exitKey && !lookup.zoneFromTarget) seen.exit = { ip: lookup.ip, tz: found };
         const zone = found ?? (keptExit && (!lookup?.ip || lookup.ip === keptExit.ip) ? keptExit.tz : null);
         const next = draw({ ...fpIn, country: geo.country, ...(zone ? { timezone: zone } : {}) });
         // Nothing changes: no redraw, and Chromium keeps the identity it started with.
@@ -1287,9 +1311,9 @@ async function initializeSteps(
     // every exit it tried: the provider keeps each for days, so starting again on them would only
     // find them elsewhere again. An exit no lookup could place (proxy_exit_unverified) is counted
     // against, and given up only when that happens again in a row (exitSession.ts).
-    const exitCountry = proxy?.type === 'managed' ? proxy.country : null;
-    const sticky = !!(exitCountry && input.profileId);
-    const start = sticky ? await profileExitState(auth.orgId, input.profileId!, exitCountry!) : { n: 0, unverified: 0 };
+    const exitTarget: ResidentialTarget | null = proxy?.type === 'managed' ? resolvedTarget(proxy) : null;
+    const sticky = !!(proxy?.type === 'managed' && proxy.country && input.profileId);
+    const start = sticky ? await profileExitState(auth.orgId, input.profileId!, exitTarget!) : { n: 0, unverified: 0 };
     const startSession = start.n;
     let session = startSession;
     // How the exit is checked, built once (exitStep): the fingerprint and its place, the exit's
@@ -1305,14 +1329,14 @@ async function initializeSteps(
       try {
         await setUpProxy(auth, id, sid, proxy!, exitOpts!, launch);
       } catch (e) {
-        if (sticky && e instanceof BrowserError && e.code === 'proxy_exit_country_mismatch') {
-          await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session + 1);
+        if (sticky && e instanceof BrowserError && (e.code === 'proxy_exit_country_mismatch' || e.code === 'proxy_exit_asn_mismatch' || e.code === 'proxy_exit_outside_target')) {
+          await recordProfileExitSession(auth.orgId, input.profileId!, exitTarget!, session + 1);
         } else if (sticky && e instanceof BrowserError && e.code === 'proxy_exit_unverified') {
-          await recordProfileExitUnverified(auth.orgId, input.profileId!, exitCountry!, session);
+          await recordProfileExitUnverified(auth.orgId, input.profileId!, exitTarget!, session);
         }
         throw e;
       }
-      if (sticky && (session !== startSession || start.unverified > 0)) await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session);
+      if (sticky && (session !== startSession || start.unverified > 0)) await recordProfileExitSession(auth.orgId, input.profileId!, exitTarget!, session);
       // The zone the exit had into the profile's memory when it is new (exit_zones).
       const exit = seen.exit;
       const same = keptExit && exit && keptExit.ip === exit.ip && keptExit.tz === exit.tz

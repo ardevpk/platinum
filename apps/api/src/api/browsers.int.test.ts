@@ -235,6 +235,7 @@ const { flushAudit } = await import('../audit');
 const { GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL, DOH_PROBE_URLS } = await import('../browsers/proxy');
 const { writeDohPolicyCmd } = await import('../browsers/image');
 const { profileExitStateKey } = await import('../browsers/exitSession');
+const { targetOf } = await import('../residentialTargeting');
 const { K, loadConfig, resetConfig, setConfig } = await import('../config');
 
 function appAs(orgId: string, scopes?: string[], role = 'org') {
@@ -2823,10 +2824,10 @@ dbTest('live images: a live template gone between the lookup and the create (404
 }, 30_000);
 
 const profileRecord = async (profileId: string, country: string) =>
-  ((await pg`SELECT value->'n' AS n FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.n ?? null) as number | null;
+  ((await pg`SELECT value->'n' AS n FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, targetOf({ country: country.toLowerCase() }))}`)[0]?.n ?? null) as number | null;
 /** The profile's record as { n, u } (u: unplaced refusals in a row on n), or null. */
 const profileState = async (profileId: string, country: string) => {
-  const v = (await pg`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.value;
+  const v = (await pg`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, targetOf({ country: country.toLowerCase() }))}`)[0]?.value;
   return v ? { n: v.n ?? null, u: v.u ?? 0 } : null;
 };
 const UNPLACED_LOOKUP = '{"ok":true,"status":429,"body":null}';

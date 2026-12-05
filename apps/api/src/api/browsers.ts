@@ -205,7 +205,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // An org key is checked before anything is made: another org's or a retired one is refused here.
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
-      if (input.proxy) checkProxy(input.proxy);
+      if (input.proxy) checkProxy(input.proxy, auth.orgId);
       // A create that holds the profile (persist, or exclusive) reads it only once it holds it
       // (service.ts), so it starts from the last save its previous holder made, and presents the
       // machine pinned then; any other create reads it here, from the one read its pinned machine

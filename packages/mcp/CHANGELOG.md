@@ -10,6 +10,8 @@
   tool on it connects and says it was still starting, not that its browser server restarted and its tabs are gone.
 - Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
   `console_events: true` to turn them on.
+- `browser_create`'s managed proxy takes `state` (ISO 3166-2), `city`, `asn`, `network: 'mobile'` and `strict_target`;
+  the result names the exit's city and says when the exit lookup placed it outside the state, city or ASN asked for.
 - `browser_downloads` and `browser_download_read` (exec) list and read the files a browser's pages downloaded (text, or
   base64 for a binary file, paged); `browser_upload` (write) puts a file into a browser and, with `selector` (exec too), on
   a file input of the current tab.

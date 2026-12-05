@@ -52,6 +52,11 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
   `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
   carries `console_events`.
+- `browsers.create({ proxy: { type: 'managed', state, city, asn, network } })` targets the residential exit by ISO 3166-2
+  state, city, autonomous system number, or the mobile pool, where the deployment's providers serve it (400
+  `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`, `exit_region`,
+  `exit_asn` and `exit_in_target`. An exit in another network than `asn` fails the create (502
+  `proxy_exit_asn_mismatch`); `strict_target: true` fails one outside the state or city (502 `proxy_exit_outside_target`).
 - `browsers.profiles.create|list|get|update|delete|upload|download` (a Playwright `storageState`), `browsers.saveProfile(id,
   profileId)` and `browsers.create({ profile_id })`: saved cookies and localStorage that a new browser starts with.
   `BrowserStatus` gains `unresponsive`.
