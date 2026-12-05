@@ -606,7 +606,7 @@ const captchaShow = defineCommand({
     if (ctx.output !== 'table') return render(r, ctx.output);
     render((r.solves ?? []).map((c: any) => ({ id: c.id, type: c.type, status: c.status, host: c.host ?? '', usd: c.price_usd, created: c.created_at })), ctx.output);
     const t = r.totals ?? {};
-    note(ctx, `${r.settings?.solve ?? 'off'}: ${t.solved ?? 0} solved, ${t.passed ?? 0} passed by themselves, ${t.failed ?? 0} failed (free), $${Number(t.spend_usd ?? 0).toFixed(4)} spent`);
+    note(ctx, `${r.settings?.solve ?? 'off'}: ${t.solved ?? 0} solved, ${t.passed ?? 0} passed by themselves, ${t.failed ?? 0} failed (free), $${Number(t.spend_usd ?? 0).toFixed(4)} spent${t.exit_moves ? `, exit moved ${t.exit_moves}x` : ''}`);
   }),
 });
 const captcha = defineCommand({

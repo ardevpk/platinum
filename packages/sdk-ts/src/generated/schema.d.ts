@@ -2353,7 +2353,7 @@ export interface components {
             server: string | null;
             /** @description Whether a username was given. */
             authenticated: boolean;
-            /** @description The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer. */
+            /** @description The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer. */
             exit_ip: string | null;
             /** @description ISO 3166-1 alpha-2 the browser presents as. */
             country: string | null;
@@ -6714,6 +6714,8 @@ export interface operations {
                             pending: number;
                             /** @description What the solved ones cost, USD. */
                             spend_usd: number;
+                            /** @description Times the ladder moved (or tried to move) this browser to another exit because a site kept rejecting it. Free. */
+                            exit_moves: number;
                         };
                         /** @description Newest first (?limit=, at most 200). */
                         solves: components["schemas"]["BrowserCaptchaSolve"][];

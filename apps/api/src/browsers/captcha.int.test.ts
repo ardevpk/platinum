@@ -8,7 +8,9 @@
 //   - a Kortix-internal org gets the event at list price and no debit;
 //   - caps (per browser, per org per day) refuse BEFORE the solver is asked;
 //   - the tenant reads the charge: GET /v1/billing/events (sandbox_id = the browser's sandbox)
-//     and GET /v1/browsers/:id/captcha, in both write modes that still write rows.
+//     and GET /v1/browsers/:id/captcha, in both write modes that still write rows;
+//   - the exit rung moves only a managed browser, only to an exit that keeps its country and
+//     offset, goes back to its own exit when none does, and stops at the per-browser cap.
 //
 // Run: `bun test src/browsers/captcha.int.test.ts` (DATABASE_URL at a migrated database)
 import { ulid } from 'ulid';
@@ -18,7 +20,7 @@ import { cleanupOrg, makeCreditAccount, makeOrg, makeSandbox, makeTemplate } fro
 import { K, loadConfig, setConfig, __resetPolicyForTest } from '../config';
 import { listBillingEvents } from '../billingEvents';
 import {
-  GUEST_PREFIX, __setCaptchaEventSinkForTests, __setCaptchaHoldForTests, __setCaptchaSleepForTests, __setExitLookupForTests, captchaGuestRoute, captchaReport,
+  GUEST_PREFIX, __setCaptchaEventSinkForTests, __setCaptchaHoldForTests, __setCaptchaSleepForTests, __setExitLookupForTests, __setExitMoveDepsForTests, captchaGuestRoute, captchaReport,
   checkSolverBalance, mintCaptchaToken, settleSolved, sweepCaptchaSolves, type CaptchaEvent,
 } from './captcha';
 import { __setSolverFetchForTests } from './captchaSolver';
@@ -28,7 +30,7 @@ const ACTOR = 'captcha.int';
 const pg = intPg(2);
 const RUN = `${process.pid}_${Date.now().toString(36)}`;
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED, K.ENFORCE_ORG_ALLOWLIST, K.ORG_OVERRIDES, K.CAPTCHA_SOLVING_ENABLED,
-  K.BROWSERS_ENABLED, K.CAPTCHA_PRICES, K.CAPTCHA_MARKUP_PCT, K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY] as const;
+  K.BROWSERS_ENABLED, K.CAPTCHA_PRICES, K.CAPTCHA_MARKUP_PCT, K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY, K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER] as const;
 let snapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 let templateId = '';
 const orgs: string[] = [];
@@ -106,7 +108,7 @@ beforeAll(async () => {
 beforeEach(() => { reset(); events.length = 0; });
 afterEach(async () => { await setConfig(K.BILLING_WRITE_MODE, 'events', ACTOR); await loadConfig(); });
 afterAll(async () => {
-  __setSolverFetchForTests(null); __setCaptchaSleepForTests(null); __setCaptchaHoldForTests(null); __setCaptchaEventSinkForTests(null);
+  __setSolverFetchForTests(null); __setCaptchaSleepForTests(null); __setCaptchaHoldForTests(null); __setCaptchaEventSinkForTests(null); __setExitMoveDepsForTests(null);
   if (DB_READY) {
     for (const org of orgs) {
       await pg`DELETE FROM browser_captcha_solves WHERE org_id = ${org}`;
@@ -373,5 +375,92 @@ describe('the solver balance', () => {
     expect(await checkSolverBalance()).toBe(12.5);
     mock.down = true;
     expect(await checkSolverBalance()).toBeNull();
+  });
+});
+
+describe('the exit rung: another exit when a site keeps rejecting this one', () => {
+  const MANAGED = { type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.7', country: 'US', timezone: 'America/New_York', locale: 'en-US' };
+  const look = (ip: string, country: string, timezone: string, doh = true) => ({ lookup: { ip, country, timezone }, doh });
+  /** Fake guest and host: each rotate is the next session; each look answers the next exit in `exits`. */
+  function fakeExits(exits: ReturnType<typeof look>[], profile: { orgId: string; profileId: string } | null = null) {
+    const calls = { rotate: 0, restored: [] as number[], recorded: [] as Array<[string, number]>, session: 4 };
+    __setExitMoveDepsForTests({
+      sandbox: async () => ({ session: 4, country: 'US', profile }),
+      rotate: async () => { calls.rotate++; return ++calls.session; },
+      restore: async (_sid, n) => { calls.restored.push(n); calls.session = n; },
+      look: async () => exits[Math.min(calls.rotate, exits.length) - 1]!,
+      recordProfile: async (_o, _p, country, n) => { calls.recorded.push([country, n]); },
+    });
+    return calls;
+  }
+  const moveOf = (fx: Fx) => api(fx)('POST', '/exit', { type: 'cloudflare_challenge', url: 'https://shop.example.com/' });
+  afterEach(() => __setExitMoveDepsForTests(null));
+
+  dbTest('a managed browser moves to the first exit in its country, at its offset, new, with DNS: the read shows it, the profile keeps it', async () => {
+    const fx = await fixture();
+    await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
+    const calls = fakeExits([
+      look('203.0.113.1', 'US', 'America/New_York', false), // no DNS-over-HTTPS through it
+      look('203.0.113.2', 'DE', 'Europe/Berlin'),             // another country
+      look('203.0.113.3', 'US', 'America/Los_Angeles'),       // another offset
+      look('203.0.113.4', 'US', 'America/Detroit'),           // same offset as New York: kept
+    ], { orgId: fx.orgId, profileId: 'bpr_test' });
+    const r = await (await moveOf(fx)).json() as any;
+    expect(r).toMatchObject({ moved: true, exit_ip: '203.0.113.4', tries: 4 });
+    expect(calls).toMatchObject({ rotate: 4, restored: [], recorded: [['US', 8]] });
+    const row = (await pg`SELECT proxy, captcha FROM browsers WHERE id = ${fx.browserId}`)[0];
+    expect(row.proxy).toMatchObject({ exit_ip: '203.0.113.4', country: 'US', timezone: 'America/New_York' });
+    expect(row.captcha.exit_moves).toBe(1);
+    expect(events.filter((e) => e.event === 'browser.captcha_exit_moved').map((e) => e.payload))
+      .toEqual([expect.objectContaining({ browser_id: fx.browserId, moved: true, exit_ip: '203.0.113.4', host: 'shop.example.com', tries: 4 })]);
+    expect((await captchaReport({ id: fx.browserId, captcha: row.captcha })).totals.exit_moves).toBe(1);
+    // No solve was asked and nothing was billed by a move.
+    expect(mock.creates).toBe(0);
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+  });
+
+  dbTest('no exit keeps the identity: the browser goes back to its own session, the profile is not touched', async () => {
+    const fx = await fixture();
+    await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
+    const calls = fakeExits([look('203.0.113.9', 'US', 'America/Los_Angeles')], { orgId: fx.orgId, profileId: 'bpr_test' });
+    const r = await (await moveOf(fx)).json() as any;
+    expect(r).toMatchObject({ moved: false, code: 'no_matching_exit', tries: 6 });
+    expect(calls).toMatchObject({ rotate: 6, restored: [4], recorded: [] });
+    expect((await pg`SELECT proxy FROM browsers WHERE id = ${fx.browserId}`)[0].proxy.exit_ip).toBe('198.51.100.7');
+    expect(events.find((e) => e.event === 'browser.captcha_exit_moved')?.payload).toMatchObject({ moved: false, code: 'no_matching_exit' });
+  });
+
+  dbTest('a browser without a managed proxy has no exit to move: nothing is touched', async () => {
+    const fx = await fixture();
+    const calls = fakeExits([look('203.0.113.4', 'US', 'America/New_York')]);
+    expect(await (await moveOf(fx)).json()).toMatchObject({ moved: false, code: 'exit_not_movable', tries: 0 });
+    await pg`UPDATE browsers SET proxy = ${pg.json({ ...MANAGED, type: 'custom', server: 'http://proxy.example.com:8080' } as any)} WHERE id = ${fx.browserId}`;
+    expect(await (await moveOf(fx)).json()).toMatchObject({ moved: false, code: 'exit_not_movable' });
+    expect(calls.rotate).toBe(0);
+    expect((await pg`SELECT captcha FROM browsers WHERE id = ${fx.browserId}`)[0].captcha.exit_moves).toBeUndefined();
+  });
+
+  dbTest('the per-browser cap: a move past it is refused before the exit is touched, with a limit event', async () => {
+    await setConfig(K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER, 1, ACTOR); await loadConfig();
+    try {
+      const fx = await fixture();
+      await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
+      const calls = fakeExits([look('203.0.113.4', 'US', 'America/New_York')]);
+      expect(await (await moveOf(fx)).json()).toMatchObject({ moved: true });
+      expect(await (await moveOf(fx)).json()).toMatchObject({ moved: false, code: 'exit_move_limit' });
+      expect(calls.rotate).toBe(1);
+      expect(events.find((e) => e.event === 'browser.captcha_limit_reached')?.payload).toMatchObject({ scope: 'browser', limit: 'exit_moves', value: 1 });
+    } finally {
+      await pg`DELETE FROM app_config WHERE key = ${K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER} AND updated_by = ${ACTOR}`; await loadConfig();
+    }
+  });
+
+  dbTest('a manual browser never moves its exit (its client decides)', async () => {
+    const fx = await fixture({ captcha: { solve: 'manual' } });
+    await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
+    const calls = fakeExits([look('203.0.113.4', 'US', 'America/New_York')]);
+    const res = await moveOf(fx);
+    expect(res.status).toBe(409);
+    expect(calls.rotate).toBe(0);
   });
 });

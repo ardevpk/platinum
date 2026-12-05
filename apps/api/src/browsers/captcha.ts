@@ -3,8 +3,9 @@
 // A browser created with `captcha: { solve: "auto" }` runs the CAPTCHA agent in its guest
 // (guest/captcha-agent.cjs), which finds CAPTCHAs on every page and climbs a ladder: the
 // browser's identity alone, a wait for the widget to pass by itself, then a solve asked of the
-// control plane, then (the same CAPTCHA back after a solve) the site left alone with the advice to
-// rotate the exit. `solve: "manual"` installs the same agent idle: each
+// control plane, then (hard challenges again and again on one site) a move of a managed browser
+// to another exit in the same country and timezone (moveCaptchaExit). `solve: "manual"` installs
+// the same agent idle: each
 // POST /v1/browsers/:id/captcha/solve runs one pass over the open pages. The client never has to
 // know a CAPTCHA was there.
 //
@@ -182,7 +183,8 @@ export function __setExitLookupForTests(f: typeof exitLookup): void { exitLookup
 
 // ── events ──────────────────────────────────────────────────────────────────
 
-export type CaptchaEvent = 'browser.captcha_detected' | 'browser.captcha_solved' | 'browser.captcha_failed' | 'browser.captcha_limit_reached';
+export type CaptchaEvent = 'browser.captcha_detected' | 'browser.captcha_solved' | 'browser.captcha_failed' | 'browser.captcha_limit_reached'
+  | 'browser.captcha_exit_moved';
 type EventSink = (orgId: string, event: CaptchaEvent, payload: Record<string, unknown>) => void;
 const webhook: EventSink = (orgId, event, payload) => {
   lazy.hooks().then((m) => m.fireWebhook(orgId, event, payload)).catch(() => {});
@@ -192,6 +194,145 @@ let sink: EventSink = webhook;
 export function __setCaptchaEventSinkForTests(f: EventSink | null): void { sink = f ?? webhook; }
 function emit(b: { orgId: string; id: string; sandboxId: string | null }, event: CaptchaEvent, data: Record<string, unknown>): void {
   try { sink(b.orgId, event, { browser_id: b.id, sandbox_id: b.sandboxId, ...data }); } catch { /* never the caller's failure */ }
+}
+
+// ── the exit rung ───────────────────────────────────────────────────────────
+//
+// A site that puts a hard challenge (one no wait passed) in front of a browser again and again,
+// or rejects the clearance a solve earned, is rejecting its address: solving more there only
+// spends. The agent then asks for another exit, once per site (guest/captcha-agent.cjs). For a
+// managed proxy the control plane moves the browser to the next residential session
+// (exitSession.ts, as the create's exit check does) and looks at the new exit from the guest:
+// it is kept only if it is placed in the country the browser presents, its timezone has the same
+// UTC offset as the page's (the fingerprint and Chromium keep running as they are: a zone that
+// moved would contradict them), its address is new and Chromium's DNS-over-HTTPS resolvers
+// answer through it. Up to EXIT_MOVE_TRIES exits within EXIT_MOVE_DEADLINE_MS; none kept, the
+// browser goes back to the exit it had. A browser from a saved profile records the kept exit on
+// the profile, so its next browser starts there and not on the rejected one. Custom proxies and
+// browsers without a proxy have no exit Platinum can move. Each browser moves at most
+// browsers.captcha_max_exit_moves_per_browser times (a move tried counts, kept or not).
+
+/** Exits one move tries for one that keeps the browser's identity. Fresh US exits on Dev
+ *  (2026-12-05, 20 creates) fell 7 Eastern, 6 Central, 1 Mountain, 6 Pacific: with six tries a
+ *  move finds the page's offset ~87% of the time (Mountain ~27%), with four ~75%. */
+const EXIT_MOVE_TRIES = 6;
+/** The whole move, at most: each try is a push (~0.2 s) and a look through the exit (1-6 s). */
+const EXIT_MOVE_DEADLINE_MS = 35_000;
+
+export type ExitMove =
+  | { moved: true; exit_ip: string; tries: number; ms: number }
+  | { moved: false; code: 'exit_not_movable' | 'exit_move_limit' | 'no_matching_exit' | 'exit_move_failed'; error: string; tries: number; ms: number };
+
+type ExitLook = { lookup: { ip: string | null; country: string | null; timezone: string | null } | null; doh: boolean };
+/** What a move touches outside this file, as functions, so its decisions can be tested alone. */
+export type ExitMoveDeps = {
+  /** The sandbox's current session number, the country its residential grant asks for, its profile. */
+  sandbox: (sandboxId: string) => Promise<{ session: number; country: string | null; profile: { orgId: string; profileId: string } | null } | null>;
+  /** Next session (exitSession.ts rotateResidentialSession): its number. */
+  rotate: (sandboxId: string) => Promise<number>;
+  /** Back to session n (exitSession.ts setResidentialSession). */
+  restore: (sandboxId: string, n: number) => Promise<void>;
+  /** The exit as the guest sees it now (proxy.ts lookAtRunningExit). */
+  look: (sandboxId: string) => Promise<ExitLook>;
+  recordProfile: (orgId: string, profileId: string, country: string, n: number) => Promise<void>;
+};
+const exitDeps: ExitMoveDeps = {
+  sandbox: async (sandboxId) => {
+    const [r] = await db.select({ orgId: sandboxes.orgId, metadata: sandboxes.metadata }).from(sandboxes)
+      .where(and(eq(sandboxes.id, sandboxId), isNull(sandboxes.deletedAt))).limit(1);
+    if (!r) return null;
+    const [{ residentialSessionOf, browserProfileOf }, { storedPolicy }] = await Promise.all([import('../residentialGrants'), import('../api/network')]);
+    return { session: residentialSessionOf(r), country: storedPolicy(r)?.residential?.country ?? null, profile: browserProfileOf(r) };
+  },
+  rotate: async (sid) => (await import('./exitSession')).rotateResidentialSession(sid),
+  restore: async (sid, n) => (await import('./exitSession')).setResidentialSession(sid, n),
+  look: async (sid) => (await lazy.proxy()).lookAtRunningExit(sid),
+  recordProfile: async (o, p, c, n) => (await import('./exitSession')).recordProfileExitSession(o, p, c, n),
+};
+let moveDeps = exitDeps;
+/** Test-only: what a move touches. */
+export function __setExitMoveDepsForTests(d: Partial<ExitMoveDeps> | null): void { moveDeps = d ? { ...exitDeps, ...d } : exitDeps; }
+
+/** A zone's UTC offset now ("GMT-05:00"), or null for a name Intl does not know. */
+function offsetNow(tz: string | null | undefined, at = new Date()): string | null {
+  if (!tz) return null;
+  try { return new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'longOffset' }).formatToParts(at).find((p) => p.type === 'timeZoneName')?.value ?? null; }
+  catch { return null; }
+}
+
+/** Whether an exit the guest looked at keeps the identity the browser presents (see above). */
+export function exitKeepsIdentity(look: ExitLook, view: Pick<ProxyView, 'exit_ip' | 'country' | 'timezone'>): boolean {
+  const l = look.lookup;
+  if (!look.doh || !l?.ip || !l.country) return false;
+  if (view.exit_ip && l.ip === view.exit_ip) return false;
+  if (view.country && l.country !== view.country.toUpperCase()) return false;
+  if (view.timezone) {
+    const want = offsetNow(view.timezone);
+    if (!want || offsetNow(l.timezone) !== want) return false;
+  }
+  return true;
+}
+
+const moving = new Set<string>();
+
+/** The exit rung for one browser (see above). Emits browser.captcha_exit_moved, or _limit_reached. */
+export async function moveCaptchaExit(b: TokenBrowser, ch: { type: CaptchaType; url: string }): Promise<ExitMove> {
+  const t0 = Date.now(), host = hostOf(ch.url);
+  let tries = 0;
+  const end = (m: ExitMove): ExitMove => {
+    emit(b, 'browser.captcha_exit_moved', { type: ch.type, host, ...(m.moved ? { moved: true, exit_ip: m.exit_ip } : { moved: false, code: m.code, error: m.error }), tries: m.tries, ms: m.ms });
+    return m;
+  };
+  const no = (code: Extract<ExitMove, { moved: false }>['code'], error: string): ExitMove => ({ moved: false, code, error, tries, ms: Date.now() - t0 });
+  if (b.proxy?.type !== 'managed' || !b.sandboxId) {
+    return end(no('exit_not_movable', 'only a browser on a managed proxy has an exit Platinum can move; start a new browser on another exit'));
+  }
+  if (moving.has(b.id)) return no('exit_move_failed', 'a move of this browser\'s exit is already running');
+  moving.add(b.id);
+  try {
+    // The count first, in one statement: two processes cannot both take the last move.
+    const cap = cfgNumber(K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER);
+    const took = await db.execute(sql`
+      UPDATE browsers SET captcha = captcha || jsonb_build_object('exit_moves', COALESCE((captcha ->> 'exit_moves')::int, 0) + 1)
+       WHERE id = ${b.id} AND captcha IS NOT NULL AND COALESCE((captcha ->> 'exit_moves')::int, 0) < ${cap}::int
+      RETURNING id`) as unknown as Array<{ id: string }>;
+    if (!took.length) {
+      emit(b, 'browser.captcha_limit_reached', { type: ch.type, host, scope: 'browser', limit: 'exit_moves', value: cap });
+      return no('exit_move_limit', `this browser's exit moves (${cap}) are used up`);
+    }
+    const sbx = await moveDeps.sandbox(b.sandboxId);
+    if (!sbx) return end(no('exit_move_failed', 'the browser\'s sandbox is gone'));
+    const view = b.proxy;
+    const deadline = t0 + EXIT_MOVE_DEADLINE_MS;
+    let kept: { ip: string; n: number } | null = null;
+    let moved = false;
+    try {
+      while (!kept && tries < EXIT_MOVE_TRIES && Date.now() < deadline) {
+        tries++;
+        const n = await moveDeps.rotate(b.sandboxId);
+        moved = true;
+        const look = await moveDeps.look(b.sandboxId);
+        if (exitKeepsIdentity(look, view)) kept = { ip: look.lookup!.ip!, n };
+      }
+    } catch (e) {
+      console.warn(`[captcha] exit move of ${b.id} stopped: ${(e as Error).message}`);
+    }
+    if (!kept) {
+      if (moved) {
+        try { await moveDeps.restore(b.sandboxId, sbx.session); }
+        catch (e) {
+          console.error(`[captcha] ALERT ${b.id} could not go back to its exit after a move: ${(e as Error).message}`);
+          return end(no('exit_move_failed', 'no other exit kept the browser\'s identity, and the browser could not go back to its own'));
+        }
+      }
+      return end(no('no_matching_exit', `no other exit in ${view.country ?? 'the same country'} with the browser's timezone was found in ${tries} ${tries === 1 ? 'try' : 'tries'}; the browser keeps its exit`));
+    }
+    await db.execute(sql`UPDATE browsers SET proxy = proxy || jsonb_build_object('exit_ip', ${kept.ip}::text), updated_at = now() WHERE id = ${b.id}`);
+    if (sbx.profile && sbx.country) await moveDeps.recordProfile(sbx.profile.orgId, sbx.profile.profileId, sbx.country, kept.n).catch(() => {});
+    return end({ moved: true, exit_ip: kept.ip, tries, ms: Date.now() - t0 });
+  } finally {
+    moving.delete(b.id);
+  }
 }
 
 // ── the solver's health ─────────────────────────────────────────────────────
@@ -540,6 +681,16 @@ export const captchaGuestRoute = new Hono()
     const o = await pollSolve(b, c.req.param('id'));
     return o ? c.json(solveOut(o)) : c.json({ error: 'no such solve', code: 'not_found' }, 404);
   })
+  .post(`${GUEST_PREFIX}/exit`, async (c) => {
+    const b = c.get('captchaBrowser' as never) as TokenBrowser;
+    const p = z.object({ type: z.enum(CAPTCHA_TYPES), url: S(4096) }).safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad request', code: 'bad_request' }, 400);
+    // Only the auto ladder moves an exit: a manual browser's client decides for itself.
+    if (b.captcha.solve !== 'auto' || !captchaSolvingEnabled(b.orgId)) {
+      return c.json({ error: 'this browser solves CAPTCHAs only when asked', code: 'captcha_not_requested' }, 409);
+    }
+    return c.json(await moveCaptchaExit(b, p.data));
+  })
   .post(`${GUEST_PREFIX}/events`, async (c) => {
     const b = c.get('captchaBrowser' as never) as TokenBrowser;
     const p = AgentEventBody.safeParse(await c.req.json().catch(() => null));
@@ -610,7 +761,7 @@ export async function captchaReport(row: { id: string; captcha: CaptchaSettings 
     settings: captchaView(row.captcha),
     totals: {
       solved: by.solved?.n ?? 0, passed: by.passed?.n ?? 0, failed: by.failed?.n ?? 0, pending: by.pending?.n ?? 0,
-      spend_usd: (by.solved?.spend ?? 0) / 1e6,
+      spend_usd: (by.solved?.spend ?? 0) / 1e6, exit_moves: row.captcha?.exit_moves ?? 0,
     },
     solves: solves.map((s) => ({
       id: s.id, type: s.type, host: s.host, mode: s.mode, status: s.status, method: s.status === 'passed' ? 'waited' : 'solver',

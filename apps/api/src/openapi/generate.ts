@@ -78,6 +78,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/browser-captcha/solves':       'A browser\'s own agent asks for a solve (per-browser token, not an API key)',
   'GET /v1/browser-captcha/solves/{id}':   'A browser\'s own agent follows a solve (per-browser token)',
   'POST /v1/browser-captcha/events':       'A browser\'s own agent reports what it met (per-browser token)',
+  'POST /v1/browser-captcha/exit':         'A browser\'s own agent asks for another exit when a site keeps rejecting it (per-browser token)',
   'GET /v1/browsers/{id}/recordings':        'List a browser\'s session recordings',
   'GET /v1/browsers/{id}/recordings/{rid}':  'Get a session recording, with a URL to its MP4',
   'DELETE /v1/browsers/{id}/recordings/{rid}': 'Delete a session recording',

@@ -1240,7 +1240,7 @@ export interface BrowserCaptchaSolve {
 /** GET /v1/browsers/:id/captcha. */
 export interface BrowserCaptchaReport {
   settings: BrowserCaptcha;
-  totals: { solved: number; passed: number; failed: number; pending: number; spend_usd: number };
+  totals: { solved: number; passed: number; failed: number; pending: number; spend_usd: number; /** Times the exit moved (or a move was tried) because a site kept rejecting it. Free. */ exit_moves: number };
   solves: BrowserCaptchaSolve[];
 }
 

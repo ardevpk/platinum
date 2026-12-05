@@ -331,7 +331,7 @@ class BrowserProxyView(BaseModel):
     type: Type1
     server: str | None = Field(..., description='scheme://host:port of a custom proxy, never with credentials; null for a managed one.')
     authenticated: bool = Field(..., description='Whether a username was given.')
-    exit_ip: str | None = Field(..., description='The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer.')
+    exit_ip: str | None = Field(..., description='The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer.')
     country: str | None = Field(..., description='ISO 3166-1 alpha-2 the browser presents as.')
     timezone: str | None = Field(..., description='IANA zone the browser runs in.')
     locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
