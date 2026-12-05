@@ -122,7 +122,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bea
 
 You can also skip `resume`. Connecting with a valid CDP URL wakes a paused browser.
 
-The profile on disk survives a pause. Memory may not. Plan to lose open tabs, session cookies not yet written to disk, and live network connections. To keep a login reliably, [save it to a profile](browsers-profiles.md).
+The profile on disk survives a pause, and so do the browser's [downloads and uploads](browsers-files.md). Memory may not. Plan to lose open tabs, session cookies not yet written to disk, and live network connections. To keep a login reliably, [save it to a profile](browsers-profiles.md).
 
 ### Set an idle timeout
 
@@ -372,6 +372,8 @@ While the handoff is active, connections made with the browser's CDP URL (the ag
 - `block: "input"`, the default, refuses input, navigation, and opening, closing or switching tabs. Other commands pass, script included, so script can still change the page.
 - `block: "all"` refuses every command except what keeps the browser responsive, and sends the agent no page content. Use it when the person types a password or a code.
 
+On a browser that [records](browsers-recordings.md), `block: "all"` also stops the recording until the handoff ends, so nothing the person types is recorded.
+
 In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers an error that names the handoff and says when to retry, for example `Page.navigate is refused: a person has control of this browser (handoff hnd_…); retry once it ends`. The connection stays open, and the agent can retry after the handoff ends.
 
 Playwright and Puppeteer agents read that message:
@@ -488,6 +490,7 @@ An idle pause, a resume on connect, and a Chromium restart send no browser event
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `handoff_active` | 409 | The browser already has an active handoff. |
 | `no_active_handoff` | 409 | There is no active handoff to complete. |
+| `browser_recording_hold_failed` | 502 | A handoff with `block: "all"` on a [recorded](browsers-recordings.md) browser, and the recording could not be paused. The handoff was not started. |
 | `sandbox_deleting` | 409 | The browser is being deleted at the end of its `max_duration_minutes`. |
 | `browser_not_ready` | 503 | Chromium is not answering, or a `solve_captchas` browser could not stop its solver for a handoff. Retry after the `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |

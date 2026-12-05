@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, guestFiles, RESTART_NOW_FILE } from './image';
+import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, expandedSupervisor, guestFiles, RESTART_NOW_FILE } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
 import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, RESTART_CHROMIUM, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
@@ -219,10 +219,12 @@ test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer p
 
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
   // Switches a create already knows come from the env, and a launch file written later replaces them.
-  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) expect(sup).toContain('x=$PT_BROWSER_LAUNCH_FLAGS; [ -f $L/flags ] && x=$(cat $L/flags)');
-  expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json');
-  expect(BROWSER_SUPERVISOR).toContain('env $e HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
-  expect(BROWSER_SUPERVISOR).toMatch(/\$\(cat \$R\/chromium\.flags\) .*\$\{PT_BROWSER_SCREEN:\+"--screen-info=\$PT_BROWSER_SCREEN"\} \$x &/);
+  // Chromium's loop is the bundle's run.sh, which the supervisor sources last (image.ts expandedSupervisor).
+  const [headless, headful] = [expandedSupervisor(BROWSER_SUPERVISOR), expandedSupervisor(HEADFUL_SUPERVISOR)];
+  for (const sup of [headless, headful]) expect(sup).toContain('x=$PT_BROWSER_LAUNCH_FLAGS; [ -f $L/flags ] && x=$(cat $L/flags)');
+  expect(headless).toContain('setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json');
+  expect(headless).toContain('env $e HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
+  expect(headless).toMatch(/\$\(cat \$R\/chromium\.flags\) .*\$\{PT_BROWSER_SCREEN:\+"--screen-info=\$PT_BROWSER_SCREEN"\} \$x &/);
   expect(guestFiles(BROWSER_SUPERVISOR)['fwd.js']).toBeTruthy();
 });
 

@@ -68,7 +68,7 @@ A browser runs headless unless you ask for headful. Both have the same size and 
 | --- | --- | --- |
 | Window | None | A real Chromium window, maximized on a virtual 1920x1080 screen |
 | Fonts | A small set | A desktop font set |
-| What a page sees | The fingerprint's screen size | A 1920x1080 screen |
+| What a page sees | The fingerprint's screen size, or the [viewport](#set-the-viewport) you set | A 1920x1080 screen |
 | Live view | The page, as screencast frames | The whole window, streamed from its display |
 | Create with | Nothing | `headful: true` |
 
@@ -96,6 +96,30 @@ A person can watch and drive a headful browser's whole window, so its Chromium k
 - The password manager, extensions, incognito windows, guest mode and printing are off. `window.print()` returns at once. `Page.printToPDF` still works.
 - Page zoom resets at each Chromium start, so `devicePixelRatio` starts at 1.
 - A page's popup keeps the size it asks for. Only the browser's own window is maximized.
+
+### Set the viewport
+
+Set the size a headless browser's pages read as their viewport (`window.innerWidth` x `innerHeight`), in CSS pixels. The width is 500 to 1920 and the height 300 to 1080. In the dashboard, enter **Viewport width** and **Viewport height** under **Display**.
+
+```ts
+const browser = await client.browsers.create({ viewport: { width: 1280, height: 720 } });
+```
+```python
+browser = client.browsers.create(viewport={"width": 1280, "height": 720})
+```
+```bash
+pt browser create --viewport 1280x720
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"viewport": {"width": 1280, "height": 720}}'
+```
+
+Platinum sizes the browser's window around the viewport. Nothing is emulated, so the first tab, every new tab and every new browser context (Playwright's `newContext()`) open at that size. A page reads the same size from every API: `innerWidth`, the layout viewport and CSS media queries. The screen the [fingerprint](browsers-identity.md#set-the-fingerprint) reports always holds the window. It keeps its drawn screen when the window fits, and otherwise takes the smallest common screen that does.
+
+A headful browser's window fills its 1920x1080 display, so `viewport` with `headful: true` answers `400`. `get` and `list` return the `viewport` you asked for, or `null`.
+
+If your client sets a viewport itself, such as Playwright's default 1280x720 for `newContext()`, it overrides this one in that context with emulation, which a page can detect. Pass `viewport: null` to `newContext()` to keep the browser's.
 
 ## Create a browser
 
@@ -135,6 +159,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `name` | none | A label, 1 to 64 characters. |
 | `idle_timeout_minutes` | `0` (never) | Pause after this many idle minutes, at most 43200. See [Manage browsers](browsers-manage.md#set-an-idle-timeout). |
 | `headful` | `false` | Run a real Chromium window instead of headless. |
+| `viewport` | the fingerprint's | `{ "width", "height" }`: a headless browser's page viewport, in CSS pixels. See [Set the viewport](#set-the-viewport). |
 | `region` | the platform's choice | The [region](regions.md) to run in. |
 | `profile_id` | none | A [saved profile](browsers-profiles.md) to start from, already signed in. |
 | `fingerprint` | on | The desktop the browser presents. See [Fingerprint and proxies](browsers-identity.md). |
@@ -145,6 +170,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `solve_captchas` | `false` | `true` lets the browser click Cloudflare Turnstile checkboxes itself. See [Fingerprint and proxies](browsers-identity.md#let-the-browser-click-turnstile). |
 | `max_duration_minutes` | none | Pause the browser once it has run this long in one go, 1 to 10080. See [Manage browsers](browsers-manage.md#cap-how-long-a-browser-runs). |
 | `on_expire` | `pause` | `delete` deletes the browser at `max_duration_minutes` instead. |
+| `record` | `false` | `true` records the tab your agent is on as an MP4 while the browser runs. See [Record sessions](browsers-recordings.md). |
 | `metadata` | none | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](browsers-manage.md#tag-browsers-and-profiles). |
 | `Idempotency-Key` header | none | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. |
 
@@ -247,7 +273,7 @@ A restricted browser refuses:
 - Reading cookies, such as `Network.getAllCookies`. Playwright's `context.cookies()` and `storageState()` fail.
 - The `Cookie`, `Set-Cookie` and `Authorization` headers, and request bodies, in network events.
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
-- The browser's own files, file uploads by path, and `file://` pages.
+- The browser's own files, file uploads by path, and `file://` pages. A page can still take [files you uploaded](browsers-files.md#upload-a-file-to-a-page).
 - `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL.
 
 A refused call answers a CDP error that names the method. The connection stays open. Playwright and Puppeteer drive pages as usual.
@@ -289,11 +315,14 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Live link lifetime | 60 to 86400 seconds, default 3600 |
 | Maximum run time | 1 to 10080 minutes in one go, or none |
 | Idle timeout | 0 (never) to 43200 minutes |
+| Viewport | 500 to 1920 wide, 300 to 1080 high, headless only |
+| Recordings | 240 minutes or 1 GiB each, kept 7 days, 100 GiB per organization. See [Record sessions](browsers-recordings.md#limits). |
 | Name | 1 to 64 characters |
 | Saved profile state | 4 MiB of JSON |
 | Full profile archive | 256 MiB compressed, 1 GiB unpacked, 200,000 files; 100 MiB per upload through `api.platinum.dev` |
 | Full profile versions kept | 3, the current one included |
 | Full profile uploads and saves at once | 2 per organization on each API node |
+| [Downloads and uploads](browsers-files.md#limits) | Downloads 256 MiB a file, 1 GiB and 1000 files per browser. Uploads 100 MiB a file, 1 GiB per browser. |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Signing keys per organization | 20, retired keys included |
@@ -310,6 +339,8 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `solve_captchas_rate_limited` | 429 | Your organization reached its hourly limit of browsers with `solve_captchas`. Retry after the `Retry-After` seconds, or create one without it. |
 | `browser_init_failed` | 500 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
+| `browser_recording_failed` | 502 | `record: true`, and the recorder did not start in the new browser. Create it again. No browser is left behind. |
+| `browser_recording_unavailable` | 503 | `record: true`, and the region cannot reach the object storage that recordings are kept in. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. From `create`: the browser started, but its CDP URL could not be issued. The browser is kept. Retry with the same `Idempotency-Key`, or [mint a CDP URL](browsers-manage.md#mint-a-fresh-cdp-url) for the id in the message. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |
 
@@ -317,4 +348,4 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 
 ## Billing
 
-A browser is billed as a sandbox of its size. Compute and memory are billed while it runs. Its disk is billed until you delete it, so a paused browser bills only its disk. The managed residential proxy is billed per GiB on top. See [Billing](billing.md) for rates.
+A browser is billed as a sandbox of its size. Compute and memory are billed while it runs. Its disk is billed until you delete it, so a paused browser bills only its disk. The managed residential proxy is billed per GiB on top. Stored [recordings](browsers-recordings.md#billing) are metered as storage, at $0 for now. See [Billing](billing.md) for rates.

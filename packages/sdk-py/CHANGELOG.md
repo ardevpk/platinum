@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
+  pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
+  `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you
+  hold. The async client has the same methods.
+- `browsers.create(record=True)` records the tab the agent is on as an H.264 MP4 while the browser runs;
+  `browsers.recordings.list|get|delete` list a browser's recordings, give one with its MP4 `url`, and delete one.
+  `browsers.create(viewport={"width": ..., "height": ...})` sets a headless browser's page viewport. The async client has
+  the same.
+
 ## 0.9.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.

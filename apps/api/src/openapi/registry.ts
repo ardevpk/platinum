@@ -231,8 +231,37 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'null while it starts, and for a browser that never became ready.',
       },
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
+      record: { type: 'boolean', description: 'Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.' },
+      viewport: {
+        type: ['object', 'null'], description: 'The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.',
+        properties: { width: { type: 'integer' }, height: { type: 'integer' } }, required: ['width', 'height'],
+      },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'solve_captchas', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'solve_captchas', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata', 'record', 'viewport'],
+  },
+  BrowserRecording: {
+    type: 'object',
+    description: 'One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. '
+      + 'A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser\'s delete.',
+    properties: {
+      id: { type: 'string', description: 'brec_<ulid>' },
+      browser_id: { type: 'string' },
+      status: { type: 'string', enum: ['recording', 'ready'], description: 'recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.' },
+      started_at: { type: 'string', description: 'When its first frame was taken.' },
+      ended_at: { type: ['string', 'null'], description: 'When its last frame was taken; null while recording.' },
+      end_reason: {
+        type: ['string', 'null'], enum: ['paused', 'deleted', 'handoff', 'limit', 'error', null],
+        description: 'Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached '
+          + 'its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.',
+      },
+      duration_ms: { type: 'integer', minimum: 0, description: 'From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still.' },
+      size_bytes: { type: 'integer', minimum: 0, description: 'The MP4\'s size.' },
+      width: { type: ['integer', 'null'], description: 'The video\'s width in pixels: the tab\'s, scaled down to fit 1280x800.' },
+      height: { type: ['integer', 'null'] },
+      content_type: { type: 'string', enum: ['video/mp4'] },
+      expires_at: { type: ['string', 'null'], description: 'When it is erased (its retention after it ended). null while recording.' },
+    },
+    required: ['id', 'browser_id', 'status', 'started_at', 'ended_at', 'end_reason', 'duration_ms', 'size_bytes', 'width', 'height', 'content_type', 'expires_at'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -337,6 +366,69 @@ export const COMPONENTS: Record<string, JSON> = {
       saved_at: { type: 'string', format: 'date-time' },
     },
     required: ['version', 'bytes', 'unpacked_bytes', 'files', 'chromium_version', 'sha256', 'source', 'browser_id', 'saved_at'],
+  },
+  BrowserFile: {
+    type: 'object',
+    description: 'One file of a browser: a page\'s download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.',
+    properties: {
+      name: { type: 'string', maxLength: 255 },
+      size: { type: 'integer', description: 'Bytes.' },
+      mime: { type: 'string', description: 'The type the name\'s extension says; application/octet-stream when none.' },
+      created_at: { type: 'string', format: 'date-time' },
+      sha256: { type: 'string', pattern: '^[0-9a-f]{64}$', description: 'Of the bytes, hex.' },
+    },
+    required: ['name', 'size', 'mime', 'created_at', 'sha256'],
+  },
+  BrowserUpload: {
+    allOf: [ref('BrowserFile'), {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). '
+            + 'A restricted browser\'s clients may name these files, and only these, in a file input.',
+        },
+      },
+      required: ['path'],
+    }],
+  },
+  BrowserDownloads: {
+    type: 'object',
+    description: 'What the browser\'s pages downloaded, newest first. Kept on the browser\'s disk through pause and resume, until deleted. '
+      + 'Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.',
+    properties: {
+      downloads: { type: 'array', items: ref('BrowserFile') },
+      running: {
+        type: 'array',
+        description: 'Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' }, received_bytes: { type: 'integer' }, total_bytes: { type: 'integer', description: '0 when the site gave no length.' },
+            started_at: { type: ['string', 'null'], format: 'date-time' },
+          },
+          required: ['name', 'received_bytes', 'total_bytes', 'started_at'],
+        },
+      },
+      total_bytes: { type: 'integer' },
+      max_file_bytes: { type: 'integer', description: 'A download over it is cancelled and not kept.' },
+      max_total_bytes: { type: 'integer', description: 'A download that would take the total over it, running ones counted, is cancelled and not kept.' },
+      max_files: { type: 'integer', description: 'Files kept in all; one more is cancelled and not kept.' },
+      truncated: { type: 'boolean', description: 'More than 1000 files: the newest 1000 are listed.' },
+    },
+    required: ['downloads', 'running', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'max_files', 'truncated'],
+  },
+  BrowserUploads: {
+    type: 'object',
+    description: 'The files put into the browser for its pages to upload, newest first.',
+    properties: {
+      uploads: { type: 'array', items: ref('BrowserUpload') },
+      total_bytes: { type: 'integer' },
+      max_file_bytes: { type: 'integer' },
+      max_total_bytes: { type: 'integer' },
+      truncated: { type: 'boolean' },
+    },
+    required: ['uploads', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'truncated'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -1763,6 +1855,23 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
       solve_captchas: { type: 'boolean', default: false, description: 'The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create, and shown on every read. While a handoff is active the browser clicks nothing. An organization creates at most browsers.solve_captchas_per_hour of these in any hour in each region (20 unless the installation sets otherwise), deleted ones counted: 429 solve_captchas_rate_limited with Retry-After past it. 400 with web_bot_auth or fingerprint false. Sites\' terms may forbid automated solving.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
+      record: {
+        type: 'boolean', default: false,
+        description: 'Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser\'s own recorder outside every page, '
+          + 'so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. '
+          + 'Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.',
+      },
+      viewport: {
+        type: 'object', additionalProperties: false,
+        description: 'The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen '
+          + 'the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing '
+          + 'is emulated, so a page reads the same size from every API. Default: the fingerprint\'s drawn window. 400 for a headful browser, whose window fills its 1920x1080 display.',
+        properties: {
+          width: { type: 'integer', minimum: 500, maximum: 1920, description: 'CSS pixels. Headless Chromium draws no window narrower than 500.' },
+          height: { type: 'integer', minimum: 300, maximum: 1080 },
+        },
+        required: ['width', 'height'],
+      },
     },
   },
   'POST /v1/browsers/profiles': {
@@ -1801,6 +1910,12 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       service_worker_cache: { type: 'boolean', default: false, description: 'Full only: keep the Cache API storage of service workers, which is left out by default.' },
     },
     required: ['profile_id'],
+  },
+  'POST /v1/browsers/{id}/uploads': {
+    type: 'string', format: 'binary',
+    description: 'The file\'s bytes, with ?name=. Or multipart/form-data with exactly one file part (curl -F file=@invoice.pdf), '
+      + 'named by its filename unless ?name= is given. At most 100 MiB (less where the host transport takes less in one write; 413 payload_too_large), '
+      + 'and 1 GiB of uploads per browser (413 uploads_full). A file of the same name is replaced.',
   },
   'POST /v1/browsers/{id}/live-url': {
     type: 'object', additionalProperties: false,
@@ -2229,6 +2344,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * the same live-route namespace makes generated clients honest without
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
+  'POST /v1/browsers/{id}/uploads': 'application/octet-stream',
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{v}/files/content': 'application/octet-stream',
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': 'application/octet-stream',
@@ -2236,6 +2352,7 @@ export const REQUEST_MEDIA_TYPES: Record<string, string> = {
 };
 
 export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
+  'GET /v1/browsers/{id}/downloads/{name}': { '200': 'application/octet-stream' },
   'GET /v1/volumes/{v}/files/content': { '200': 'application/octet-stream', '206': 'application/octet-stream' },
   'GET /v1/browsers/profiles/{id}/archive': { '200': 'application/zstd' },
 };
@@ -2276,6 +2393,35 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
+  'GET /v1/browsers/{id}/recordings': {
+    '200': {
+      type: 'object',
+      properties: {
+        rows: { type: 'array', items: ref('BrowserRecording'), description: 'Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50).' },
+        has_more: { type: 'boolean' },
+      },
+      required: ['rows', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/{id}/recordings/{rid}': {
+    '200': {
+      allOf: [ref('BrowserRecording'), {
+        type: 'object',
+        properties: {
+          url: {
+            type: ['string', 'null'],
+            description: 'The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). '
+              + 'Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored.',
+          },
+          url_expires_at: { type: ['string', 'null'] },
+        },
+        required: ['url', 'url_expires_at'],
+      }],
+    },
+  },
+  'DELETE /v1/browsers/{id}/recordings/{rid}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+  },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
   'POST /v1/browsers/{id}/live-url': { '200': ref('BrowserLiveUrl') },
@@ -2287,6 +2433,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/browsers/{id}/handoff/complete': {
     '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
+  },
+  'GET /v1/browsers/{id}/downloads': { '200': ref('BrowserDownloads') },
+  'GET /v1/browsers/{id}/downloads/{name}': { '200': { type: 'string', format: 'binary', description: 'The file, whole, as an attachment (Content-Type from its name).' } },
+  'DELETE /v1/browsers/{id}/downloads/{name}': {
+    '200': {
+      type: 'object',
+      description: 'deleted: the file is gone. cancelled: no file had that name, and this many running downloads of that name were cancelled.',
+      properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] }, cancelled: { type: 'integer', minimum: 1 } },
+      required: ['name'],
+    },
+  },
+  'GET /v1/browsers/{id}/uploads': { '200': ref('BrowserUploads') },
+  'POST /v1/browsers/{id}/uploads': { '201': ref('BrowserUpload') },
+  'DELETE /v1/browsers/{id}/uploads/{name}': {
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['name', 'deleted'] },
   },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
@@ -2879,6 +3040,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'POST /v1/browsers/{id}/uploads': [q('name', 'string', false, { minLength: 1, maxLength: 255, description: 'The file\'s name in the browser. Required for a raw body; for multipart, it replaces the part\'s filename.' })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),

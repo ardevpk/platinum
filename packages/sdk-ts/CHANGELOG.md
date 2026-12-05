@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
+  pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
+  `path` there; `browsers.setFileInput(cdp, selector, paths)` sets those paths on a file input over a CDP session you hold.
+- `browsers.create({ record: true })` records the tab the agent is on as an H.264 MP4 while the browser runs;
+  `browsers.recordings.list|get|delete` list a browser's recordings, give one with its MP4 `url`, and delete one.
+  `browsers.create({ viewport: { width, height } })` sets a headless browser's page viewport.
+
 ## 0.11.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.

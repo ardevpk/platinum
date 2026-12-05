@@ -31,7 +31,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 
 // ───────────────────────── types ─────────────────────────
 
-import { portSegment, resourceIdSegment } from './resource-id.js';
+import { fileNameSegment, portSegment, resourceIdSegment } from './resource-id.js';
 import { pinnableOrigin } from './origin.js';
 
 /** The hosted control plane: what a client talks to when neither the options
@@ -1028,6 +1028,17 @@ export interface Browser {
   started_in_ms?: number | null;
   /** The tags the create gave (`{}` for none). List one end user's browsers with `list({ metadata })`. */
   metadata: Record<string, string>;
+  /** Created with `record: true`: its running periods are recorded (`browsers.recordings`). */
+  record?: boolean;
+  /** The page viewport the create asked for; null: the window its fingerprint drew. */
+  viewport?: BrowserViewport | null;
+}
+
+/** A headless browser's page viewport (`window.innerWidth` x `innerHeight`), in CSS pixels:
+ *  width 500-1920, height 300-1080. */
+export interface BrowserViewport {
+  width: number;
+  height: number;
 }
 
 /** An estimate of a browser's usage and cost since it was created (`browsers.get`). Running time
@@ -1200,6 +1211,12 @@ export interface BrowserCreateOptions {
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
+  /** Record every running period as an H.264 MP4: the pixels of the tab the agent is on, taken
+   *  outside every page, so no page can detect it (`browsers.recordings`). Default false. */
+  record?: boolean;
+  /** The page viewport of a headless browser (`window.innerWidth` x `innerHeight`). The window is
+   *  sized around it, nothing is emulated, and every tab opens at it. Default: the fingerprint's. */
+  viewport?: BrowserViewport;
   /** `true`: CDP clients (Playwright, Puppeteer) get the page's console calls and uncaught errors,
    *  and pages can tell a client is attached. Off by default: pages cannot tell, `page.on('pageerror')`
    *  never fires and `page.on('console')` hears only Chrome's own log entries. Fixed at create. */
@@ -1211,6 +1228,33 @@ export interface BrowserCreateOptions {
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
+}
+
+/** One running period of a browser created with `record: true`, as an MP4. */
+export interface BrowserRecording {
+  id: string;
+  browser_id: string;
+  /** `recording` while its browser runs (the MP4 holds what is stored so far); `ready` once it ended. */
+  status: 'recording' | 'ready';
+  started_at: string;
+  ended_at: string | null;
+  /** Why it ended: a pause, the browser's delete, a handoff with block "all", its maximum length
+   *  or size (the next one starts at once), or a recorder failure. null while recording. */
+  end_reason: 'paused' | 'deleted' | 'handoff' | 'limit' | 'error' | null;
+  duration_ms: number;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  content_type: 'video/mp4';
+  /** When it is erased (its retention after it ended); null while recording. */
+  expires_at: string | null;
+}
+
+export interface BrowserRecordingWithUrl extends BrowserRecording {
+  /** The MP4, playable without a credential until `url_expires_at` (a `<video>` src, a download);
+   *  byte ranges are served. null until anything of it is stored. */
+  url: string | null;
+  url_expires_at: string | null;
 }
 
 export interface BrowserListOptions {
@@ -1292,6 +1336,49 @@ export interface BrowserSaveProfileOptions {
   format?: 'state' | 'full';
   /** Full only: keep the Cache API storage of service workers (left out by default). */
   serviceWorkerCache?: boolean;
+}
+
+/** One file of a browser: a page's download, or an upload. */
+export interface BrowserFile {
+  name: string;
+  size: number;
+  /** The type the name's extension says; application/octet-stream when none. */
+  mime: string;
+  created_at: string;
+  /** Of the bytes, hex. */
+  sha256: string;
+}
+/** An upload, with its place in the browser: give `path` to `browsers.setFileInput` or DOM.setFileInputFiles. */
+export interface BrowserUpload extends BrowserFile {
+  path: string;
+}
+export interface BrowserDownloads {
+  /** Newest first. */
+  downloads: BrowserFile[];
+  /** Still running: they count toward the caps, one without progress for 3 minutes is cancelled, and
+   *  `downloads.delete` of one's name cancels it. */
+  running: Array<{ name: string; received_bytes: number; total_bytes: number; started_at: string | null }>;
+  total_bytes: number;
+  /** A download over it is cancelled and not kept. */
+  max_file_bytes: number;
+  /** A download that would take the total over it, running ones counted, is cancelled and not kept. */
+  max_total_bytes: number;
+  /** Files kept in all; one more is cancelled and not kept. */
+  max_files: number;
+  /** More than 1000 files: the newest 1000 are listed. */
+  truncated: boolean;
+}
+export interface BrowserUploads {
+  uploads: BrowserUpload[];
+  total_bytes: number;
+  max_file_bytes: number;
+  max_total_bytes: number;
+  truncated: boolean;
+}
+/** A CDP session on a page that you hold: Playwright's `page.context().newCDPSession(page)`,
+ *  Puppeteer's `page.createCDPSession()`. */
+export interface CdpSessionLike {
+  send(method: any, params?: any): Promise<any>;
 }
 
 /** Playwright's storageState JSON: what `context.storageState()` writes and
@@ -1836,6 +1923,8 @@ export class Platinum {
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       if (opts?.solve_captchas !== undefined) body.solve_captchas = opts.solve_captchas;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+      if (opts?.record !== undefined) body.record = opts.record;
+      if (opts?.viewport !== undefined) body.viewport = opts.viewport;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
@@ -1908,6 +1997,18 @@ export class Platinum {
       if (opts?.rotate !== undefined) body.rotate = opts.rotate;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
     },
+    /** Session recordings of a browser created with `record: true`. */
+    recordings: {
+      /** GET /v1/browsers/:id/recordings — newest first; `before` (a `started_at`) pages back. */
+      list: async (id: string, opts?: { limit?: number; before?: string }): Promise<{ rows: BrowserRecording[]; has_more: boolean }> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings`, undefined, { query: { limit: opts?.limit, before: opts?.before } }),
+      /** GET /v1/browsers/:id/recordings/:rid — with a `url` to the MP4 that plays without a credential until `url_expires_at`. */
+      get: async (id: string, recordingId: string): Promise<BrowserRecordingWithUrl> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings/${resourceIdSegment(recordingId, 'recording id')}`),
+      /** DELETE /v1/browsers/:id/recordings/:rid — erases it now: its key, then its stored chunks. */
+      delete: async (id: string, recordingId: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings/${resourceIdSegment(recordingId, 'recording id')}`),
+    },
     /** POST /v1/browsers/:id/save-profile — save this running browser into the profile: its
      *  cookies and localStorage, or (format `full`) a new version of its whole profile directory,
      *  which restarts its Chromium (`chromium_restarted: true`). Answers with counts, not values. */
@@ -1917,6 +2018,77 @@ export class Platinum {
       if (opts?.serviceWorkerCache !== undefined) body.service_worker_cache = opts.serviceWorkerCache;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, body,
         { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
+    },
+    /** What the browser's pages downloaded. The browser sets this up itself: every file a page
+     *  downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
+     *  directory and stays there through pause and resume until deleted. At most 256 MiB a file,
+     *  and 1 GiB and 1000 files in all, are kept. Each call needs a running browser. */
+    downloads: {
+      /** GET /v1/browsers/:id/downloads — names, sizes, types, times and sha256, newest first. Needs browsers:write
+       *  (a site picks the names). A browser started from a sealed profile with full CDP refuses it (403 profile_sealed). */
+      list: async (id: string): Promise<BrowserDownloads> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/downloads`),
+      /** GET /v1/browsers/:id/downloads/:name — the file's bytes, whole. Needs browsers:write. */
+      read: async (id: string, name: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Uint8Array> => {
+        const path = `/v1/browsers/${resourceIdSegment(id, 'browser id')}/downloads/${fileNameSegment(name)}`;
+        // Own the timeout so it spans the body read too (as files.read does).
+        const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
+        const ctl = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
+        const sig = opts?.signal;
+        const onAbort = () => ctl.abort();
+        if (sig) { if (sig.aborted) ctl.abort(); else sig.addEventListener('abort', onAbort); }
+        try {
+          const res = await this.request<Response>('GET', path, undefined, { rawResponse: true, signal: ctl.signal });
+          if (!res.ok) {
+            const text = await res.text();
+            throw errorFromResponse('GET', path, res.status, safeParse(text) ?? text);
+          }
+          return new Uint8Array(await res.arrayBuffer());
+        } catch (e) {
+          if (timedOut) throw new PlatinumTimeoutError(undefined, `GET ${path} timed out after ${timeoutMs}ms while reading the response body`);
+          if (e instanceof PlatinumError) throw e;
+          throw new PlatinumConnectionError(undefined, `GET ${path} failed: ${e instanceof Error ? e.message : String(e)}`, e);
+        } finally {
+          clearTimeout(timer);
+          if (sig) sig.removeEventListener('abort', onAbort);
+        }
+      },
+      /** DELETE /v1/browsers/:id/downloads/:name — `{ deleted: true }`; with no file of that name, the running
+       *  downloads of that name are cancelled: `{ cancelled: n }`. */
+      delete: async (id: string, name: string): Promise<{ name: string; deleted?: true; cancelled?: number }> =>
+        this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/downloads/${fileNameSegment(name)}`),
+    },
+    /** Files put into the browser for a page to upload. `create` answers with `path`, the file's
+     *  place in the browser: put it on a file input with `browsers.setFileInput` (or CDP
+     *  DOM.setFileInputFiles, Puppeteer's `uploadFile(path)`). At most 100 MiB a file and 1 GiB in all. */
+    uploads: {
+      /** POST /v1/browsers/:id/uploads?name= — a file of the same name is replaced. */
+      create: async (id: string, name: string, data: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<BrowserUpload> => {
+        fileNameSegment(name); // a name the server refuses is refused here, before the bytes are sent
+        return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/uploads`, undefined, {
+          query: { name }, rawBody: data, headers: { 'content-type': 'application/octet-stream' },
+          timeoutMs: opts?.timeoutMs, signal: opts?.signal,
+        });
+      },
+      /** GET /v1/browsers/:id/uploads — newest first, each with its `path`. */
+      list: async (id: string): Promise<BrowserUploads> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/uploads`),
+      /** DELETE /v1/browsers/:id/uploads/:name */
+      delete: async (id: string, name: string): Promise<{ name: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/uploads/${fileNameSegment(name)}`),
+    },
+    /** Put files the browser holds (`uploads.create`'s `path`) on the file input `selector` matches,
+     *  over a CDP session you hold on the page: Playwright's `page.context().newCDPSession(page)`,
+     *  Puppeteer's `page.createCDPSession()`. Sends DOM.setFileInputFiles, which a restricted
+     *  browser takes for uploaded files only. The page sees them as if a person had chosen them. */
+    setFileInput: async (cdp: CdpSessionLike, selector: string, paths: string | string[]): Promise<void> => {
+      const files = Array.isArray(paths) ? paths : [paths];
+      const doc = await cdp.send('DOM.getDocument', { depth: 0 });
+      const found = await cdp.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector });
+      if (!found?.nodeId) throw new ValidationError(0, { field: 'selector' }, `no element matches ${selector}`, 'no_such_element');
+      await cdp.send('DOM.setFileInputFiles', { nodeId: found.nodeId, files });
     },
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {

@@ -47,6 +47,8 @@ import type { AuthCtx } from '../auth';
 import { BrowserError, cdpUrl, resumeBrowser } from './service';
 import { execInvm } from '../invmAgent';
 import { captchaHoldClearCmd, captchaHoldCmd, kindOfTemplate, SCREEN_PATH } from './image';
+import { holdRecorder, releaseRecorder } from './recordingCollect';
+import { HANDOFF_HOLD_MARGIN_MS } from './recordingGuest';
 import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
@@ -267,6 +269,14 @@ export const asRecord = (v: unknown): HandoffRecord | null => {
   return o && typeof o === 'object' && typeof (o as HandoffRecord).id === 'string' ? (o as HandoffRecord) : null;
 };
 
+/** After a handoff ends: a block "all" hold on a recorded browser's recorder is released (best
+ *  effort; the hold runs out at the handoff's timeout by itself). */
+async function releaseRecording(r: HandoffRecord): Promise<void> {
+  if (r.block !== 'all') return;
+  const [b] = await db.select({ record: browsers.record }).from(browsers).where(eq(browsers.id, r.browser_id)).limit(1);
+  if (b?.record) await releaseRecorder(r.sandbox_id, r.id);
+}
+
 /** Keys as one parameter (a JSON array), however many: one statement for any number of handoffs. */
 export const keysIn = (keys: string[]) => sql`(SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb))`;
 
@@ -288,6 +298,7 @@ export async function expireHandoffs(sandboxIds: string[], client: { execute(q: 
     });
     onEnded?.(e);
     if (e.captcha_hold) void captchaHold(e.sandbox_id, e.id, null);
+    void releaseRecording(e).catch(() => {});
   }
   return ended;
 }
@@ -404,6 +415,19 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     await endHandoff(sid, hid, 'failed', 'the browser\'s CAPTCHA solver could not be held for the handoff', { auth, via: 'api' });
     throw new BrowserError(503, 'browser_not_ready', 'the browser could not hold its CAPTCHA solver for the handoff; retry shortly', 5);
   }
+  // block "all" is for what the agent must not see, so a recording must not see it either: the
+  // recorder ends its recording and records nothing until the handoff ends (recordings.ts). The
+  // link is answered only once it has acknowledged, so nothing the person does is recorded. A
+  // recorder that does not acknowledge fails the handoff rather than record it.
+  if (input.block === 'all' && row.record) {
+    // Its own file, naming no boot: it holds across a pause or a restart of the recorder, until the
+    // handoff's end and a margin (recordingGuest.ts HANDOFF_HOLD_MARGIN_MS).
+    try { await holdRecorder(sid, { until: expiresAt * 1000 + HANDOFF_HOLD_MARGIN_MS, reason: 'handoff', nonce: hid }); }
+    catch (e) {
+      await endHandoff(sid, hid, 'failed', 'the session recording could not be paused', { auth, via: 'api' }).catch(() => null);
+      throw new BrowserError(502, 'browser_recording_hold_failed', `the handoff was not started: the browser's session recording could not be paused (${(e as Error).message})`);
+    }
+  }
   // If input_at cannot be written the handoff ends: until it is, its input waits for good.
   let opened: { input_at: string; written_at: string } | null = null;
   try { opened = await openHandoffInput(sid, hid); } catch (e) { console.warn('[browsers] handoff: input_at not written:', (e as Error).message); }
@@ -443,6 +467,7 @@ export async function endHandoff(
   });
   onEnded?.(ended);
   if (ended.captcha_hold) void captchaHold(ended.sandbox_id, ended.id, null);
+  void releaseRecording(ended).catch(() => {});
   return ended;
 }
 

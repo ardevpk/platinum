@@ -59,6 +59,9 @@ import { volumeS3Front } from './api/volumeS3';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
+import { PROXY_HEADER } from './crossRegionProxy';
+import { RECORDING_FILE_PATH, readRecordingToken, recordingResponse } from './browsers/recordings';
+import { startRecordingKeeper } from './browsers/recordingCollect';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
@@ -138,7 +141,7 @@ import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
-import { isHomeRegion } from './cpRegion';
+import { isHomeRegion, PT_REGION } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
@@ -159,7 +162,7 @@ import { startResidentialRefill } from './residentialRefill';
 import { startResidentialHealthProbe } from './residentialHealth';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { orgRuntimes, workersGate } from './runtimeAccess';
-import { listRegions } from './regions';
+import { apiOriginForRegion, listRegions } from './regions';
 import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
@@ -1893,6 +1896,22 @@ app.post(`${PTXP_LINK_PATH}/check`, ptxpAgentLinkCheck);
 // src/workerStorage.ts.
 app.all(`${WORKER_STORAGE_PATH}/*`, (c: any) => handleWorkerStorage(c.req.raw));
 
+// Browser session recordings' MP4s — PUBLIC in the sense a live link is: the URL's token
+// (GET /v1/browsers/:id/recordings/:rid mints it, expiring) is the credential, so a <video>
+// element plays it without a header. A recording is read where it was recorded: a token naming
+// another region is answered by that region (browsers/recordings.ts).
+app.get(`${RECORDING_FILE_PATH}/:file`, async (c: any) => {
+  const m = /^(brec_[0-9A-Z]{26})\.mp4$/.exec(c.req.param('file'));
+  if (!m) return c.json({ error: 'no such recording', code: 'not_found' }, 404);
+  const token = c.req.query('t');
+  const claims = token ? readRecordingToken(token) : null;
+  if (claims?.g && claims.g !== PT_REGION && c.req.header(PROXY_HEADER) !== '1') {
+    const { forwardToRegion } = await import('./crossRegionProxy');
+    return forwardToRegion(c, apiOriginForRegion(claims.g));
+  }
+  return recordingResponse(m[1], token, c.req.header('range'), c.req.query('download') === '1');
+});
+
 app.use('/v1/*', authMiddleware);
 
 // Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))
@@ -3579,6 +3598,9 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
 startBrowserStaleStartSweep(() => regionLeader.isLeader());
+// Session recordings: the leader reads every running recorded browser's chunks out, settles open
+// recordings of browsers that stopped, and erases recordings past their retention (regional).
+startRecordingKeeper(() => regionLeader.isLeader());
 // Every browser kind's current template (browsers/service.ts): built at boot and checked every
 // 10 minutes while Browsers are on, so no create waits for a build. The home region's leader
 // only: the template catalogue is global, and a build stamps its host's region on the row,

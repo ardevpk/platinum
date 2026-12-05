@@ -25,7 +25,7 @@ import { Alert } from '@/components/ui/feedback';
 import { Field, Input, InputGroup, NativeSelect } from '@/components/ui/field';
 import { API_ORIGIN, SITE_ORIGIN } from '@/lib/site';
 import {
-  DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_DURATION_MAX, PASSWORD_ENV, PLATFORMS, PROXY_COUNTRIES, TIMEOUT_PRESETS,
+  DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_DURATION_MAX, PASSWORD_ENV, PLATFORMS, PROXY_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS,
   apiHas, buildCreateBody, costLine, countriesByName, countryLabel, countryName, durationLabel, flagOf, regionChoices,
   noLocaleNote, residentialCostLine, residentialNote, startSeconds, timeoutMinutes,
 } from './browser-create';
@@ -202,18 +202,21 @@ function CopyAction({ text, label, icon, variant = 'secondary', className, bare,
 const PLATFORM_LABEL = { linux: 'Linux (the browser’s real OS)', windows: 'Windows', mac: 'macOS' };
 const TIMEOUT_LABEL = { 5: '5m', 15: '15m', 30: '30m', 60: '1h' };
 /** Form fields that live under Advanced: a refusal about one opens it. */
-const ADVANCED = new Set(['name', 'idle', 'idleCustom', 'onExpire', 'identity', 'fpCountry', 'fpTimezone', 'fpLocale', 'fpPlatform', 'metadata']);
+const ADVANCED = new Set(['name', 'idle', 'idleCustom', 'onExpire', 'identity', 'fpCountry', 'fpTimezone', 'fpLocale', 'fpPlatform', 'viewportWidth',
+  'viewportHeight', 'metadata']);
 /** API refusals that belong to a control, by code. The rest show above the footer. */
 const API_FIELD = {
   residential_proxy_requires_payment: 'location', residential_proxy_unavailable: 'location', residential_proxy_budget_exhausted: 'location',
   proxy_exit_unreachable: 'location', proxy_auth_failed: 'proxyUsername', proxy_unreachable: 'proxyServer', proxy_invalid: 'proxyServer',
   browser_profile_load_failed: 'profileId', profile_in_use: 'persist', persist_profile_mismatch: 'persist', web_bot_auth_unavailable: 'webBotAuth',
+  browser_recording_failed: 'record', browser_recording_unavailable: 'record',
 };
 const PAYMENT = 'residential_proxy_requires_payment';
 /** The fields that show their own refusal next to them. Any other refusal shows above the footer, so none is lost;
  *  the exit countries belong to Location. */
 const INLINE = new Set(['location', 'name', 'profileId', 'persist', 'timeoutCustom', 'idleCustom', 'proxyServer', 'proxyUsername', 'proxyPassword',
-  'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'metadata', 'cdpRestricted', 'consoleEvents', 'webBotAuth', 'solveCaptchas']);
+  'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'viewportWidth', 'viewportHeight', 'metadata', 'cdpRestricted', 'consoleEvents', 'webBotAuth',
+  'solveCaptchas', 'record']);
 const shownAt = (field) => (field === 'managedCountry' || field === 'proxyCountry' ? 'location' : field);
 
 // ── the panel ───────────────────────────────────────────────────────────────
@@ -431,7 +434,8 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
       apiHas('solve_captchas') && sw('solveCaptchas', 'Solve CAPTCHAs', 'Clicks Cloudflare Turnstile checkboxes by itself. Not with Web Bot Auth. Some sites’ terms forbid automated solving.'),
       sw('cdpRestricted', 'Restricted CDP', 'Clients drive pages but cannot read cookies or stored data. Turn it on before you hand the CDP URL to an AI agent.'),
       sw('webBotAuth', 'Web Bot Auth', 'Signs every request with Platinum’s key (RFC 9421), so sites that verify agents recognise this one.'),
-      sw('consoleEvents', 'Console events', 'CDP clients get the page’s console calls and uncaught errors. Off by default: with it on, a page can tell that a client is attached.')));
+      sw('consoleEvents', 'Console events', 'CDP clients get the page’s console calls and uncaught errors. Off by default: with it on, a page can tell that a client is attached.'),
+      sw('record', 'Record session', 'Records the tab the agent is on as an MP4 while the browser runs, from outside every page, so no page can tell. Each recording is kept 7 days.')));
 
   // ── custom proxy ──
   const proxy = h(Section, { title: 'Proxy', id: `${uid}-px` },
@@ -455,8 +459,9 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
   // ── advanced ──
   const meta = form.metadata;
   const setMeta = (rows) => set({ metadata: rows });
+  const headless = form.display !== 'headful';
   const advancedCount = [form.name.trim(), form.idle !== 'never', form.onExpire !== 'pause', form.identity !== 'auto',
-    meta.some((r) => r.key.trim() || r.value.trim())].filter(Boolean).length;
+    headless && (form.viewportWidth.trim() || form.viewportHeight.trim()), meta.some((r) => r.key.trim() || r.value.trim())].filter(Boolean).length;
   const advancedBody = h('div', { id: `${uid}-adv`, className: 'nb-adv-body' },
     field('name', 'Name', text('name', { maxLength: 64, placeholder: 'checkout-bot' }), 'Shown in the list instead of the id.', { optional: true }),
     h('div', { className: 'nb-field' },
@@ -492,6 +497,23 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
           PLATFORMS.map((p) => h('option', { key: p, value: p }, PLATFORM_LABEL[p] || p)))),
         field('fpTimezone', 'Timezone', text('fpTimezone', { placeholder: 'Europe/Berlin' }), undefined, { optional: true }),
         field('fpLocale', 'Locale', text('fpLocale', { placeholder: 'de-DE' }), undefined, { optional: true }))),
+    // A headless browser's page viewport (POST /v1/browsers viewport); a headful window fills its display.
+    h('div', { className: 'nb-field' },
+      h('div', { className: 'ui-label' }, 'Viewport'),
+      headless
+        ? h('div', { className: 'nb-grid' },
+          field('viewportWidth', 'Width', h(InputGroup, {
+            id: fid('viewportWidth'), value: form.viewportWidth, inputMode: 'numeric', placeholder: '1280', suffix: 'px', autoComplete: 'off',
+            onChange: (e) => set({ viewportWidth: e.target.value.replace(/[^\d]/g, '') }), invalid: bad === 'viewportWidth',
+          }), `${VIEWPORT_LIMITS.minWidth} to ${VIEWPORT_LIMITS.maxWidth}.`, { optional: true }),
+          field('viewportHeight', 'Height', h(InputGroup, {
+            id: fid('viewportHeight'), value: form.viewportHeight, inputMode: 'numeric', placeholder: '720', suffix: 'px', autoComplete: 'off',
+            onChange: (e) => set({ viewportHeight: e.target.value.replace(/[^\d]/g, '') }), invalid: bad === 'viewportHeight',
+          }), `${VIEWPORT_LIMITS.minHeight} to ${VIEWPORT_LIMITS.maxHeight}.`, { optional: true }))
+        : null,
+      h('p', { className: 'ui-help' }, headless
+        ? 'The size pages read as their viewport. The window is sized around it and nothing is emulated, so every tab opens at it. Empty: the fingerprint’s.'
+        : 'A headful browser’s window fills its 1920×1080 display.')),
     h('div', { className: 'nb-field' },
       h('div', { className: 'ui-label', id: `${uid}-meta` }, 'Metadata'),
       meta.length > 0 && h('div', { className: 'nb-meta', role: 'group', 'aria-labelledby': `${uid}-meta` },
@@ -515,7 +537,7 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
     h('button', { type: 'button', className: 'nb-adv-toggle ui-focus', 'aria-expanded': advanced, 'aria-controls': `${uid}-adv`, onClick: () => setAdvanced(!advanced) },
       h('span', { className: 'ui-label' }, 'Advanced'),
       advancedCount > 0 && h('span', { className: 'nb-adv-count' }, `${advancedCount} set`),
-      h('span', { className: 'nb-adv-what' }, 'Name, idle timeout, fingerprint, metadata'),
+      h('span', { className: 'nb-adv-what' }, 'Name, idle timeout, fingerprint, viewport, metadata'),
       h(CaretDown, { size: 15, className: 'nb-caret', 'aria-hidden': true })),
     advanced && advancedBody);
 

@@ -52,6 +52,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/downloads/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdDownloadsName"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdDownloadsName"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/live-url/{link}": {
         parameters: {
             query?: never;
@@ -63,6 +79,38 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["deleteV1BrowsersIdLiveurlLink"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/recordings/{rid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdRecordingsRid"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdRecordingsRid"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/uploads/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdUploadsName"];
         options?: never;
         head?: never;
         patch?: never;
@@ -468,6 +516,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/downloads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdDownloads"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/events": {
         parameters: {
             query?: never;
@@ -478,6 +542,38 @@ export interface paths {
         get: operations["getV1BrowsersIdEvents"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/recordings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdRecordings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdUploads"];
+        put?: never;
+        post: operations["postV1BrowsersIdUploads"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1969,6 +2065,44 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings. */
+            record: boolean;
+            /** @description The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew. */
+            viewport: {
+                width: number;
+                height: number;
+            } | null;
+        };
+        /** @description One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete. */
+        BrowserRecording: {
+            /** @description brec_<ulid> */
+            id: string;
+            browser_id: string;
+            /**
+             * @description recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
+             * @enum {string}
+             */
+            status: "recording" | "ready";
+            /** @description When its first frame was taken. */
+            started_at: string;
+            /** @description When its last frame was taken; null while recording. */
+            ended_at: string | null;
+            /**
+             * @description Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.
+             * @enum {string|null}
+             */
+            end_reason: "paused" | "deleted" | "handoff" | "limit" | "error" | null;
+            /** @description From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still. */
+            duration_ms: number;
+            /** @description The MP4's size. */
+            size_bytes: number;
+            /** @description The video's width in pixels: the tab's, scaled down to fit 1280x800. */
+            width: number | null;
+            height: number | null;
+            /** @enum {string} */
+            content_type: "video/mp4";
+            /** @description When it is erased (its retention after it ended). null while recording. */
+            expires_at: string | null;
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -2070,6 +2204,52 @@ export interface components {
             browser_id: string | null;
             /** Format: date-time */
             saved_at: string;
+        };
+        /** @description One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes. */
+        BrowserFile: {
+            name: string;
+            /** @description Bytes. */
+            size: number;
+            /** @description The type the name's extension says; application/octet-stream when none. */
+            mime: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Of the bytes, hex. */
+            sha256: string;
+        };
+        BrowserUpload: components["schemas"]["BrowserFile"] & {
+            /** @description Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input. */
+            path: string;
+        };
+        /** @description What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed. */
+        BrowserDownloads: {
+            downloads: components["schemas"]["BrowserFile"][];
+            /** @description Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it. */
+            running: {
+                name: string;
+                received_bytes: number;
+                /** @description 0 when the site gave no length. */
+                total_bytes: number;
+                /** Format: date-time */
+                started_at: string | null;
+            }[];
+            total_bytes: number;
+            /** @description A download over it is cancelled and not kept. */
+            max_file_bytes: number;
+            /** @description A download that would take the total over it, running ones counted, is cancelled and not kept. */
+            max_total_bytes: number;
+            /** @description Files kept in all; one more is cancelled and not kept. */
+            max_files: number;
+            /** @description More than 1000 files: the newest 1000 are listed. */
+            truncated: boolean;
+        };
+        /** @description The files put into the browser for its pages to upload, newest first. */
+        BrowserUploads: {
+            uploads: components["schemas"]["BrowserUpload"][];
+            total_bytes: number;
+            max_file_bytes: number;
+            max_total_bytes: number;
+            truncated: boolean;
         };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
@@ -3667,6 +3847,71 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersIdDownloadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdDownloadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        name: string;
+                        /** @enum {boolean} */
+                        deleted?: true;
+                        cancelled?: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     deleteV1BrowsersIdLiveurlLink: {
         parameters: {
             query?: never;
@@ -3689,6 +3934,108 @@ export interface operations {
                         id: string;
                         /** @enum {boolean} */
                         revoked: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdRecordingsRid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserRecording"] & {
+                        /** @description The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored. */
+                        url: string | null;
+                        url_expires_at: string | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdRecordingsRid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdUploadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        name: string;
+                        /** @enum {boolean} */
+                        deleted: true;
                     };
                 };
             };
@@ -5166,6 +5513,17 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /**
+                     * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
+                     * @default false
+                     */
+                    record?: boolean;
+                    /** @description The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing is emulated, so a page reads the same size from every API. Default: the fingerprint's drawn window. 400 for a headful browser, whose window fills its 1920x1080 display. */
+                    viewport?: {
+                        /** @description CSS pixels. Headless Chromium draws no window narrower than 500. */
+                        width: number;
+                        height: number;
+                    };
                 };
             };
         };
@@ -5549,6 +5907,35 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersIdDownloads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserDownloads"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersIdEvents: {
         parameters: {
             query?: {
@@ -5571,6 +5958,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdRecordings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50). */
+                        rows: components["schemas"]["BrowserRecording"][];
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdUploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserUploads"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdUploads: {
+        parameters: {
+            query?: {
+                name?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserUpload"];
                 };
             };
             /** @description Unauthorized */

@@ -505,6 +505,49 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
   };
 }
 
+// ── a viewport the caller chose ─────────────────────────────────────────────
+
+/** What the pinned build's headless Chromium draws around the page: its window is this much taller
+ *  than the page's viewport (window.innerHeight), and as wide. Moves with CHROME_FULL_VERSION.
+ *  Measured on Dev 2026-12-04 with the guest's own switches: windows 1920x1080, 1920x1048 and
+ *  1600x868 gave viewports 1920x937, 1920x905 and 1600x725 (Chromium 159 draws 200, not 143).
+ *  giga browsers.recording_viewport checks it on a real guest. */
+export const HEADLESS_FRAME_HEIGHT = 143;
+/** A viewport a create may ask for. Headless Chromium draws no window narrower than 500 px; the
+ *  largest is 1920x1080, the page the software renderer draws per frame being the cost. */
+export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;
+export type Viewport = { width: number; height: number };
+
+/** Why a viewport is refused, or null. */
+export function viewportError(v: Viewport): string | null {
+  const L = VIEWPORT_LIMITS;
+  if (!Number.isInteger(v.width) || v.width < L.minWidth || v.width > L.maxWidth) return `viewport.width must be an integer from ${L.minWidth} to ${L.maxWidth}`;
+  if (!Number.isInteger(v.height) || v.height < L.minHeight || v.height > L.maxHeight) return `viewport.height must be an integer from ${L.minHeight} to ${L.maxHeight}`;
+  return null;
+}
+
+/**
+ * The fingerprint with its window sized so the page's viewport is `vp`, on a screen that holds
+ * that window in its work area: the drawn screen when it does, else the smallest of the platform's
+ * common screens that does, else one exactly that large (an uncommon size, which the caller chose).
+ * Everything else drawn stays, so a profile's machine changes only in what the viewport needs.
+ */
+export function withViewport(fp: Fingerprint, vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Fingerprint {
+  const window = { width: vp.width, height: vp.height + frameHeight };
+  const insets = fp.workArea.top + fp.workArea.bottom;
+  const fits = (s: { width: number; height: number }) => s.width >= window.width && s.height - insets >= window.height;
+  const common = SCREENS[fp.platform].map(([s]) => s).sort((a, b) => a.width * a.height - b.width * b.height);
+  const screen = fits(fp.screen) ? fp.screen : common.find(fits) ?? { width: window.width, height: window.height + insets };
+  return { ...fp, screen, window };
+}
+
+/** A viewport without a fingerprint (fingerprint: false): the window it needs, on a screen of
+ *  exactly that size with no OS bars. */
+export function viewportEnv(vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Record<string, string> {
+  const h = vp.height + frameHeight;
+  return { PT_BROWSER_SCREEN: `{0,0 ${vp.width}x${h} workAreaTop=0 workAreaBottom=0}`, PT_BROWSER_WINDOW: `${vp.width},${h}` };
+}
+
 /**
  * The sandbox env that carries a fingerprint into the guest: one value per Chromium switch, each
  * passed quoted by the supervisor (image.ts), never evaluated, and the whole fingerprint for the

@@ -32,6 +32,13 @@ export function metadataPairs(v: unknown): Record<string, string> | undefined {
 export const metadataQuery = (v: unknown): Record<string, string> =>
   Object.fromEntries(Object.entries(metadataPairs(v) ?? {}).map(([k, val]) => [`metadata[${k}]`, val]));
 
+/** `--viewport 1280x720`: the API checks the bounds and words them. */
+export function viewportArg(v: unknown): { width: number; height: number } {
+  const m = /^(\d{1,5})x(\d{1,5})$/i.exec(String(v).trim());
+  if (!m) throw new CliError(`--viewport ${String(v)}: expected WIDTHxHEIGHT, e.g. 1280x720`);
+  return { width: Number(m[1]), height: Number(m[2]) };
+}
+
 /** Print the CDP URL alone on stdout in table mode so it pipes; it is a credential. */
 function printCdp(ctx: { output: string }, r: any): void {
   if (ctx.output !== 'table') return render(r, ctx.output);
@@ -72,10 +79,14 @@ const create = defineCommand({
     'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
     'solve-captchas': { type: 'boolean', description: 'The browser clicks Cloudflare Turnstile and challenge checkboxes itself' },
+    record: { type: 'boolean', description: 'Record every running period as an H.264 MP4 (pt browser recording list)' },
+    viewport: { type: 'string', description: 'The page viewport of a headless browser, WIDTHxHEIGHT (e.g. 1280x720)' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    if (args.record) body.record = true;
+    if (args.viewport !== undefined) body.viewport = viewportArg(args.viewport);
     if (args['web-bot-auth-key']) body.web_bot_auth = { key_id: resourceIdSegment(args['web-bot-auth-key'], 'signing key id') };
     else if (args['web-bot-auth']) body.web_bot_auth = true;
     if (args.headful) body.headful = true;
@@ -153,6 +164,68 @@ const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a browser and its profile permanently.' },
   args: { ...GLOBAL_ARGS, id: ID },
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/browsers/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
+});
+
+// ── session recordings: each running period of a browser created with --record, as an MP4 ──
+
+const RID = { type: 'positional', required: true, description: 'Recording id (brec_…)' } as const;
+const REC_COLS: Column[] = [
+  { key: 'id' },
+  { key: 'status', get: (r) => (r.status === 'recording' ? paint.green(r.status) : String(r.status)) },
+  { key: 'started_at' },
+  { key: 'seconds', get: (r) => (Number(r.duration_ms) / 1000).toFixed(1) },
+  { key: 'size', get: (r) => bytes(Number(r.size_bytes) || 0) },
+  { key: 'end_reason', get: (r) => r.end_reason ?? '-' },
+];
+const recordingList = defineCommand({
+  meta: { name: 'list', description: 'List a browser\'s recordings, newest first.' },
+  args: { ...GLOBAL_ARGS, id: ID, limit: { type: 'string', description: 'Page size (1-200, default 50)' }, before: { type: 'string', description: 'Only recordings that started before this time (a started_at)' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/${args.id}/recordings`, { limit: args.limit, before: args.before });
+    render(ctx.output === 'table' ? r.rows : r, ctx.output, REC_COLS);
+    if (ctx.output === 'table' && r?.has_more && r.rows?.length) note(ctx, `more: --before ${termSafe(r.rows[r.rows.length - 1].started_at)}`);
+  }),
+});
+const recordingGet = defineCommand({
+  meta: { name: 'get', description: 'Show one recording; in table mode its MP4 URL (plays without a credential until it expires) alone on stdout.' },
+  args: { ...GLOBAL_ARGS, id: ID, rid: RID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/${args.id}/recordings/${resourceIdSegment(args.rid, 'recording id')}`);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (!r.url) { note(ctx, `${termSafe(r.id)}: nothing of it is stored yet`); return; }
+    process.stdout.write(String(r.url) + '\n');
+    note(ctx, `${termSafe(r.status)}, ${(Number(r.duration_ms) / 1000).toFixed(1)} s, ${bytes(Number(r.size_bytes) || 0)}; link expires ${termSafe(r.url_expires_at)}`);
+  }),
+});
+const recordingDownload = defineCommand({
+  meta: { name: 'download', description: 'Write a recording\'s MP4 to a file (or stdout with --out -).' },
+  args: { ...GLOBAL_ARGS, id: ID, rid: RID, out: { type: 'string', description: 'File to write (default <recording id>.mp4; - for stdout)' } },
+  run: handler(async (ctx, args) => {
+    const rid = resourceIdSegment(args.rid, 'recording id');
+    const r = await ctx.client.get(`/v1/browsers/${args.id}/recordings/${rid}`);
+    if (!r.url) throw new CliError(`${rid}: nothing of it is stored yet`);
+    const res = await fetch(String(r.url), { headers: { 'user-agent': 'platinum-cli' } });
+    if (!res.ok) throw new CliError(`download ${rid}: HTTP ${res.status}`);
+    const data = new Uint8Array(await res.arrayBuffer());
+    const out = args.out ?? `${rid}.mp4`;
+    if (out === '-') { process.stdout.write(data); return; }
+    const fd = openSync(out, 'w', 0o600);
+    try { fchmodSync(fd, 0o600); writeSync(fd, data); } finally { closeSync(fd); }
+    note(ctx, paint.green('✓') + ` wrote ${termSafe(out)} (${bytes(data.length)})`);
+  }),
+});
+const recordingRm = defineCommand({
+  meta: { name: 'rm', description: 'Delete a recording now (its key, then its stored video).' },
+  args: { ...GLOBAL_ARGS, id: ID, rid: RID },
+  run: handler(async (ctx, args) => {
+    const rid = resourceIdSegment(args.rid, 'recording id');
+    await ctx.client.del(`/v1/browsers/${args.id}/recordings/${rid}`);
+    note(ctx, paint.green('✓') + ` deleted ${rid}`);
+  }),
+});
+const recording = defineCommand({
+  meta: { name: 'recording', description: 'Session recordings of a browser created with --record.' },
+  subCommands: { list: recordingList, ls: recordingList, get: recordingGet, download: recordingDownload, rm: recordingRm, delete: recordingRm },
 });
 
 // ── live links and the handoff: the browser's screen for someone without its CDP URL ──
@@ -486,4 +559,4 @@ export const browserCommand = defineCommand({
 });
 
 // Live links and the handoff (defined above, beside cdp-url).
-Object.assign(browserCommand.subCommands as Record<string, unknown>, { 'live-url': liveUrl, 'revoke-live-url': revokeLiveUrl, handoff });
+Object.assign(browserCommand.subCommands as Record<string, unknown>, { 'live-url': liveUrl, 'revoke-live-url': revokeLiveUrl, handoff, recording });

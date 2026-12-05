@@ -182,6 +182,56 @@ class Status(Enum):
     deleted = 'deleted'
 
 
+class Viewport(BaseModel):
+    """
+    The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.
+    """
+    width: int
+    height: int
+
+
+class Status1(Enum):
+    """
+    recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
+    """
+    recording = 'recording'
+    ready = 'ready'
+
+
+class EndReason(Enum):
+    """
+    Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.
+    """
+    paused = 'paused'
+    deleted = 'deleted'
+    handoff = 'handoff'
+    limit = 'limit'
+    error = 'error'
+    NoneType_None = None
+
+
+class ContentType(Enum):
+    video_mp4 = 'video/mp4'
+
+
+class BrowserRecording(BaseModel):
+    """
+    One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete.
+    """
+    id: str = Field(..., description='brec_<ulid>')
+    browser_id: str
+    status: Status1 = Field(..., description='recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.')
+    started_at: str = Field(..., description='When its first frame was taken.')
+    ended_at: str | None = Field(..., description='When its last frame was taken; null while recording.')
+    end_reason: EndReason | None = Field(..., description='Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.')
+    duration_ms: conint(ge=0) = Field(..., description='From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still.')
+    size_bytes: conint(ge=0) = Field(..., description="The MP4's size.")
+    width: int | None = Field(..., description="The video's width in pixels: the tab's, scaled down to fit 1280x800.")
+    height: int | None
+    content_type: ContentType
+    expires_at: str | None = Field(..., description='When it is erased (its retention after it ended). null while recording.')
+
+
 class Type(Enum):
     custom = 'custom'
     managed = 'managed'
@@ -276,6 +326,52 @@ class BrowserProfileArchive(BaseModel):
     source: Source
     browser_id: str | None = Field(..., description='The browser a capture came from.')
     saved_at: AwareDatetime
+
+
+class BrowserFile(BaseModel):
+    """
+    One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.
+    """
+    name: constr(max_length=255)
+    size: int = Field(..., description='Bytes.')
+    mime: str = Field(..., description="The type the name's extension says; application/octet-stream when none.")
+    created_at: AwareDatetime
+    sha256: constr(pattern=r'^[0-9a-f]{64}$') = Field(..., description='Of the bytes, hex.')
+
+
+class BrowserUpload(BrowserFile):
+    path: str = Field(..., description="Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input.")
+
+
+class RunningItem(BaseModel):
+    name: str
+    received_bytes: int
+    total_bytes: int = Field(..., description='0 when the site gave no length.')
+    started_at: AwareDatetime | None
+
+
+class BrowserDownloads(BaseModel):
+    """
+    What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.
+    """
+    downloads: list[BrowserFile]
+    running: list[RunningItem] = Field(..., description='Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.')
+    total_bytes: int
+    max_file_bytes: int = Field(..., description='A download over it is cancelled and not kept.')
+    max_total_bytes: int = Field(..., description='A download that would take the total over it, running ones counted, is cancelled and not kept.')
+    max_files: int = Field(..., description='Files kept in all; one more is cancelled and not kept.')
+    truncated: bool = Field(..., description='More than 1000 files: the newest 1000 are listed.')
+
+
+class BrowserUploads(BaseModel):
+    """
+    The files put into the browser for its pages to upload, newest first.
+    """
+    uploads: list[BrowserUpload]
+    total_bytes: int
+    max_file_bytes: int
+    max_total_bytes: int
+    truncated: bool
 
 
 class SameSite(Enum):
@@ -1080,7 +1176,7 @@ class VolumeDiffSide(BaseModel):
     mtime: int = Field(..., description='Unix milliseconds.')
 
 
-class Status1(Enum):
+class Status2(Enum):
     added = 'added'
     modified = 'modified'
     deleted = 'deleted'
@@ -1088,7 +1184,7 @@ class Status1(Enum):
 
 
 class VolumeDiffChange(BaseModel):
-    status: Status1
+    status: Status2
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
     type: Type5
@@ -1419,7 +1515,7 @@ class State4(Enum):
     ready = 'ready'
 
 
-class Status2(Enum):
+class Status3(Enum):
     ready = 'ready'
 
 
@@ -1430,7 +1526,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State4
-    status: Status2
+    status: Status3
 
 
 class State5(Enum):
@@ -1439,7 +1535,7 @@ class State5(Enum):
     failed = 'failed'
 
 
-class Status3(Enum):
+class Status4(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -1452,11 +1548,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State5
-    status: Status3
+    status: Status4
     retry_after_ms: conint(ge=1)
 
 
-class Status4(Enum):
+class Status5(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -1465,7 +1561,7 @@ class Status4(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status4
+    status: Status5
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -1697,6 +1793,8 @@ class Browser(BaseModel):
     updated_at: str
     started_in_ms: conint(ge=0) | None = Field(..., description='How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
+    record: bool = Field(..., description='Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.')
+    viewport: Viewport | None = Field(..., description='The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.')
 
 
 class BrowserWithCdpUrl(Browser):

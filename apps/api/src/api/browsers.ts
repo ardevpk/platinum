@@ -5,6 +5,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
+import { browserFilesRoute } from './browserFiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
@@ -19,6 +20,7 @@ import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
 import { MetadataBody, metadataFilter } from '../browsers/metadata';
+import { deleteRecording, getRecording, listRecordings } from '../browsers/recordings';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -59,6 +61,11 @@ const CreateFields = z.object({
   solve_captchas: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
+  record: z.boolean().optional(),
+  // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
+  // withViewport); bounds are checked by the create, which words them.
+  viewport: z.object({ width: z.number().int(), height: z.number().int() }).strict().optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
@@ -109,6 +116,8 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
   .route('/signing-keys', browserSigningKeysRoute)
+  // A browser's downloads and uploads (browsers/files.ts).
+  .route('/', browserFilesRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');
@@ -224,6 +233,22 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const v = await getBrowser(c.get('auth'), c.req.param('id'));
     return { ...v, handoff: await handoffField(v) };
   }))
+
+  // Session recordings (browsers/recordings.ts): newest first, `before` (a started_at) pages back.
+  .get('/:id/recordings', (c) => answer(c, async () => {
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
+    const before = c.req.query('before');
+    if (before !== undefined && Number.isNaN(Date.parse(before))) throw new BrowserError(400, 'bad_request', 'before must be a timestamp (a recording\'s started_at)');
+    return listRecordings(c.get('auth'), c.req.param('id'), limit, before);
+  }))
+  // One recording, with a URL to its MP4 that plays without a credential until url_expires_at.
+  .get('/:id/recordings/:rid', (c) => answer(c, () => getRecording(c.get('auth'), c.req.param('id'), c.req.param('rid'))))
+  .delete('/:id/recordings/:rid', async (c) => {
+    const id = c.req.param('id');
+    const res = await answer(c, () => deleteRecording(c.get('auth'), id, c.req.param('rid')));
+    await audit(c, 'browser.recording_delete', { ...on(id, res.status < 400), metadata: { recording_id: c.req.param('rid') } });
+    return res;
+  })
 
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');

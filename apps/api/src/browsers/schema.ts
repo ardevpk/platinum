@@ -7,7 +7,7 @@
 //
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
-import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, boolean, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { primaryKey } from 'drizzle-orm/pg-core';
 import { bauthOrganization } from '../auth/schema';
@@ -55,6 +55,16 @@ export const browsers = pgTable('browsers', {
   // it (deleted browsers included; index browsers_org_solve_captchas_idx, migrations/
   // 2026-12-04-browsers-solve-captchas-index.sql), and a handoff holds the solver (live.ts).
   solveCaptchas: boolean('solve_captchas').notNull().default(false),
+  // Created with record: true (browsers/recordings.ts): the guest runs the recorder.
+  record: boolean('record').notNull().default(false),
+  // The page's viewport the create asked for (fingerprint.ts withViewport); null: the drawn one.
+  viewport: jsonb('viewport').$type<{ width: number; height: number }>(),
+  // Who reads the guest's recordings out right now (recordings.ts collect): one control-plane
+  // process at a time per browser, until this passes.
+  recordingLeaseUntil: timestamp('recording_lease_until', { withTimezone: true }),
+  // The recorder's limits as the create gave them (recordingCollect.ts recorderSettings): what the
+  // control plane holds this browser's recordings to, whatever the config says later.
+  recordingLimits: jsonb('recording_limits').$type<{ maxSegmentMs: number; maxSegmentBytes: number }>(),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -136,4 +146,67 @@ export const browserSigningKeys = pgTable('browser_signing_keys', {
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.kid] }),
   directory: index('browser_signing_keys_directory_idx').on(t.directoryId),
+}));
+
+// A session recording (browsers/recordings.ts): one running period of a browser created with
+// record: true, as H.264 in fragmented MP4. Regional, with its browser. The video is stored in
+// this region's bucket as numbered chunks (browser_recording_chunks), each sealed under the
+// recording's own data key, which is kept here only sealed (secrets.ts encryptWithAad, its AAD
+// naming the org, the browser and the recording). Erasing `key_enc` erases the video wherever a
+// copy of an object survives. A deleted recording keeps its row (deleted_at, no key, no chunks)
+// so its storage interval closes (billing) and its deletion stays on record.
+export const browserRecordings = pgTable('browser_recordings', {
+  id: text('id').primaryKey(),                                   // brec_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  browserId: text('browser_id').notNull().references(() => browsers.id),
+  // The guest's name for it: its directory in the recorder's (recordingGuest.ts GUEST_ID_RE).
+  guestId: text('guest_id').notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+  // Null while it records. Set by the guest's end of it, or by the control plane when the browser
+  // stopped or was deleted under it (recordings.ts settleOpen).
+  endedAt: timestamp('ended_at', { withTimezone: true }),
+  endReason: text('end_reason'),
+  // The time of the last byte stored: what a reader can play up to.
+  lastAt: timestamp('last_at', { withTimezone: true }).notNull(),
+  width: integer('width'),
+  height: integer('height'),
+  // The MP4's bytes, and the sealed bytes the bucket holds.
+  bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
+  storedBytes: bigint('stored_bytes', { mode: 'number' }).notNull().default(0),
+  // What storage is billed on (the meter's trigger reads it): stored_bytes, copied every
+  // BILL_EVERY_MS and when the recording ends, so a recording opens a billing interval every few
+  // minutes rather than one per chunk (recordingCollect.ts).
+  billedBytes: bigint('billed_bytes', { mode: 'number' }).notNull().default(0),
+  billedAt: timestamp('billed_at', { withTimezone: true }),
+  chunks: integer('chunks').notNull().default(0),
+  // The bucket the chunks are in (this region's when it was recorded) and the sealed data key.
+  bucket: text('bucket').notNull(),
+  keyEnc: jsonb('key_enc').$type<{ v: 2; n: string; c: string }>(),
+  // Deleted by the retention sweep once this passes, or earlier by DELETE.
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  guestUniq: uniqueIndex('browser_recordings_browser_guest_uniq').on(t.browserId, t.guestId),
+  browserStarted: index('browser_recordings_browser_started_idx').on(t.browserId, t.startedAt),
+  expiry: index('browser_recordings_expiry_idx').on(t.expiresAt).where(sql`${t.deletedAt} is null`),
+  open: index('browser_recordings_open_idx').on(t.browserId).where(sql`${t.endedAt} is null and ${t.deletedAt} is null`),
+  // The per-org cap on what is stored (recordingCollect.ts ORG_MAX_BYTES), and the erase retries.
+  orgLive: index('browser_recordings_org_live_idx').on(t.orgId).where(sql`${t.deletedAt} is null`),
+}));
+
+// One stored chunk of a recording: bytes [offset, offset + bytes) of its MP4, in one object,
+// sealed in SEGMENT_BYTES segments (recordingSeal.ts) under the recording's key and this nonce.
+export const browserRecordingChunks = pgTable('browser_recording_chunks', {
+  recordingId: text('recording_id').notNull().references(() => browserRecordings.id),
+  seq: integer('seq').notNull(),
+  key: text('key').notNull(),
+  offset: bigint('offset', { mode: 'number' }).notNull(),
+  bytes: integer('bytes').notNull(),
+  storedBytes: integer('stored_bytes').notNull(),
+  nonce: text('nonce').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.recordingId, t.seq] }),
 }));
