@@ -1,0 +1,166 @@
+// The CAPTCHA agent in auto mode, end to end, with zero client calls: a REAL local Chromium with the
+// guest's switches, the REAL agent process (captcha-agent.cjs, started as the supervisor starts
+// it), a fake Turnstile-shaped widget and a mock control plane that stands in for the solver. The
+// "agent" (the client) only opens the page and reads what the page itself shows: it never calls a
+// CAPTCHA method, never clicks, never enables Runtime on the agent's session.
+// Needs Chromium (PT_TEST_CHROME, or playwright's in its cache); skipped without one. No network.
+
+import { afterAll, describe, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CHROMIUM_FLAGS } from '../image';
+
+function findChrome(): string | null {
+  if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
+  const cache = join(homedir(), '.cache/ms-playwright');
+  if (process.platform !== 'linux' || !existsSync(cache)) return null;
+  for (const d of readdirSync(cache).filter((x) => /^chromium-\d+$/.test(x)).sort().reverse()) {
+    const p = join(cache, d, 'chrome-linux64/chrome');
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+const chrome = findChrome();
+const procs: { kill: (s?: number) => void }[] = [];
+const dirs: string[] = [];
+afterAll(() => { for (const p of procs) p.kill(9); for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+
+// ── the site: a login form gated by a Turnstile-shaped widget ──
+const widget = (sitekey: string, extra = '') => `<form id="f"><div class="cf-turnstile" data-sitekey="${sitekey}" data-callback="onTok"></div>
+  <input name="user" value="demo"><button type="button" id="go" onclick="document.title = (window.__tok || document.querySelector('[name=cf-turnstile-response]')?.value) ? 'welcome' : 'blocked'">Sign in</button></form>
+  <script>window.onTok = (t) => { window.__tok = t; };${extra}</script>`;
+const site = Bun.serve({
+  port: 0, hostname: '127.0.0.1',
+  fetch: (req) => {
+    const u = new URL(req.url);
+    const html = (b: string) => new Response(`<!doctype html><title>login</title><body>${b}</body>`, { headers: { 'content-type': 'text/html' } });
+    if (u.pathname === '/self-pass') {
+      // The identity alone is enough: the widget fills its own field half a second after load.
+      return html(widget('0x4AAAAAAAselfpass0000000', `setTimeout(() => { const i = document.createElement('input'); i.name = 'cf-turnstile-response'; i.value = 'SELF-PASSED-TOKEN-0123456789'; document.getElementById('f').appendChild(i); }, 500);`));
+    }
+    if (u.pathname === '/none') return html('<h1>no widget here</h1>');
+    return html(widget('0x4AAAAAAAmock00000000000'));
+  },
+});
+
+// ── the control plane, as the agent sees it ──
+const cp = { solves: [] as any[], events: [] as any[], auth: new Set<string>(), mode: 'ok' as 'ok' | 'down' };
+const plane = Bun.serve({
+  port: 0, hostname: '127.0.0.1',
+  async fetch(req) {
+    const u = new URL(req.url);
+    cp.auth.add(req.headers.get('authorization') ?? '');
+    if (u.pathname === '/v1/browser-captcha/solves' && req.method === 'POST') {
+      cp.solves.push(await req.json());
+      if (cp.mode === 'down') return Response.json({ id: null, status: 'failed', type: 'turnstile', code: 'solver_unavailable', error: 'the solver is unavailable' });
+      return Response.json({ id: 'cap_MOCK', status: 'solved', type: 'turnstile', solution: { token: 'MOCK-SOLVED-TOKEN-0123456789' }, price_usd: 0.0012 });
+    }
+    if (u.pathname === '/v1/browser-captcha/events') { cp.events.push(await req.json()); return Response.json({ ok: true }); }
+    return new Response('no', { status: 404 });
+  },
+});
+afterAll(() => { site.stop(true); plane.stop(true); });
+
+async function cdp(url: string) {
+  const w = new WebSocket(url);
+  await new Promise((r, j) => { w.onopen = r; w.onerror = j; });
+  let id = 0; const pend = new Map<number, (r: any) => void>();
+  w.onmessage = (m) => { const x = JSON.parse(String(m.data)); if (x.id) pend.get(x.id)?.(x); };
+  const send = (method: string, params: object = {}, sessionId?: string) => new Promise<any>((r) => {
+    const i = ++id; pend.set(i, (x) => r(x.result ?? x)); w.send(JSON.stringify({ id: i, method, params, sessionId }));
+  });
+  return { send, close: () => w.close() };
+}
+
+/** Chromium with the guest's switches and the agent, as the supervisor runs them; the client's CDP connection. */
+async function launch(agentMode: 'auto' | 'off') {
+  const port = 29200 + Math.floor(Math.random() * 1500);
+  const profile = mkdtempSync(join(tmpdir(), 'pt-agent-test-')); dirs.push(profile);
+  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
+    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+  procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags}`], { stdout: 'ignore', stderr: 'ignore' }));
+  if (agentMode === 'auto') {
+    const cfg = join(profile, 'captcha.json');
+    // wait: the pass the identity may earn by itself, shortened for the test.
+    writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', port, wait: { turnstile: 1500 } }));
+    procs.push(Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'ignore', stderr: 'inherit' }));
+  }
+  let ws = '';
+  for (let i = 0; i < 100 && !ws; i++) {
+    try { ws = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
+  }
+  const c = await cdp(ws);
+  await Bun.sleep(1200); // the agent attaches to Chromium
+  return c;
+}
+
+/** The client: opens the page, presses nothing, and reads page state until `until` holds or `ms` pass. */
+async function visit(c: Awaited<ReturnType<typeof cdp>>, path: string, expr: string, ms: number): Promise<{ value: unknown; ms: number }> {
+  const { targetId } = await c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}${path}` });
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+  const t0 = Date.now();
+  let value: unknown = null;
+  while (Date.now() - t0 < ms) {
+    const r = await c.send('Runtime.evaluate', { expression: expr, returnByValue: true }, sessionId);
+    value = r?.result?.value ?? null;
+    if (value) break;
+    await Bun.sleep(150);
+  }
+  return { value, ms: Date.now() - t0 };
+}
+
+const run = !!chrome;
+const suite = run ? describe : describe.skip;
+suite('captcha auto mode in a real Chromium, with zero client calls', () => {
+  test('a widget that needs a solve: detected, solved by the control plane, the token in the page and the site\'s callback run', async () => {
+    Object.assign(cp, { solves: [], events: [], mode: 'ok' });
+    const c = await launch('auto');
+    const tok = await visit(c, '/', 'window.__tok || null', 25_000);
+    expect(tok.value).toBe('MOCK-SOLVED-TOKEN-0123456789');
+    // The field the widget's form posts holds it too, and the form's own check passes.
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId: (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.url.startsWith(`http://127.0.0.1:${site.port}`)).targetId, flatten: true });
+    const field = await c.send('Runtime.evaluate', { expression: `document.querySelector('[name=cf-turnstile-response]').value`, returnByValue: true }, sessionId);
+    expect(field.result.value).toBe('MOCK-SOLVED-TOKEN-0123456789');
+    await c.send('Runtime.evaluate', { expression: `document.getElementById('go').click(), document.title`, returnByValue: true }, sessionId);
+    expect((await c.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, sessionId)).result.value).toBe('welcome');
+    // The control plane saw the agent: one detection, one solve ask, its own token, the challenge as the page showed it.
+    expect(cp.solves).toHaveLength(1);
+    expect(cp.solves[0].challenge).toMatchObject({ type: 'turnstile', sitekey: '0x4AAAAAAAmock00000000000' });
+    expect(cp.solves[0].challenge.url).toStartWith(`http://127.0.0.1:${site.port}/`);
+    expect(cp.auth.has('Bearer ptc_test')).toBe(true);
+    expect(cp.events.filter((e) => e.event === 'captcha.detected')).toHaveLength(1);
+    c.close();
+  }, 60_000);
+
+  test('a widget that passes by itself during the wait: no solve is asked (free), one "waited" event', async () => {
+    Object.assign(cp, { solves: [], events: [], mode: 'ok' });
+    const c = await launch('auto');
+    const r = await visit(c, '/self-pass', `document.querySelector('[name=cf-turnstile-response]')?.value || null`, 15_000);
+    expect(r.value).toBe('SELF-PASSED-TOKEN-0123456789');
+    await Bun.sleep(3000);
+    expect(cp.solves).toHaveLength(0);
+    expect(cp.events.some((e) => e.event === 'captcha.solved' && e.method === 'waited')).toBe(true);
+    c.close();
+  }, 60_000);
+
+  test('the solver is down: the page is left exactly as it was and the failure is not thrown at the client', async () => {
+    Object.assign(cp, { solves: [], events: [], mode: 'down' });
+    const c = await launch('auto');
+    const r = await visit(c, '/', 'window.__tok || null', 9_000);
+    expect(r.value).toBeNull();
+    expect(cp.solves.length).toBeGreaterThanOrEqual(1);
+    c.close();
+  }, 60_000);
+
+  test('a page with no widget costs the control plane nothing: no calls at all', async () => {
+    Object.assign(cp, { solves: [], events: [], mode: 'ok' });
+    const c = await launch('auto');
+    const r = await visit(c, '/none', `document.querySelector('h1')?.textContent || null`, 10_000);
+    expect(r.value).toBe('no widget here');
+    await Bun.sleep(4000);
+    expect(cp.solves).toHaveLength(0);
+    expect(cp.events).toHaveLength(0);
+    c.close();
+  }, 60_000);
+});

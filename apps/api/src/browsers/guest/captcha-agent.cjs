@@ -534,5 +534,5 @@ async function main(argv) {
   process.exit(0);
 }
 
-module.exports = { DETECT, Agent, connect, scanTarget, inject, inMainWorld, siteOf, DEFAULT_WAIT, injectRecaptcha, injectTurnstile };
+module.exports = { DETECT, Agent, controlPlane, connect, scanTarget, inject, inMainWorld, siteOf, DEFAULT_WAIT, injectRecaptcha, injectTurnstile };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });
