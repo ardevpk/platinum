@@ -215,6 +215,11 @@ export const HEADFUL_FLAGS = [
  * page that holds the trial's token still gets them. DevToolsWebMCPSupport stays: a page sees
  * nothing of it, and the WebMCP CDP domain (which restricted CDP allows, cdp-filter.cjs) answers
  * with or without either (Chrome for Testing 155, 2026-12-04).
+ *
+ * Camouflage wave 4 (browsers.camo_wave4, off by default) is wave 3 and more: CAMO_ENV=4 starts
+ * Chromium with wave 3's switch lists, the fingerprint is wave 3's draw, and the CDP proxy
+ * (guest/cdp-proxy.cjs clientNames) and the init script (stealth.cjs, its wave-4 part) add theirs.
+ * With CAMO_ENV unset or 3, both are what they were without wave 4, byte for byte.
  */
 export const CAMO_ENV = 'PT_BROWSER_CAMO';
 const CAMO3_DROPPED = new Set(['--disable-popup-blocking', '--disable-ipc-flooding-protection', '--autoplay-policy=no-user-gesture-required', '--hide-scrollbars']);
@@ -667,7 +672,7 @@ while :; do
   fi
   x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-  cf=chromium.flags; [ "$${CAMO_ENV}" = 3 ] && cf=chromium-camo3.flags
+  cf=chromium.flags; case "$${CAMO_ENV}" in 3|4) cf=chromium-camo3.flags;; esac
 ${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &

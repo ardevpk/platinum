@@ -214,8 +214,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-// camoWave3 turns camouflage wave 3 on or off for one org's new browsers (browserCamoWave3).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'camoWave3']);
+// camoWave3 turns camouflage wave 3 on or off for one org's new browsers (browserCamoWave3), and
+// camoWave4 wave 4, which includes wave 3 (browserCamoWave).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'camoWave3', 'camoWave4']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -259,6 +260,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browsers',
   // Camouflage wave 3 for one org's new browsers: browsers.camo_wave3, browserCamoWave3().
   'camoWave3',
+  // Camouflage wave 4 (and so wave 3) for one org's new browsers: browsers.camo_wave4, browserCamoWave().
+  'camoWave4',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
@@ -1056,6 +1059,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.camo_wave3': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: camouflage wave 3 for every new browser (browsers/image.ts CAMO_ENV, guest/stealth.cjs ptStealth3). On: Chromium starts without --disable-popup-blocking, --disable-ipc-flooding-protection, --autoplay-policy=no-user-gesture-required, --hide-scrollbars, ThirdPartyStoragePartitioning in --disable-features and WebMCPTesting, so popups and unmuted media need a gesture as in Chrome (Playwright and Puppeteer evaluate with one); the init script keeps native error frames (CreepJS: 204 lies to 0 on Dev), answers the drawn GPU\'s WebGL limits and the drawn machine\'s heap limit, and the fingerprint draws 4 cores (8 on macOS) and GPUs that ship with such a CPU. Off (the default): every browser as before, its switches and init script byte for byte. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].camoWave3 = true turns one org on while this is off, false turns one org off.' },
+  'browsers.camo_wave4': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: camouflage wave 4 for every new browser, on top of wave 3 (a browser with it gets everything browsers.camo_wave3 gives, whatever that flag says). On: the CDP proxy takes a client library\'s own names out of what a page can read in a stack (Playwright\'s UtilityScript class, Puppeteer\'s pptr: script URLs: rebrowser\'s sourceUrlLeak and native-tampering checks name the library from them), and a Windows or macOS fingerprint\'s CompressionStream gzip header names that OS (zlib\'s OS byte 10 or 19, not the guest\'s Unix 3: fingerprint-scan.com reads it). Off (the default): every browser as wave 3 or main make it, byte for byte. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].camoWave4 = true turns one org on while this is off, false turns one org off (it then gets wave 3 only if browsers.camo_wave3 or its camoWave3 grant says so).' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
@@ -1569,6 +1573,7 @@ export const K = {
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   BROWSERS_CAMO_WAVE3: 'browsers.camo_wave3',
+  BROWSERS_CAMO_WAVE4: 'browsers.camo_wave4',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -2413,6 +2418,21 @@ export function browserCamoWave3(orgId: string | null | undefined): boolean {
     if (override === false) return false;
   }
   return cfgBool(K.BROWSERS_CAMO_WAVE3);
+}
+
+/**
+ * The camouflage wave one org's new browsers get: 4 (browsers.camo_wave4, or the org's camoWave4
+ * grant: wave 4 builds on wave 3), else 3 (browserCamoWave3), else 0 (main's). An explicit
+ * camoWave4 false only takes wave 4 away. Read at each create; a browser keeps what it got.
+ */
+export function browserCamoWave(orgId: string | null | undefined): 0 | 3 | 4 {
+  let override: unknown;
+  if (orgId) {
+    try { override = (cfgJson<Record<string, { camoWave4?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.camoWave4; }
+    catch { override = undefined; }
+  }
+  if (override === true || (override !== false && cfgBool(K.BROWSERS_CAMO_WAVE4))) return 4;
+  return browserCamoWave3(orgId) ? 3 : 0;
 }
 
 // /v1/browsers gate, the same shape as appsEnabled: the global flag first, then

@@ -185,6 +185,11 @@ With it on, a page sees what it would see in Chrome, so some things wait for a u
 
 Some things stay the guest's own, whatever the [fingerprint](browsers-identity.md): `navigator.gpu.requestAdapter()` resolves `null`, and with a `windows` or `mac` fingerprint the CSS system colors are Linux's (`ActiveText` is red, where Windows uses its link color).
 
+Camouflage wave 4 adds two more, also off by default and turned on per organization. It includes everything in wave 3.
+
+- Code your client runs in a page carries none of its library's names. A page that reads a stack from inside your `evaluate` sees no `UtilityScript` (Playwright) and no `pptr:` script URL (Puppeteer). Your code runs as you sent it.
+- With a `windows` or `mac` fingerprint, a page's `CompressionStream("gzip")` names that system in its header, as Chrome there does.
+
 ### Console events
 
 Console events are off by default. Pages then cannot tell that a CDP client is attached. What

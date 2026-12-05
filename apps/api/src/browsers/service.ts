@@ -25,7 +25,7 @@ import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, 
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { browserCamoWave3, cfgBool, K } from '../config';
+import { browserCamoWave, cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -573,9 +573,11 @@ async function initialize(
     // rather than a drawn size.
     // Camouflage wave 3 (browsers.camo_wave3, per org): the draw, Chromium's switches and the init
     // script of a browser created with it on (image.ts CAMO_ENV); off, all three as they always were.
-    const camo = browserCamoWave3(auth.orgId);
+    // Wave 4 (browsers.camo_wave4) is wave 3's draw and switches, and more of the proxy's and the
+    // init script's: the env names the wave.
+    const camo = browserCamoWave(auth.orgId);
     const draw = (fin: FingerprintInput): Fingerprint => {
-      const drawn = fingerprintFor(input.profileId ?? id, fin, undefined, camo);
+      const drawn = fingerprintFor(input.profileId ?? id, fin, undefined, camo >= 3);
       return kind === 'headful' ? {
         ...drawn,
         screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
@@ -603,7 +605,7 @@ async function initialize(
     const envVars = withEnvSum({
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
-      ...(camo ? { [CAMO_ENV]: '3' } : {}),
+      ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
     });
     const res = await sbxCall(auth, 'POST', '/', {

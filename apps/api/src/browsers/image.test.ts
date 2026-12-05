@@ -599,10 +599,11 @@ test('wave 3 off: Chromium gets the switches it had before, byte for byte; on: t
   }
 });
 
-test('the supervisor starts Chromium with the wave-3 switches only when the create asked for them', () => {
+test('the supervisor starts Chromium with the wave-3 switches only when the create asked for wave 3 or 4', () => {
   const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('cf=chromium.flags'))!;
-  expect(line).toContain(`"$${CAMO_ENV}" = 3`);
-  for (const [v, want] of [['', 'chromium.flags'], ['3', 'chromium-camo3.flags'], ['1', 'chromium.flags']] as const) {
+  expect(line).toContain(`case "$${CAMO_ENV}" in 3|4)`);
+  // Wave 4 is wave 3's switches (image.ts CAMO_ENV); anything else is main's list.
+  for (const [v, want] of [['', 'chromium.flags'], ['3', 'chromium-camo3.flags'], ['4', 'chromium-camo3.flags'], ['1', 'chromium.flags'], ['5', 'chromium.flags'], ['34', 'chromium.flags']] as const) {
     const r = Bun.spawnSync(['sh', '-c', `${line}; printf %s "$cf"`], { env: { PATH: process.env.PATH!, ...(v ? { [CAMO_ENV]: v } : {}) } });
     expect([v, r.stdout.toString()]).toEqual([v, want]);
   }

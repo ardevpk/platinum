@@ -148,7 +148,13 @@ const fileProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
     PT_PROXY_MAX_MESSAGE_DOWN: String(1024 * 1024) },
   stdout: 'ignore', stderr: 'inherit',
 });
-afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
+// And one of a browser created with camouflage wave 4 (PT_BROWSER_CAMO=4, browsers.camo_wave4).
+const CAMO4_PORT = PORT + 3;
+const camo4Proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(CAMO4_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CAMO: '4' },
+  stdout: 'ignore', stderr: 'inherit',
+});
+afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); camo4Proxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
 
 beforeEach(() => { seen = []; worlds.clear(); worldFrame.clear(); main.clear(); delays = {}; stubHere = false; });
 
@@ -506,4 +512,37 @@ test('messages of every size pass both ways unchanged, and a fragmented client m
   await settle();
   expect(seen.at(-1)).toEqual({ id: 9, method: 'Browser.getVersion', params: {} });
   sock.destroy();
+});
+
+// Camouflage wave 4: the names Playwright and Puppeteer give their own code (a page reads them in a
+// stack: rebrowser's sourceUrlLeak) are out of the code a client has Chromium run; the code is
+// otherwise as sent, and every other message, and every message without wave 4, is as sent.
+test('wave 4: Playwright\'s UtilityScript gets a name of the proxy\'s and Puppeteer\'s pptr: script URLs go, only in code sent to run', async () => {
+  const pw = '(() => { var UtilityScript = class { evaluate(f) { return f(); } }; return new UtilityScript(); })()';
+  const pp = 'function () { return 1; }\n//# sourceURL=pptr:evaluate;file%3A%2F%2F%2Fagent.js%3A12%3A7';
+  const old = 'function () { return 2; }\n//# sourceURL=__puppeteer_evaluation_script__';
+  const text = { text: 'UtilityScript pptr:x' };
+  for (const [port, wave4] of [[CAMO4_PORT, true], [PORT, false]] as const) {
+    seen = [];
+    const c = await client(port);
+    await c.send('Runtime.evaluate', { expression: pw });
+    await c.send('Runtime.callFunctionOn', { functionDeclaration: pp, objectId: 'o1' });
+    await c.send('Page.addScriptToEvaluateOnNewDocument', { source: old });
+    await c.send('Runtime.compileScript', { expression: pw, sourceURL: '', persistScript: false });
+    await c.send('Input.insertText', text);
+    const [ev, call, add, compile, input] = ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Page.addScriptToEvaluateOnNewDocument', 'Runtime.compileScript', 'Input.insertText'].map((m) => sentToChromium(m).at(-1)!.params);
+    if (wave4) {
+      const name = /var (\w+) = class/.exec(ev.expression)![1];
+      expect(name).toMatch(/^U[0-9a-f]{10}$/);
+      expect(ev.expression).toBe(pw.replaceAll('UtilityScript', name));
+      expect(compile.expression).toBe(pw.replaceAll('UtilityScript', name));
+      expect(call.functionDeclaration).toBe('function () { return 1; }\n');
+      expect(add.source).toBe('function () { return 2; }\n');
+    } else {
+      expect([ev.expression, compile.expression, call.functionDeclaration, add.source]).toEqual([pw, pw, pp, old]);
+    }
+    // Not code: as sent, either way.
+    expect(input).toEqual(text);
+    c.close();
+  }
 });
