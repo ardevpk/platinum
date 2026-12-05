@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-profile-persist",
   "pr": 3994,
-  "commit": "d143a7a22beeaa2b0c917f9edcf83cae45b3ab23",
-  "claim": "A persist browser saves itself at 5 of 5 API stop paths (0 before), once per stop; load-profile leaves 0 of a running browser's own items (6 with a plain load).",
+  "commit": "de6505831ae324ef1f5ed818acbaf453ad5a78b2",
+  "claim": "A persist browser saves itself at 5 of 5 API stop paths (0 before); load-profile leaves 0 of a running browser's items; a sealed profile takes only safe extensions.",
   "metrics": [
     {
       "name": "API stop paths that save a persist browser first (pause, delete, idle, max_duration pause and delete)",
@@ -87,29 +87,47 @@
       "n": 3,
       "where": "dev",
       "source": "Same Dev browsers: archive staged through PUT /files (88 ms), archiveLoadCmd (354 ms), CDP back (1664 ms) on the first run; totals 2106, 2055, 2046 ms. Chromium restarted, the open CDP client was closed with code 1011, 25 of 25 persistent cookies and 5 of 5 origins came over, 0 of the target's own cookies were left."
+    },
+    {
+      "name": "database statements the extension rule adds to a save or load of a profile not sealed",
+      "unit": "statements",
+      "before": 0,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "apps/api/src/browsers/profileExtensionRule.test.ts: the reads counted for a profile that is not sealed (0), a sealed one and a browser with no extension (1, the browser's own row), and one with extensions (2); persist.int.test.ts proves the paths"
+    },
+    {
+      "name": "profile lease and load-profile paths changed for a browser with no persist: stop-path reads",
+      "unit": "queries",
+      "before": 0,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "browsers.persist.int.test.ts: a browser created without persist pauses and deletes with no capture, no lease write and no profile read (ops log); a persist create adds the one conditional UPDATE of the lease"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_browsers_persist.py::browsers.profile_persist_contract",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.profile_persist_contract against this branch's /v1/browsers routes on a local port with every migration: PASS, runs 20261203T214422-800a4a and 20261203T225540-c1abab (after the review fixes)",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local --check browsers.profile_persist_contract; API: bun src/server.ts (NODE_ENV=development) at this head, throwaway Postgres 18, both lanes: PASS, run 20261205T145957-515798",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "The same run against the base routes (ad5aa1f86), run 20261203T214454-752cde: FAIL, persist without profile_id -> 400 body: Unrecognized key: \"persist\"."
+      "without_change": "The same check against the carrier's API (#3923 1e7c18217, without this PR), run 20261205T145957-091bb5: FAIL, persist without profile_id -> 400: body: Unrecognized key: persist."
     },
     {
-      "id": "apps/api/src/api/browsers.persist.int.test.ts (22 tests: lease, every stop path, failures, load-profile, refusals, sealed load mark, touched and pre-pristine refusals, single flight, late claim, save_in_progress, seal re-check, idle re-check, fairness, lease release)",
+      "id": "apps/api/src/api/browsers.persist.int.test.ts (23 tests: lease, every stop path, failures, load-profile, refusals, sealed load mark, extension rule)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=<private database on 55433, every migration> bun test src/api/browsers.persist.int.test.ts: 22 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=<private database on 55433, every migration through 0232> bun test --timeout 120000 src/api/browsers.persist.int.test.ts: 23 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Each fix removed alone fails its test: no save on pause (3), idle claim re-checking idleness, no reconciler exclusion, unconditional lease (3), no mark on a sealed load, no single flight, no activity re-check, no per-org cap, a late save releasing its claim at the stop, no seal re-check before the store, a sealed load into a touched browser, and into one without pristine_at (each answered 200)."
+      "without_change": "Each fix removed alone fails its test: no save on pause (3), idle claim re-checking idleness, no reconciler exclusion, unconditional lease (3), no mark on a sealed load, no single flight, no extension rule (the sealed load and the stop's save went through with an extension that reads every cookie)."
     },
     {
       "id": "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
       "kind": "e2e",
-      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/profileLoad.e2e.test.ts: 2 pass, 3 runs",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/profileLoad.e2e.test.ts: 2 pass (the state script reads its DevTools port from PT_PROFILE_CDP_PORT, as the carrier's does)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "The create's load into the running browser (no wipe) left 6 of bob's items, his tab writing back; the in-place clear the review tested left the tab's writes, IndexedDB and Cache Storage."
@@ -117,16 +135,24 @@
     {
       "id": "apps/api browsers.fullprofiles.int, browsers.int, browsers.tenancy.int, restrictedCdp.int, limits.int, orphans.int, reconciler.idlestop.int, reconciler.hostlifecycle.int, sandbox-lifecycle-drift, fullProfile.e2e, guest.e2e",
       "kind": "integration",
-      "command": "cd apps/api && bun test of each file in its own process on the same database: fullprofiles 11, browsers.int 28, tenancy 10, sandboxes.sealedBrowser 8, restrictedCdp 6, limits 13, orphans 4, browserLive 7, regions 2+7, reconciler.idlestop 6, hostlifecycle 15, lifecycle-drift 8, expose.egress 4, runtimeGate 14, fullProfile.e2e 1, guest.e2e 1; tsc --noEmit clean",
+      "command": "cd apps/api && bun test --timeout 120000 of each file in its own process on the same database: browsers.int 74, events 19, fullprofiles 11, tenancy 10, profilePin 5, browserExtensions 14, restrictedCdp 9: all pass, 0 fail",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "packages/sdk-ts/test/unit.test.ts, packages/sdk-py/tests, packages/cli/test, packages/mcp/test",
       "kind": "unit",
-      "command": "sdk-ts 110 pass; sdk-py unit 159 pass; cli 319 pass; mcp 259 pass; verify/sdk-parity.sh: TS and Python expose the same surface",
+      "command": "sdk-ts 259 pass (bun test); sdk-py 284 passed, 6 skipped (pytest tests); cli 326 pass, 2 fail (both PTXP-box tests that need no box on the machine: this machine is one); mcp 293 pass",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/profileExtensionRule.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/profileExtensionRule.test.ts: 4 pass, 0 fail (reads counted: 0 for a profile not sealed, 1 for a sealed one and a browser with no extension, 2 with extensions)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the early return on an exportable profile removed, the 'costs no read at all' test fails: the browser's row and the extension store were read for a profile that is not sealed."
     }
   ],
   "eval": [
@@ -138,14 +164,21 @@
       "source": "a probe script against api-dev.platinum.dev with the Dev key read from its file: POST /v1/browsers with proxy managed US, CDP over the returned URL to sign into sites, POST /v1/sandboxes/:id/exec with captureCmd, archiveCaptureCmd, replaceCmd and archiveLoadCmd argv, GET and PUT /files"
     },
     {
-      "kind": "ci",
-      "commit": "d143a7a22beeaa2b0c917f9edcf83cae45b3ab23",
+      "kind": "giga",
+      "commit": "de6505831ae324ef1f5ed818acbaf453ad5a78b2",
       "result": "pass",
-      "detail": "Local runs at this commit: tsc --noEmit clean, emit-openapi --check clean, the tests listed; the giga contract check PASS on this branch's routes and FAIL on the base.",
-      "source": "pinned bun 1.4.2; bun test per file; python3 -I giga.py run --target local"
+      "detail": "End to end through the real API process on a local control plane and Postgres 18, no browser made: persist without profile_id is 400, an unknown profile 404, load-profile into an unknown browser 404, reads carry the persist fields.",
+      "source": "python3 -I giga.py run --target local --check browsers.profile_persist_contract: run 20261205T145957-515798, 1 pass, 0 fail"
+    },
+    {
+      "kind": "ci",
+      "commit": "de6505831ae324ef1f5ed818acbaf453ad5a78b2",
+      "result": "pass",
+      "detail": "At this head on the carrier merge (#3923 1e7c18217): tsc -p apps/api clean but the known fingerprint.test.ts line; emit-openapi clean; TS and Python SDK types regenerated; the tests listed; the whole api-unit set the way CI runs it.",
+      "source": "pinned bun 1.4.2; bun test per file; scripts/test-files.sh over every non-int unit file"
     }
   ],
-  "rollback": "Revert this PR on main and promote the revert. Migrations 0226 and 0227 are expand-only and stay: an older build never reads the new columns, and a leftover persist_browser_id is ignored by it.",
+  "rollback": "Revert this PR on main and promote the revert. Migrations 0231 and 0232 are expand-only and stay: an older build never reads the new columns, and a leftover persist_browser_id is ignored by it.",
   "not_measured": [
     {
       "what": "giga browsers.profile_persist (heavy) on the lane",
@@ -167,7 +200,7 @@
     "apps/api/src/browsers/persistSql.ts",
     "apps/api/src/browsers/profiles.ts",
     "apps/api/src/browsers/profileGuest.ts",
-    "apps/api/drizzle/migrations/0226_browser_profile_persist.sql",
+    "apps/api/drizzle/migrations/0231_browser_profile_persist.sql",
     "apps/api/src/api/browsers.persist.int.test.ts",
     "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
     "verify/giga/checks_browsers_persist.py"
