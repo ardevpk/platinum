@@ -542,9 +542,20 @@ async function runAb(api: Api, b: BrowserRow & { sandbox_id?: string }, id: Conf
   const pooled = new Map(arms.map((x) => [x.name, { raw: {} as Record<string, number[]>, errors: {} as Record<string, number> }]));
   for (let r = 0; r < rounds; r++) {
     for (const arm of r % 2 ? [...arms].reverse() : arms) {
-      log(`### ${id} round ${r + 1}/${rounds}: ${arm.name}`);
-      await swapGuest(api, b.sandbox_id!, arm.dir, log, arm.flag);
-      const out = await runConfig(api, b, id, { ...o, samples: per }, log);
+      // A try that loses its connections (a Dev deploy rolls the control plane and cuts every CDP
+      // socket) is dropped whole, its samples with it, and run again: at most 3 tries.
+      let out: Steps | null = null;
+      for (let t = 1; !out; t++) {
+        log(`### ${id} round ${r + 1}/${rounds}: ${arm.name}${t > 1 ? ` (try ${t})` : ''}`);
+        try {
+          await swapGuest(api, b.sandbox_id!, arm.dir, log, arm.flag);
+          out = await runConfig(api, b, id, { ...o, samples: per }, log);
+        } catch (e) {
+          log(`  ${arm.name} round ${r + 1} try ${t} failed: ${msg(e)}; its samples are dropped`);
+          if (t >= 3) throw e;
+          await sleep(30_000);
+        }
+      }
       const p = pooled.get(arm.name)!;
       for (const [k, v] of Object.entries(rawOf(out))) (p.raw[k] ??= []).push(...v);
       for (const [k, st] of Object.entries(out)) p.errors[k] = (p.errors[k] ?? 0) + st.errors;
