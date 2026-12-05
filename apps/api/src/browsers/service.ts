@@ -23,6 +23,8 @@ import { openStartUrl, startUrlProblem } from './startUrl';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
+import { browserAgentCompatEnabled } from '../config';
+import { AGENT_COMPAT_ENV } from './image';
 import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
 import { browserUsage, usageWanted } from './usage';
 import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter, resolveRegionToDatacenters } from '../regions';
@@ -1202,6 +1204,9 @@ async function initializeSteps(
     // redraws it); a place known at create, a country of one zone, or an exit in the zone drawn
     // keeps it as it started. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null;
+    // flags.browser_agent_compat, read once per create: the guest's input focus and upload paths
+    // (image.ts AGENT_COMPAT_ENV) and the restored path's wait for Chromium (below).
+    const agentCompat = browserAgentCompatEnabled(auth.orgId);
     // The residential bytes saver (proxy.ts SAVER_SWITCHES), for an org that has it: decided once, here,
     // so the create's env and any launch file written later carry the same switches. Its ad and
     // tracker sub-flag (adHosts.ts) writes the guest's /etc/hosts before the exit check.
@@ -1254,6 +1259,7 @@ async function initializeSteps(
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: '3' } : {}),
+      ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
       // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
       // the guest focuses the start page, presses like a mouse and starts headful Chromium sooner.
@@ -1267,7 +1273,7 @@ async function initializeSteps(
       kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo || human,
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo || human || agentCompat,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
@@ -1356,8 +1362,19 @@ async function initializeSteps(
     answerEarly = restorable && !input.prepare && !input.profileId && !follow && proxy?.type === 'managed' && browserAnswerAtRestoreOn(auth.orgId);
     const restored = restorable && await proxyListening(sid, answerEarly);
     if (restored) {
+      // flags.browser_agent_compat: the create answers once a client's upgrade is answered at once. A
+      // client with a short connect deadline (agent-browser gives up after 5 s) otherwise met Chromium
+      // still starting behind the proxy's hold: Dev 2026-12-05, the first upgrade after a 2.6 s create
+      // took 1.6-6.5 s, later ones 0.1 s, and agent-browser's connect timed out at 5.1 s. Off: no probe
+      // runs, as before. Not with answer_at_restore (answerEarly): its exit hold keeps every client
+      // out until the check after the answer, by design. Same total time to a working connection.
+      const ready: Promise<Error | null> = agentCompat && !answerEarly
+        ? waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS, gone).then(() => null, (e: Error) => e)
+        : Promise.resolve(null);
       // The exit check runs while Chromium starts; a dead exit still fails the create.
       if (proxy && !answerEarly) await proxyStep(sid, false);
+      const notReady = await ready;
+      if (notReady) throw notReady;
     } else {
       // A hold asked for and not confirmed (the proxy did not listen in time) is dropped, not released:
       // this create checks its exit before it answers, and nothing in its guest may read as a check that

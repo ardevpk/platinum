@@ -1089,6 +1089,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A browser (its sandbox is a warm fork, restored from the browser template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only, so its resume restores memory (Chromium and its open tabs alive) rather than cold-booting. Browsers only: other warm forks (Kortix pool forks of up to 8 GiB) keep disk-only stops. The host still falls back to disk-only when it cannot confirm the restore finished loading memory, or the fork carries no restore marker. A stop that asks memory "discard" never keeps it. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it.' },
+  'flags.browser_agent_compat': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: compatibility with agent CDP clients such as agent-browser, for every new browser (browsers/image.ts AGENT_COMPAT_ENV, guest/cdp-proxy.cjs AGENT_COMPAT, browsers/service.ts). Three changes, all measured on Dev 2026-12-05 with agent-browser 0.45.0. (1) Input focus: the guest\'s CDP proxy sends Emulation.setFocusEmulationEnabled on a page\'s session just before the first input, screenshot or screencast a client sends there, so a tab that is not in front draws and takes the click at once (off: 5073 ms per click and 3664 ms per screenshot on a tab behind another, Chromium\'s 5 s fallback). The page reads visible and focused while that client is attached, as a tab a person switched to does. (2) Upload paths: DOM.setFileInputFiles naming a path that is not a readable file on the browser\'s machine is answered with an error that says to write the file there first (off: Chromium sets a 0-byte file under that name and answers success). (3) A browser restored from the template\'s image answers its create once Chromium answers a client\'s upgrade (off: the create answers first and the first upgrade waits 1.6-6.5 s for Chromium, past agent-browser\'s 5 s connect deadline). (1) and (2) are not in browsers created with console_events (their relay is byte for byte); restricted browsers refuse uploads by path anyway. Read at each create; a browser keeps what it got. Per-org: limits.org_overrides[orgId].browserAgentCompat = true enables one org while this is off, false disables one org while it is on.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'flags.browser_exit_race': { type: 'boolean', default: false, category: 'flags', description: 'Exit race for managed-proxy browsers (browsers/exitRace.ts), and a bounded exit check. On: a POST /v1/browsers with proxy {type: "managed"} and no profile_id asks the residential provider for fresh sessions from the control plane at the start of the create: two at once, two more after 1.5 s if neither answered. Through each it opens CONNECT + TLS to www.cloudflare.com:443 and GETs /cdn-cgi/trace (the exit\'s IP and country). The first answer from the asked country is the browser\'s exit (one from another country only when none from it answered); the others are closed and never used. Its answer is the exit check: exit_ip is always recorded and no lookup runs in the guest. No exit within 4 s fails the create with 502 proxy_exit_unreachable naming the country and what each try saw. It runs beside the restore; the host\'s first grant waits for the winner at most 4.5 s from the create\'s start. A browser from a saved profile keeps the profile\'s exit: its guest runs the lookup and the check side by side, each within 6 s, instead of one after the other with 15 s each. Measured on Dev 2026-12-05 (managed US, emulated with two browsers per race): keeping the faster of two exits cut the first navigation\'s commit p50 1717 -> 1165 ms headless, p90 9085 -> 2153 ms headful. Off (the default): every create keeps its own session and today\'s check. Per-org: limits.org_overrides[orgId].browserExitRace = true enables one org while this is off, false disables one org while it is on.' },
@@ -2711,6 +2712,29 @@ export function inferenceEnabled(orgId: string): boolean {
 export function namedInferenceAllowed(orgId: string): boolean {
   try { return (cfgJson<Record<string, { inference?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inference !== false; }
   catch { return true; }
+}
+
+/** The flag browserAgentCompatEnabled reads (REGISTRY 'flags.browser_agent_compat'). */
+const BROWSER_AGENT_COMPAT = 'flags.browser_agent_compat';
+// browserAgentCompat turns agent-client compatibility on or off for one org's new browsers: a boolean and nothing
+// else, and patchable from the Admin UI (the org-overrides PATCH).
+ORG_BOOL_FIELDS.add('browserAgentCompat');
+ORG_OVERRIDE_PATCH_FIELDS.add('browserAgentCompat');
+
+/**
+ * Agent-client compatibility (input focus, upload paths, a restored create's wait for Chromium) for one
+ * org's new browsers (browsers/image.ts AGENT_COMPAT_ENV, guest/cdp-proxy.cjs
+ * AGENT_COMPAT, browsers/service.ts): its explicit browserAgentCompat override, else flags.browser_agent_compat (default
+ * off). `true` enables one org while the flag is off; `false` disables one org while it is on.
+ * Read at each create; a browser keeps what it got. Never throws: a broken map reads as the flag.
+ */
+export function browserAgentCompatEnabled(orgId: string | null | undefined): boolean {
+  let override: unknown;
+  try { override = orgId ? (cfgJson<Record<string, { browserAgentCompat?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserAgentCompat : undefined; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(BROWSER_AGENT_COMPAT); } catch { return false; }
 }
 
 /**

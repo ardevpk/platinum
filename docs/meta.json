@@ -37,6 +37,7 @@
     "browsers-files",
     "browsers-identity",
     "browsers-extensions",
+    "browsers-agent-browser",
     "---Runners---",
     "runners",
     "---Inference---",
