@@ -404,8 +404,14 @@ export const screenPolicy = (devtoolsPort: number) => {
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
 const X_SOCKETS = '/tmp/.X11-unix';
-/** Bounded (10 s): a Chromium started without a display exits, and the loop starts it again. */
-const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && DISPLAY=${X_DISPLAY} xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`;
+/** Root's mark, in the run directory, that the window manager owns the display (HEADFUL_DISPLAY
+ *  writes it once xprop sees openbox's _NET_SUPPORTING_WM_CHECK, and removes it when openbox exits). */
+export const WM_READY = `${RUN_DIR}/wm-ready`;
+/** Bounded (10 s): a Chromium started without a display exits, and the loop starts it again. Shell
+ *  tests only, no process: the display and the window manager are in the template's image, so a
+ *  restored browser's first Chromium start finds both at once. The xprop and grep this wait ran
+ *  instead were the restored headful guest's only forks between its kill scan and Chromium. */
+const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && [ -f ${WM_READY} ] || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`;
 
 /** The display server's RFB socket (Xtigervnc -rfbunixpath), in a directory of the browser user's
  *  own inside the run directory: the CDP proxy, which runs as that user, bridges it
@@ -418,6 +424,10 @@ export const SCREEN_BRIDGE = '/opt/pt-browser/screen.cjs';
 /** Run before each headful Chromium start, as the browser user: the profile's zoom levels go
  *  (guest/unzoom.cjs), so a zoom never outlives its Chromium into the fingerprint. */
 export const ZOOM_RESET = '/opt/pt-browser/unzoom.cjs';
+/** Only for a profile that names a zoom level (both keys unzoom.cjs removes end in it), read by the
+ *  browser user: a node start before every Chromium start cost the restored browser's first one,
+ *  whose profile is empty (no Preferences at all), about 0.1-0.3 s for nothing. */
+const UNZOOM = `  z=${PROFILE_DIR}/Default/Preferences; [ -f $z ] && ${AS_BROWSER} grep -qs zoom_level $z && ${AS_BROWSER} node ${ZOOM_RESET} $z`;
 
 /**
  * The headful browser's display: TigerVNC's Xvnc, an X server that is also the display stream's
@@ -439,7 +449,9 @@ export const ZOOM_RESET = '/opt/pt-browser/unzoom.cjs';
  * HEADFUL_STEPS) with margins added, root's in the run directory: they keep the work area's top bar
  * (HEADFUL_WORK_AREA) out of a maximized window and out of _NET_WORKAREA, which Chromium reads for
  * screen.avail*. An image with no config to add them to (sed says so in the log) gets a minimal
- * one: the window still leaves the bar the fingerprint says is there.
+ * one: the window still leaves the bar the fingerprint says is there. Once openbox owns the display
+ * the window manager's loop marks it (WM_READY), and unmarks it when openbox exits, so a Chromium
+ * start waits on two file tests (WAIT_FOR_DISPLAY).
  */
 const OPENBOX_RC = '/etc/xdg/openbox/rc.xml';
 const HEADFUL_DISPLAY = `X=${X_SOCKETS} S=${SCREEN_DIR}
@@ -454,8 +466,13 @@ sed "s#</openbox_config>#$m&#" ${OPENBOX_RC} >$o; grep -q margins $o || echo "<o
 done) &
 (while :; do
   until [ -S $X/X1 ]; do sleep 0.1; done
-  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable --config-file $o
-  echo "[pt-browser] the window manager exited ($?); starting it again"
+  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable --config-file $o &
+  b=$! n=0
+  until DISPLAY=${X_DISPLAY} xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || ! kill -0 $b 2>/dev/null || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+  kill -0 $b 2>/dev/null && : >${WM_READY}
+  wait $b; s=$?
+  rm -f ${WM_READY}
+  echo "[pt-browser] the window manager exited ($s); starting it again"
   sleep 0.5
 done) &
 `;
@@ -694,7 +711,7 @@ while :; do
   fi
   x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-${display ? `  ${AS_BROWSER} node ${ZOOM_RESET} ${PROFILE_DIR}/Default/Preferences\n${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL} ${fingerprintFlags} $x &
+${display ? `${UNZOOM}\n${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!

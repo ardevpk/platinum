@@ -273,6 +273,35 @@ test("Runtime.enable on any other target, or on none, goes to Chromium; so does 
   c.close();
 });
 
+test("a client's mouse event with no force reaches Chromium with a mouse's (0.5); a force, a pen, a touch or a key goes as sent", async () => {
+  // Chromium's PointerEvent.pressure is the event's force while a button is held, and a CDP mouse
+  // event's force defaults to 0: every client click read pressure 0 on pointerdown, a real mouse 0.5.
+  const c = await client();
+  const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  const press = { type: 'mousePressed', x: 10, y: 20, button: 'left', buttons: 1, clickCount: 1 };
+  await c.send('Input.dispatchMouseEvent', press, sessionId);
+  await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 11, y: 21, pointerType: 'mouse' }, sessionId);
+  await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 11, y: 21, button: 'left', clickCount: 1 });
+  await c.send('Input.dispatchMouseEvent', { ...press, force: 0.25 }, sessionId);
+  await c.send('Input.dispatchMouseEvent', { ...press, force: 0 }, sessionId);
+  await c.send('Input.dispatchMouseEvent', { ...press, pointerType: 'pen' }, sessionId);
+  await c.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 1, y: 2 }] }, sessionId);
+  await c.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a' }, sessionId);
+  expect(sentToChromium('Input.dispatchMouseEvent').map((m) => [m.params, m.sessionId])).toEqual([
+    [{ ...press, force: 0.5 }, sessionId],
+    [{ type: 'mouseMoved', x: 11, y: 21, pointerType: 'mouse', force: 0.5 }, sessionId],
+    [{ type: 'mouseReleased', x: 11, y: 21, button: 'left', clickCount: 1, force: 0.5 }, undefined],
+    [{ ...press, force: 0.25 }, sessionId],
+    [{ ...press, force: 0 }, sessionId],
+    [{ ...press, pointerType: 'pen' }, sessionId],
+  ]);
+  // Each with the client's own id, answered as Chromium answers it.
+  expect(sentToChromium('Input.dispatchMouseEvent').map((m) => m.id)).toEqual([2, 3, 4, 5, 6, 7]);
+  expect(sentToChromium('Input.dispatchTouchEvent')[0].params).toEqual({ type: 'touchStart', touchPoints: [{ x: 1, y: 2 }] });
+  expect(sentToChromium('Input.dispatchKeyEvent')[0].params).toEqual({ type: 'keyDown', key: 'a' });
+  c.close();
+});
+
 test('a browser created with console_events: Runtime.enable reaches Chromium as sent, and its console messages and page errors reach the client', async () => {
   const c = await client(CONSOLE_PORT);
   const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });

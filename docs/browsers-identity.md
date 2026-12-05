@@ -37,7 +37,9 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 The fingerprint is drawn from the [saved profile](browsers-profiles.md) when you pass `profile_id`, and from the browser otherwise. So every browser you start from one profile is the same machine. A [headful](browsers.md#choose-headless-or-headful) browser presents its 1920x1080 screen; the rest of the fingerprint applies.
 
-Pass `"fingerprint": false` if your client applies a fingerprint of its own.
+A page your client loads in the browser's first tab has the keyboard focus, as a page does once a person has typed its address: `document.hasFocus()` is `true`. A tab your client opens has it too. A mouse event your client sends with `Input.dispatchMouseEvent` and no `force` presses like a mouse: `pointerdown` reads `pressure` 0.5, and an event with no button held reads 0. A `force` you send, and a pen or touch event, go to the page as sent.
+
+Pass `"fingerprint": false` if your client applies a fingerprint of its own. The first tab of such a browser starts as Chromium starts it, with the keyboard focus in its address bar.
 
 ## Route through your own proxy
 
