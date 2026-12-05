@@ -101,9 +101,15 @@ const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
 // (Dev 2026-12-03, a create with an unreachable proxy). A failure on our side is a 500 with its code.
 const initFailed = (why: string) => new BrowserError(500, 'browser_init_failed', `browser failed to start: ${why}`);
 // A sandbox-layer refusal (quota, credits, limits) reaches the caller with its own status and code.
-const passthrough = (res: { status: number; body: any }) =>
-  new BrowserError(res.status === 502 || res.status === 504 ? 500 : res.status, String(res.body?.code ?? 'sandbox_error'),
-    String(res.body?.error ?? `sandbox request failed (${res.status})`));
+// A template still being copied to the browser's region (409 template_not_resident, `state:
+// replicating`, the sandbox create's own retry hint) keeps its state and hint, so a client asks the
+// same create again instead of reading a failure; `state: failed` reaches it as one.
+const passthrough = (res: { status: number; body: any }) => {
+  const retryAfterS = typeof res.body?.retry_after_s === 'number' ? res.body.retry_after_s : undefined;
+  const extra = typeof res.body?.state === 'string' ? { state: res.body.state, ...(retryAfterS !== undefined ? { retry_after_s: retryAfterS } : {}) } : undefined;
+  return new BrowserError(res.status === 502 || res.status === 504 ? 500 : res.status, String(res.body?.code ?? 'sandbox_error'),
+    String(res.body?.error ?? `sandbox request failed (${res.status})`), retryAfterS, extra);
+};
 
 /** Why a browser is `unresponsive`: its sandbox runs, Chromium does not answer. */
 const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browser restarts by itself '
