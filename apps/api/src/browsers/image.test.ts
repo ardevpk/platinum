@@ -621,7 +621,8 @@ test('every Chromium kill loop reads each name with the shell, never a fork per 
     expect(hold.slice(0, hold.indexOf('rm -rf /run/pt-browser/warm-profile'))).toEndWith('  kill -9 $c\n  kc\n  ');
     expect(x.indexOf('\nkc(){')).toBeLessThan(x.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]'));
   }
-  expect(RESTART_CHROMIUM_CMD).toEqual(['sh', '-c', `${KILL_CHROMIUM}; exit 0`]);
+  // The restart the create asks for skips the supervisor's pause first (RESTART_NOW_FILE, #4000).
+  expect(RESTART_CHROMIUM_CMD).toEqual(['sh', '-c', `: >${RESTART_NOW_FILE} 2>/dev/null; ${KILL_CHROMIUM}; exit 0`]);
   for (const script of [BROWSER_EXPANDED, HEADFUL_EXPANDED, RESTART_CHROMIUM_CMD[2]]) {
     const scans = procScans(script);
     expect(scans.length).toBeGreaterThan(0);
@@ -1030,8 +1031,9 @@ test('the boot policy edit: permissions at their defaults, new tabs blank, no fi
 const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 
 test('wave 3 off: Chromium gets the switches it had before, byte for byte; on: the same less six', () => {
-  // gh/main df4edce6d's CHROMIUM_FLAGS and HEADFUL_FLAGS, joined as the guest's chromium.flags.
-  expect([sha(CHROMIUM_FLAGS.join(' ')), sha(HEADFUL_FLAGS.join(' '))]).toEqual(['448f8b345d62d081', '9a606dbd29ecbedb']);
+  // The browser fold's CHROMIUM_FLAGS and HEADFUL_FLAGS without wave 3 (its merge base in #3923, 9db4aa737^1,
+  // which carries #3977's Media Router and the other members' switches), joined as the guest's chromium.flags.
+  expect([sha(CHROMIUM_FLAGS.join(' ')), sha(HEADFUL_FLAGS.join(' '))]).toEqual(['57fdde4a310beafe', '79c2d24861c4ac9c']);
   for (const [sup, off, on] of [[BROWSER_SUPERVISOR, CHROMIUM_FLAGS, CHROMIUM_FLAGS_CAMO3], [HEADFUL_SUPERVISOR, HEADFUL_FLAGS, HEADFUL_FLAGS_CAMO3]] as const) {
     const files = guestFiles(sup);
     expect(files['chromium.flags']).toBe(off.join(' '));
