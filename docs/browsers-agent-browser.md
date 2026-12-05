@@ -1,5 +1,5 @@
 ---
-icon: Plugs
+icon: Laptop
 title: agent-browser
 sidebarTitle: agent-browser
 description: Drive a Platinum browser with the agent-browser CLI, and pick full or restricted CDP for an AI agent.
