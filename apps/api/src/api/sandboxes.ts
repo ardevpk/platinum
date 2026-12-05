@@ -11527,7 +11527,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // spawnFewerRoundTrips: the reads below go out together (copyReadsAhead).
-    const ahead = spawnFewerRoundTripsEnabled(auth.orgId)
+    // Same gate as create: an admin acting on another org's sandbox follows the base path.
+    const ahead = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId)
       ? copyReadsAhead(auth, id, sbx, { snapshot: { id: body.snapshot_id ?? null }, template: true }) : null;
     // Prepaid-credit gate — a clone is a brand-new billed VM.
     // A deleted organization must not be told it is short of credits: that
@@ -11676,7 +11677,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (copyReadsAhead), unless the body asks for a memory fork, which reads
     // none of them; the template is read after the snapshot wait, as before.
     // The body is read here only for that question: Hono keeps it for the read below.
-    const ahead = spawnFewerRoundTripsEnabled(auth.orgId)
+    const ahead = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId)
       && ((await c.req.json().catch(() => ({}))) as Record<string, unknown> | null)?.memory !== true
       ? copyReadsAhead(auth, id, sbx, {}) : null;
     // A fork is a new sandbox in the org's pool, for every role and both fork
