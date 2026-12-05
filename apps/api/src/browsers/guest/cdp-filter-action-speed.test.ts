@@ -22,7 +22,10 @@ type Watch = (port: number, onReady: () => void, onLost: (why: string) => void) 
 const filter = require('./cdp-filter.cjs') as {
   relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void, opts?: { watch?: Watch; prove?: () => Promise<boolean>; fastAnswers?: boolean }): void;
   answerPassesAsIs(payload: Buffer, hidden?: Set<string>): boolean;
-  event(text: string, sessions: Map<string, Target>): string | null;
+  passesUnread(payload: Buffer, st: any): boolean;
+  event(text: string, sessions: Map<string, Target>, st?: any): string | null;
+  command(text: string, sessions: Map<string, Target>, st?: any): { forward?: string; reply?: string };
+  newState(sessions?: Map<string, Target>): any;
 };
 const SECRET = 'sid=s3cr3t-session-value';
 
@@ -139,6 +142,57 @@ test('relay with fastAnswers: a data-only answer on a private target\'s session 
     await Bun.sleep(50);
     expect([fast, r.framesAtClient().map((f) => JSON.parse(f.payload.toString()).id)]).toEqual([fast, [8]]);
   }
+});
+
+// The fast path's whole contract: whatever the connection's state, a message it passes unread is one
+// event() hands back unchanged with that state. States are built the way a connection builds them
+// (command() and event()): a page session with its world and a remote object it was handed, a private
+// target's hidden session, and each ask the filter waits to read. A rule added to event() later that
+// changes or drops a data-only answer fails here instead of being skipped with the flag on.
+test('passesUnread: with the state filled in, every message it passes is one event() hands back unchanged', () => {
+  const B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const ev = (st: any, m: object) => filter.event(JSON.stringify(m), st.sessions, st);
+  const cmd = (st: any, m: object) => { const r = filter.command(JSON.stringify(m), st.sessions, st); expect([m, r.forward !== undefined]).toEqual([m, true]); };
+  /** A page session S1 with Runtime on, its world, a remote object handed to it, and a private target's hidden session H1. */
+  const filled = () => {
+    const st = filter.newState(new Map());
+    ev(st, { method: 'Target.attachedToTarget', params: { sessionId: 'S1', targetInfo: { targetId: 'T1', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } });
+    for (const method of ['Page.enable', 'Runtime.enable']) cmd(st, { id: 90, method, sessionId: 'S1' });
+    ev(st, { method: 'Runtime.executionContextCreated', sessionId: 'S1', params: { context: { id: 1, origin: 'https://a.example', name: '', uniqueId: 'u-1', auxData: { frameId: 'T1', isDefault: true } } } });
+    cmd(st, { id: 91, method: 'Runtime.evaluate', params: { expression: 'document.body', contextId: 1 }, sessionId: 'S1' });
+    ev(st, { id: 91, result: { result: { type: 'object', objectId: '-7.1.5' } }, sessionId: 'S1' });
+    ev(st, { method: 'Target.attachedToTarget', params: { sessionId: 'H1', targetInfo: { targetId: 'P1', type: 'page', url: 'https://login.example/', browserContextId: PRIV }, waitingForDebugger: false } });
+    expect([st.hiddenSessions.has('H1'), st.objectAsks.size, st.sessions.has('S1')]).toEqual([true, 0, true]);
+    return st;
+  };
+  const states: [string, () => any][] = [
+    ['empty', () => filter.newState(new Map())],
+    ['filled', filled],
+    ['a history step pending', () => { const st = filled(); cmd(st, { id: 20, method: 'Page.getNavigationHistory', sessionId: 'S1' }); return st; }],
+    ['a remote object pending', () => { const st = filled(); cmd(st, { id: 20, method: 'Runtime.evaluate', params: { expression: '1', contextId: 1 }, sessionId: 'S1' }); return st; }],
+    ['an isolated world pending', () => { const st = filled(); cmd(st, { id: 20, method: 'Page.createIsolatedWorld', params: { frameId: 'T1', worldName: 'w' }, sessionId: 'S1' }); return st; }],
+  ];
+  const messages = [
+    { id: 5, result: { data: B64 } }, { id: 5, result: { data: B64 }, sessionId: 'S1' }, { id: 20, result: { data: B64 }, sessionId: 'S1' },
+    { id: 5, result: { data: B64 }, sessionId: 'H1' }, { id: 5, result: { data: B64 }, sessionId: 'S9' },
+    { id: 6, result: { targetInfos: [{ targetId: 'P1', type: 'page', browserContextId: PRIV }] } },
+    { id: 7, result: { result: { type: 'object', objectId: '-7.2.9' } }, sessionId: 'S1' },
+  ];
+  let passed = 0;
+  for (const [name, make] of states) {
+    for (const m of messages) {
+      const text = JSON.stringify(m), st = make();
+      const fast = filter.passesUnread(Buffer.from(text), st);
+      const out = filter.event(text, st.sessions, st);
+      if (fast) { passed++; expect([name, text, out]).toEqual([name, text, text]); }
+    }
+  }
+  // The fast path is taken at all: the five data-only answers with the state empty (H1 is no one's
+  // there), and four of them filled (not H1's); never while an ask is pending.
+  expect(passed).toBe(9);
+  // A screenshot-shaped answer on the hidden session: not passed, and event() drops it.
+  const st = filled(), hidden = JSON.stringify(messages[3]);
+  expect([filter.passesUnread(Buffer.from(hidden), st), filter.event(hidden, st.sessions, st)]).toEqual([false, null]);
 });
 
 test('relay with fastAnswers: a large answer passes byte for byte, and a cookie event is still cut', async () => {

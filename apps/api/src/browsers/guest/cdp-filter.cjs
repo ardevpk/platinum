@@ -621,6 +621,15 @@ function answerPassesAsIs(payload, hidden) {
   return !!t && !(t[1] !== undefined && hidden && hidden.has(t[1]));
 }
 
+/** The relay's fast path (fastAnswers): a Chromium message goes to the client unread only while this
+ *  connection waits to read no answer (a history step's, its own commands', an isolated world's, a
+ *  remote object's) and the message is a data-only answer on no hidden session (answerPassesAsIs).
+ *  Every message it passes is one event() hands back unchanged with the same state
+ *  (cdp-filter-action-speed.test.ts holds it to that with the state filled in). */
+function passesUnread(payload, st) {
+  return !st.asked.size && !st.own.size && !st.objectAsks.size && !st.isolatedAsks.size && answerPassesAsIs(payload, st.hiddenSessions);
+}
+
 /** A Chromium message about a private context (header): null to drop it, a cut answer's text,
  *  or undefined for a message this has nothing to do with. An attach Chromium made for this
  *  connection to a private target is released and detached through st.outbox. */
@@ -1046,7 +1055,7 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
   // With action speed (answerPassesAsIs), an answer this connection does not wait to read goes on
   // unread: event() hands every answer back as it came, so reading it only cost the time.
   const fromServer = reader(false, (kind, payload, single) => {
-    if (opts.fastAnswers && !st.asked.size && !st.own.size && !st.objectAsks.size && !st.isolatedAsks.size && answerPassesAsIs(payload, st.hiddenSessions)) return toClient(single ? [single] : frame(kind, payload, false));
+    if (opts.fastAnswers && passesUnread(payload, st)) return toClient(single ? [single] : frame(kind, payload, false));
     const text = payload.toString('utf8');
     if (st.asked.size) historyAnswer(text, st);
     const out = event(text, st.sessions, st);
@@ -1099,7 +1108,7 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 }
 
 module.exports = {
-  relay, command, event, answerPassesAsIs, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
+  relay, command, event, answerPassesAsIs, passesUnread, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
   privateContext, METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT, PRIVATE_DIR,
   CONTEXT_PARAMS, CONTEXT_EVENTS, OBJECT_EVENTS, OBJECT_ANSWERS, objectIdsOf,
 };

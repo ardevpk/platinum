@@ -1,4 +1,4 @@
-// Who gets browser action speed (guest/cdp-proxy.cjs part 6, cdp-filter.cjs answerPassesAsIs):
+// Who gets browser action speed (guest/cdp-proxy.cjs part 8, cdp-filter.cjs passesUnread):
 // flags.browser_action_speed, off by default, and limits.org_overrides[org].browserActionSpeed,
 // true or false for one org either way. The operator writes the override through
 // PATCH /internal/admin/org-overrides/:orgId, which only takes fields in ORG_OVERRIDE_PATCH_FIELDS
@@ -38,7 +38,8 @@ test('the override is patchable per org and must be a boolean', () => {
 });
 
 test('the guest reads the env name the create writes', () => {
-  // cdp-proxy.cjs reads process.env.PT_BROWSER_ACTION_SPEED === '1' once, at its start.
+  // cdp-proxy.cjs reads process.env.PT_BROWSER_ACTION_SPEED === '1' at each client (a live image's
+  // proxy, the release's live-opts: cdp-proxy-action-speed.test.ts).
   expect(ACTION_SPEED_ENV).toBe('PT_BROWSER_ACTION_SPEED');
   const proxy = require('node:fs').readFileSync(require('node:path').join(import.meta.dir, 'guest/cdp-proxy.cjs'), 'utf8') as string;
   expect(proxy).toContain(`process.env.${ACTION_SPEED_ENV} === '1'`);
