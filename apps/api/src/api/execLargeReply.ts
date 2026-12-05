@@ -399,7 +399,11 @@ export class ReplyPipe {
  * whole, true when the client cancels, reads too slowly, or the reply was cut
  * or turned invalid (the stream then errors, which aborts the response).
  */
-export function largeReplyBody(reply: ReplySource, extra: Record<string, unknown>, settle: (failed: boolean) => void, opts?: RateOpts): ReadableStream<Uint8Array> {
+export function largeReplyBody(
+  reply: ReplySource, extra: Record<string, unknown>, settle: (failed: boolean) => void, opts?: RateOpts,
+  /** Handed a function that cuts the response (the drain's). */
+  expose?: (cut: (reason: Error) => void) => void,
+): ReadableStream<Uint8Array> {
   let settled = false;
   let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
   const finish = (failed: boolean) => {
@@ -412,6 +416,12 @@ export function largeReplyBody(reply: ReplySource, extra: Record<string, unknown
     try { ctrl?.error(new Error('the client read the exec reply below the minimum rate')); } catch { /* already over */ }
     finish(true);
   }, opts);
+  expose?.((reason) => {
+    if (settled) return;
+    pipe.cancel(reason);
+    try { ctrl?.error(reason); } catch { /* already over */ }
+    finish(true);
+  });
   return new ReadableStream<Uint8Array>({
     start(c) { ctrl = c; },
     async pull(c) {

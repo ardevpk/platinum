@@ -10,15 +10,17 @@ import { readFileSync } from 'node:fs';
 import { base64TextReply } from './execLargeFrames.fixture';
 
 const MiB = 1024 * 1024;
-const frame = base64TextReply(Number(process.env.STDOUT_BYTES ?? 241_748_892));
-const head = new Uint8Array(4);
-new DataView(head.buffer).setUint32(0, frame.length, false);
+// The largest read measured, and a 64 MiB one for a command that names /tmp/f64.
+const frames = { large: base64TextReply(241_748_892), f64: base64TextReply(64 * MiB) };
+const headOf = (f: Uint8Array) => { const h = new Uint8Array(4); new DataView(h.buffer).setUint32(0, f.length, false); return h; };
 
 const server = createServer({ cert: readFileSync(process.env.HOST_CERT_FILE!), key: readFileSync(process.env.HOST_KEY_FILE!) }, (req, res) => {
-  req.on('data', () => {});
+  const body: Buffer[] = [];
+  req.on('data', (c) => body.push(c));
   req.on('end', async () => {
+    const frame = Buffer.concat(body).includes('/tmp/f64') ? frames.f64 : frames.large;
     res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(4 + frame.length) });
-    res.write(head);
+    res.write(headOf(frame));
     for (let i = 0; i < frame.length; i += MiB) {
       if (res.destroyed) return;
       if (!res.write(frame.subarray(i, Math.min(frame.length, i + MiB)))) {
@@ -33,7 +35,7 @@ const server = createServer({ cert: readFileSync(process.env.HOST_CERT_FILE!), k
 });
 // The port, then the sha256 of the answer the control plane must send for it,
 // so the measuring process never holds the frame itself.
-const sha = new Bun.CryptoHasher('sha256');
-sha.update('{"result":'); sha.update(frame); sha.update('}');
-const answerSha = sha.digest('hex');
-server.listen(0, '127.0.0.1', () => { console.log(`${(server.address() as { port: number }).port} ${answerSha} ${frame.length}`); });
+const answerSha = (f: Uint8Array) => { const h = new Bun.CryptoHasher('sha256'); h.update('{"result":'); h.update(f); h.update('}'); return h.digest('hex'); };
+server.listen(0, '127.0.0.1', () => {
+  console.log(`${(server.address() as { port: number }).port} ${answerSha(frames.large)} ${frames.large.length} ${answerSha(frames.f64)}`);
+});

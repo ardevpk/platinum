@@ -24,7 +24,8 @@ import {
   RESTART_RETRY_DELAY_MS,
 } from "./hostAgentRestartRetry";
 import { acquireBodyBudget, BODY_BUDGET_WAIT_MS } from "./bodyBudget";
-import { beginLargeStream, ExecReplyBudgetExhausted } from "./execReplyBudget";
+import { acquireLargeStream, ExecReplyBudgetExhausted } from "./execReplyBudget";
+import { EXEC_REPLY_MIN_BYTES_PER_S, EXEC_REPLY_RATE_WINDOW_MS } from "./execReplyLimits";
 import { ExecReplyCut, ExecReplyInvalid, ExecReplyScanner, type ExecReplyHead } from "./api/execLargeReply";
 
 const GUEST_PORT = 18047;
@@ -92,8 +93,12 @@ export type StreamedExecReply = {
 export function isStreamedExecReply(r: unknown): r is StreamedExecReply {
   return (r as StreamedExecReply | null)?.kind === 'streamed-exec-reply';
 }
-/** Per call: the reply cap the host and guest are asked to hold this RPC to (over 16 MiB). */
-type LargeRpc = { maxBytes: number };
+/** Per call: the reply cap the host and guest are asked to hold this RPC to (over 16 MiB), and whose call it is (the slot's fair share). */
+type LargeRpc = { maxBytes: number; org: string };
+
+/** Validation runs in slices this size, the event loop let through between them. */
+const VALIDATE_SLICE_BYTES = 256 * 1024;
+const yieldToLoop = () => new Promise<void>((r) => setImmediate(r));
 
 const LARGE_CHUNK_BYTES = 1024 * 1024;
 const EMPTY = new Uint8Array(0);
@@ -102,11 +107,20 @@ const EMPTY = new Uint8Array(0);
  * A large frame of `n` bytes as a StreamedExecReply. `read(max)` gives the
  * frame's next bytes (null when its source has ended); `stop(reason)` ends the
  * source (also once the frame is whole). `lead` is what was read past the
- * frame's length already. The first chunk is read and validated before this
- * returns, so a reply invalid from its start is refused before any 200.
+ * frame's length already.
+ *
+ * Its stream slot (execReplyBudget.ts) is taken first, waiting in line until
+ * `signal` (the call's deadline): meanwhile nothing is read, so the host and
+ * the guest hold the bytes. The first chunk is then read and validated before
+ * this returns (a reply invalid from its start is refused before any 200), and
+ * `started()` is called. Every read is bounded: no bytes for
+ * EXEC_REPLY_RATE_WINDOW_MS, or fewer than the floor over the time spent
+ * waiting on them, cuts the reply (ExecReplyCut). Validation runs in
+ * VALIDATE_SLICE_BYTES slices with the event loop let through between them.
  */
 async function frameStream(
   n: number, read: (max: number) => Promise<Uint8Array | null>, stop: (reason?: unknown) => void, lead: Uint8Array,
+  opts: { org: string; signal?: AbortSignal; started?: () => void },
 ): Promise<StreamedExecReply> {
   const scan = new ExecReplyScanner();
   let have = 0;
@@ -116,8 +130,8 @@ async function frameStream(
   let rejectHead!: (e: unknown) => void;
   const head = new Promise<ExecReplyHead>((res, rej) => { resolveHead = res; rejectHead = rej; });
   head.catch(() => {});
-  const release = beginLargeStream();
-  const asCut = (e: unknown) => (e instanceof ExecReplyCut || e instanceof ExecReplyInvalid ? e
+  let release: () => void = () => {};
+  const asCut = (e: unknown) => (e instanceof ExecReplyCut || e instanceof ExecReplyInvalid || e instanceof ExecReplyBudgetExhausted ? e
     : new ExecReplyCut(`the command ran, but its reply was cut off after ${have} of ${n} bytes (${(e as Error)?.message ?? e})`));
   /** Ends the stream once: the slot back, the source stopped, the head settled. */
   const end = (err?: unknown) => {
@@ -127,27 +141,60 @@ async function frameStream(
     stop(err);
     if (err) rejectHead(err);
   };
+  // Time spent waiting on the source, and what it gave meanwhile (the floor).
+  let waited = 0;
+  let waitedFor = 0;
+  /** One read, never unbounded. */
+  const boundedRead = async (max: number): Promise<Uint8Array | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const t0 = Date.now();
+    try {
+      const stall = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ExecReplyCut(
+          `the command ran, but its reply stopped after ${have} of ${n} bytes (nothing for ${EXEC_REPLY_RATE_WINDOW_MS} ms)`)), EXEC_REPLY_RATE_WINDOW_MS);
+      });
+      const chunk = await Promise.race([read(max), stall]);
+      waited += Date.now() - t0;
+      waitedFor += chunk?.length ?? 0;
+      const due = (EXEC_REPLY_MIN_BYTES_PER_S * waited) / 1000;
+      if (waited >= EXEC_REPLY_RATE_WINDOW_MS && waitedFor < due / 2) {
+        throw new ExecReplyCut(`the command ran, but its reply came at ${Math.round(waitedFor / (waited / 1000))} B/s after ${have} of ${n} bytes, below the floor`);
+      }
+      return chunk;
+    } finally { clearTimeout(timer); }
+  };
+  let sinceYield = 0;
   const take = async (): Promise<Uint8Array> => {
     let chunk: Uint8Array | null = pending;
     pending = EMPTY;
     while (!chunk?.length) {
-      chunk = await read(Math.min(LARGE_CHUNK_BYTES, n - have));
+      chunk = await boundedRead(Math.min(LARGE_CHUNK_BYTES, n - have));
       if (chunk === null) throw new ExecReplyCut(`the command ran, but its reply ended after ${have} of ${n} bytes`);
     }
     if (have + chunk.length > n) chunk = chunk.subarray(0, n - have); // bytes past the frame are never passed on
+    for (let o = 0; o < chunk.length; o += VALIDATE_SLICE_BYTES) {
+      const slice = chunk.subarray(o, Math.min(chunk.length, o + VALIDATE_SLICE_BYTES));
+      scan.push(slice);
+      scan.check();
+      sinceYield += slice.length;
+      if (sinceYield >= VALIDATE_SLICE_BYTES) { sinceYield = 0; await yieldToLoop(); }
+    }
     have += chunk.length;
-    scan.push(chunk);
-    scan.check();
     return chunk;
   };
   let first: Uint8Array | null;
-  try { first = await take(); } catch (e) { const err = asCut(e); end(err); throw err; }
+  try {
+    release = await acquireLargeStream(opts.org, opts.signal);
+    first = await take();
+  } catch (e) { const err = asCut(e); end(err); throw err; }
+  opts.started?.();
   const body = new ReadableStream<Uint8Array>({
     async pull(c) {
       if (settled) return;
       try {
         const chunk = first ?? await take();
         first = null;
+        if (settled) return;
         c.enqueue(chunk);
         if (have >= n) {
           const h = scan.finish();
@@ -369,14 +416,14 @@ export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 300
  * ExecReplyCut once the command has run (never to be sent again).
  */
 export async function execInvmLargeReply(
-  sandboxId: string, cmd: string[], timeoutMs: number, maxReplyBytes: number,
+  sandboxId: string, cmd: string[], timeoutMs: number, maxReplyBytes: number, org: string,
 ): Promise<ExecResult | StreamedExecReply> {
   const cap = Math.min(maxReplyBytes, EXEC_REPLY_CEILING_BYTES);
   if (cap <= MAX_RPC_REPLY_BYTES) return execInvm(sandboxId, cmd, timeoutMs);
   const end = beginExec(sandboxId);
   try {
     const r = await rpcJSON<ExecResult | StreamedExecReply>(
-      sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: cap }, timeoutMs + 2000, { maxBytes: cap });
+      sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: cap }, timeoutMs + 2000, { maxBytes: cap, org });
     if (!isStreamedExecReply(r) && r?.output_too_large === true) {
       const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
       throw new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
@@ -1710,7 +1757,7 @@ type Session = {
    * at or under it is parsed as readJSON does; a larger one, up to `maxBytes`, is
    * returned as a stream of 1 MiB reads that owns the session from then on.
    */
-  readFrameLarge<T>(maxBytes: number, admit: AdmitBytes): Promise<T | StreamedExecReply>;
+  readFrameLarge<T>(maxBytes: number, admit: AdmitBytes, large: { org: string; deadlineAt: number }): Promise<T | StreamedExecReply>;
   /** Settles (never rejects) with the terminal error once the socket has closed. */
   closed: Promise<Error>;
   /** Drop the session deadline; a streamed payload is paced by its consumer instead. */
@@ -1930,6 +1977,20 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     tryFulfill();
   });
 
+  /** Up to `max` bytes: what has arrived (at least one), never waiting for all of them. */
+  const readUpTo = async (max: number): Promise<Uint8Array> => {
+    if (total === 0) {
+      const first = await readBytes(1);
+      const more = Math.min(max - 1, total);
+      if (more <= 0) return first;
+      const rest = await readBytes(more);
+      const out = new Uint8Array(1 + rest.length);
+      out.set(first, 0); out.set(rest, 1);
+      return out;
+    }
+    return readBytes(Math.min(max, total));
+  };
+
   const readJSON = async <T>(maxBytes = MAX_RPC_REPLY_BYTES, admit?: AdmitBytes): Promise<T> => {
     const hdr = await readBytes(4);
     const dv = new DataView(hdr.buffer, hdr.byteOffset, 4);
@@ -1943,7 +2004,7 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     } finally { release?.(); }
   };
 
-  const readFrameLarge = async <T>(maxBytes: number, admit: AdmitBytes): Promise<T | StreamedExecReply> => {
+  const readFrameLarge = async <T>(maxBytes: number, admit: AdmitBytes, large: { org: string; deadlineAt: number }): Promise<T | StreamedExecReply> => {
     const hdr = await readBytes(4);
     const n = new DataView(hdr.buffer, hdr.byteOffset, 4).getUint32(0, false);
     if (n > maxBytes) throw new RpcReplyTooLarge(`oversized JSON ${n} > ${maxBytes}`, n, maxBytes);
@@ -1957,9 +2018,14 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
         throw new ExecReplyCut(`the command ran, but its reply was cut off (${(e as Error)?.message ?? e})`);
       } finally { release?.(); }
     }
-    // Paced by the client from here (a minimum read rate, api/execLargeReply.ts), not the RPC deadline.
-    clearTimeout(timer);
-    return frameStream(n, (max) => readBytes(max), () => { try { activeSock.destroy(); } catch {} }, EMPTY);
+    // Bounded by the RPC's deadline until its first chunk is in, and paced by
+    // the client after (a minimum read rate, api/execLargeReply.ts). Each read
+    // takes what has arrived, never waiting for a full chunk.
+    return frameStream(n, (max) => readUpTo(max), () => { try { activeSock.destroy(); } catch {} }, EMPTY, {
+      org: large.org,
+      signal: AbortSignal.timeout(Math.max(1, large.deadlineAt - Date.now())),
+      started: () => clearTimeout(timer),
+    });
   };
 
   // Session deadline (absolute, from connect). A streamed read clears it once
@@ -2184,7 +2250,8 @@ export async function readRpcReplyLarge<T>(
   const n = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, false);
   if (n > large.maxBytes) { cancel(); throw new RpcReplyTooLarge(`oversized proxy reply frame ${n} > ${large.maxBytes}`, n, large.maxBytes); }
   if (n > MAX_RPC_REPLY_BYTES) {
-    return frameStream(n, async () => { const { value, done } = await reader.read(); return done ? null : value; }, cancel, head.subarray(4));
+    return frameStream(n, async () => { const { value, done } = await reader.read(); return done ? null : value; }, cancel, head.subarray(4),
+      { org: large.org, signal: opts.signal });
   }
   let release: (() => void) | undefined;
   try { release = n > RPC_REPLY_FREE_BYTES ? await admit(n) : undefined; }
@@ -2268,7 +2335,7 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
         // never a transport failure to send again (that ran it twice).
         try { return await readRpcReplyLarge<T>(r, large, { signal: ctl.signal }) as T; }
         catch (e) {
-          if (e instanceof RpcReplyTooLarge || e instanceof ExecReplyInvalid || e instanceof ExecReplyCut) throw e;
+          if (e instanceof RpcReplyTooLarge || e instanceof ExecReplyInvalid || e instanceof ExecReplyCut || e instanceof ExecReplyBudgetExhausted) throw e;
           throw new ExecReplyCut(`the command ran, but its reply was cut off (${(e as Error)?.message ?? e})`);
         }
       }
@@ -2442,12 +2509,14 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
 
 async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
   if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs, large);
+  const deadlineAt = Date.now() + timeoutMs;
   const sess = await openSession(sandboxId, timeoutMs);
   let handedOff = false;
   try {
     await sess.send(jsonHeader(body));
     if (large) {
-      const out = await sess.readFrameLarge<T>(large.maxBytes, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)));
+      const out = await sess.readFrameLarge<T>(large.maxBytes, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)),
+        { org: large.org, deadlineAt });
       // A streamed reply owns the session now; it closes it when it ends.
       handedOff = isStreamedExecReply(out);
       return out as T;

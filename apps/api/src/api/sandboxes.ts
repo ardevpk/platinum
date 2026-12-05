@@ -102,7 +102,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes } from '../config';
-import { admitBeforeRun, ExecReplyBudgetExhausted } from '../execReplyBudget';
+import { ExecReplyBudgetExhausted } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
@@ -1246,9 +1246,20 @@ function execReplyBudgetBody(e: ExecReplyBudgetExhausted, extra: Record<string, 
  */
 function largeExecResponse(c: any, reply: StreamedExecReply, extra: Record<string, unknown>): Response {
   const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
-  const body = largeReplyBody(reply, extra, (failed) => restoreIdle(failed));
+  // Registered with the drain (streamHolds.ts), as a streamed call is: a deploy
+  // waits for it, bounded, and cuts it if it is still going.
+  let releaseHold = () => {};
+  const body = largeReplyBody(reply, extra, (failed) => { releaseHold(); restoreIdle(failed); }, undefined,
+    (cut) => { releaseHold = holdStream(() => cut(new Error('the control plane restarted while the exec reply was being sent'))); });
   return c.body(body, 200, { 'content-type': 'application/json' });
 }
+
+/**
+ * The status of an exec answer whose command ran but whose reply did not make
+ * it (cut off, not a valid reply, or no stream slot before the deadline): 500,
+ * never 502/503, whose bodies the edge replaces with its own page.
+ */
+const EXEC_REPLY_CUT_STATUS = 500;
 
 // ── managed processes: request bodies ───────────────────────────────────────
 //
@@ -7989,10 +8000,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const run: ExecRun = { sbx, auth, id, cmd: cmdToRun, requestedMs: body.timeout_ms };
     // An org with execOutputMaxMiB may get up to that much back
     // (orgExecOutputMaxBytes); every other org gets 16 MiB and none of this
-    // runs. Whether it may start is decided (admitReply) last, just before the
-    // command runs and before a streamed call's 200: a 503 there ran nothing.
+    // runs. Nothing is refused before the command runs: a reply that turns out
+    // large takes a stream slot when it starts (execReplyBudget.ts).
     const maxReplyBytes = orgExecOutputMaxBytes(sbx.orgId);
-    if (maxReplyBytes > MAX_RPC_REPLY_BYTES && sbx.internalIp) run.maxReplyBytes = maxReplyBytes;
+    if (maxReplyBytes > MAX_RPC_REPLY_BYTES && sbx.internalIp) { run.maxReplyBytes = maxReplyBytes; run.org = sbx.orgId; }
     // A command asked to outlast the edge's budget streams when the caller's
     // org has long commands on (off by default): 200 now, keepalive whitespace,
     // then the same JSON body (STREAMED_EXEC_MAX_MS, streamExec). Everything up
@@ -8013,12 +8024,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // so a refusal is the same 429 those calls answer.
       const hold = await holdOr429(c, sbx.id, 'exec_stream', auth, STREAMED_EXEC_BUDGET_MS + SANDBOX_HOLD_STREAM_GRACE_MS);
       if (hold instanceof Response) return hold;
-      const refused = admitReply(c, run);
-      if (refused) { hold(); return refused; }
       return streamExec(c, run, hold);
     }
-    const refused = admitReply(c, run);
-    if (refused) return refused;
     const outcome = await runExecUnderBudget(c, run, budget);
     if (outcome.stream) return largeExecResponse(c, outcome.stream.reply, outcome.stream.extra);
     if (outcome.retryAfterS !== undefined) c.header('retry-after', String(outcome.retryAfterS));
@@ -13203,7 +13210,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
  * the body alone (streamedExecOutcome).
  */
 type ExecOutcome = {
-  status: 200 | 404 | 409 | 413 | 502 | 503 | 504; body: Record<string, unknown>;
+  status: 200 | 404 | 409 | 413 | 500 | 502 | 503 | 504; body: Record<string, unknown>;
   /**
    * A reply over 16 MiB (run.maxReplyBytes), passed through as it arrives:
    * each path writes it spliced into its answer with `extra`
@@ -13223,18 +13230,11 @@ type ExecRun = {
   requestedMs: number;
   /** Set only for an org allowed a reply over 16 MiB (orgExecOutputMaxBytes); absent, the run is what it always was. */
   maxReplyBytes?: number;
+  /** That org: its large replies' fair share of stream slots. */
+  org?: string;
 };
 
-/**
- * Decide whether a large-reply run may start (execReplyBudget.ts
- * admitBeforeRun): null when it may, or the 503 to answer with, while this
- * process streams the most large replies it may. Nothing is reserved.
- */
-function admitReply(c: any, run: ExecRun): Response | null {
-  if (run.maxReplyBytes === undefined) return null;
-  const refused = admitBeforeRun();
-  return refused ? execReplyBudgetAnswer(c, refused, {}) : null;
-}
+
 
 /**
  * What only a streamed call changes in the shared routine; the synchronous path
@@ -13284,7 +13284,7 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
     const large = run.maxReplyBytes !== undefined && run.maxReplyBytes > MAX_RPC_REPLY_BYTES;
     try {
       if (large) {
-        const r = await execInvmLargeReply(sbx.id, cmd, timeoutMs, run.maxReplyBytes!);
+        const r = await execInvmLargeReply(sbx.id, cmd, timeoutMs, run.maxReplyBytes!, run.org ?? '');
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
         if (isStreamedExecReply(r)) return { status: 200, body: {}, stream: { reply: r, extra: clampEcho(clamped, timeoutMs) } };
         return { status: 200, body: { result: r, error: r.ok ? undefined : r.error, ...clampEcho(clamped, timeoutMs) } };
@@ -13296,12 +13296,15 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
       // A large-reply budget (here or on the host) refused it: a 503 that says
       // whether the command ran. Never the queue below.
       if (e instanceof ExecReplyBudgetExhausted) {
-        return { status: 503, body: execReplyBudgetBody(e, clampEcho(clamped, timeoutMs)), retryAfterS: e.retryAfterS };
+        // Not run (an older host's refusal): 503, retry. Run (no stream slot in time): 500, never retry blindly.
+        return e.ran
+          ? { status: EXEC_REPLY_CUT_STATUS, body: execReplyBudgetBody(e, clampEcho(clamped, timeoutMs)) }
+          : { status: 503, body: execReplyBudgetBody(e, clampEcho(clamped, timeoutMs)), retryAfterS: e.retryAfterS };
       }
       // The guest answered and its reply was cut off on the way: the command
       // ran. Never re-queued (it would run twice).
       if (e instanceof ExecReplyCut) {
-        return { status: 502, body: {
+        return { status: EXEC_REPLY_CUT_STATUS, body: {
           error: `${e.message}. Sending the call again runs the command again.`,
           code: e.code,
           ...clampEcho(clamped, timeoutMs),
@@ -13310,7 +13313,7 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
       // The guest answered, with something that is not an exec reply (an org's
       // own guest can send anything): refused unparsed, never re-queued.
       if (e instanceof ExecReplyInvalid) {
-        return { status: 502, body: {
+        return { status: EXEC_REPLY_CUT_STATUS, body: {
           error: `the command ran, but ${e.message}; it was not returned. Sending the call again runs the command again.`,
           code: e.code,
           ...clampEcho(clamped, timeoutMs),

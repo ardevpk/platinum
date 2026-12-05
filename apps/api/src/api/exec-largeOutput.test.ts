@@ -34,10 +34,12 @@ writeFileSync(join(caDir, 'host.crt'), hostA_CERT);
 process.env.PT_VSOCK_PROXY_PORT = String(port);
 process.env.PT_VSOCK_PROXY_URL = `https://127.0.0.1:${port}`;
 process.env.PT_VSOCK_PROXY_CA = join(caDir, 'host.crt');
-// At most 20 large replies streaming at once (64 by default), and a client cut
-// after reading under its floor for 300 ms (30 s by default).
+// At most 20 large replies streaming at once (24 by default), and a client or
+// a source cut after a 1 s window under its floor (30 s by default). Not
+// shorter: 30 streams beside this process's own TLS host starve one now and
+// then for a few hundred ms.
 process.env.PT_EXEC_LARGE_STREAMS_MAX = '20';
-process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS = '300';
+process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS = '1000';
 process.env.PT_EXEC_STREAM_KEEPALIVE_MS = '40'; // the streamed path's keepalive, shortened
 
 let selectQueue: any[][] = [];
@@ -341,35 +343,52 @@ test('mixed versions: a host that predates the header holds the reply to 16 MiB 
   expect((await drain(ok)).error).toBeNull();
 });
 
-// ── the bound on large streams: before the run, never after ────────────────
-test('while this process streams the most large replies it may, an opted-in call is a 503 before it runs', async () => {
-  setOrgMiB(192);
-  const held = Array.from({ length: 20 }, () => replyBudget.beginLargeStream());
-  guestReply = () => json({ ok: true, stdout: 'ran\n', exit_code: 0 });
-  const { res, body } = await exec('echo ran');
-  expect(res.status).toBe(503);
-  expect(res.headers.get('retry-after')).toBe('1');
-  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: true, command_ran: false, budget_where: 'control_plane', max_streams: 20 });
-  expect(body.error).toContain('not run');
-  expect(seen).toHaveLength(0);
-  // Every other org is not counted and not refused.
-  setOrgMiB(undefined);
-  expect((await exec('echo ran')).res.status).toBe(200);
-  setOrgMiB(192);
-  held[0]();
-  expect((await exec('echo ran')).res.status).toBe(200);
-  for (const r of held) r();
-});
+// ── stream slots: taken when a large reply starts, never before ───────────
+/** Hold every slot for another org (the bound is 20 here). */
+const saturate = () => Promise.all(Array.from({ length: 20 }, () => replyBudget.acquireLargeStream('o_other')));
 
-test("the host's bound refuses before the guest runs: the same 503, from the host", async () => {
+test('past the bound, large replies wait for a slot and then pass whole; the bound is never passed', async () => {
+  setOrgMiB(192);
+  guestReply = () => CHECKED_64;
+  const results = await Promise.all(Array.from({ length: 30 }, async () => {
+    const res = await request('base64 < /tmp/f');
+    return { status: res.status, ...(res.status === 200 ? await drain(res) : { n: 0, sha: '', error: await res.text() }) };
+  }));
+  expect(results.map((r) => r.status)).toEqual(Array(30).fill(200));
+  expect(results.filter((r) => r.error !== null || r.sha !== SHA_64)).toHaveLength(0);
+  const st = replyBudget.execReplyBudgetStats();
+  expect(st.peakActive).toBeLessThanOrEqual(20);
+  expect(st.waited).toBeGreaterThan(0);
+  expect(st.activeStreams).toBe(0);
+}, 120000);
+
+test('a large reply with no slot before its call\'s deadline is a 500 saying the command ran; small calls still run', async () => {
+  setOrgMiB(192);
+  const held = await saturate();
+  guestReply = (cmd) => (cmd.startsWith('base64') ? CHECKED_64 : json({ ok: true, stdout: 'v22\n', exit_code: 0 }));
+  // Nothing is refused before running: the org's small calls pass while every slot is held.
+  const small = await Promise.all(Array.from({ length: 100 }, () => exec('node -v', 30000, ORG, SBX_BURST)));
+  expect(small.map((s) => s.res.status)).toEqual(Array(100).fill(200));
+  const t0 = Date.now();
+  const { res, body } = await exec('base64 < /tmp/f', 1000); // the call's deadline: 1 s + 2 s
+  expect(res.status).toBe(500);
+  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: false, command_ran: true });
+  expect(body.error).toContain('the command ran');
+  expect(Date.now() - t0).toBeLessThan(6000);
+  expect(enqueued).toBe(0);
+  expect(await until(() => abandoned.length === 1)).toBe(true); // the host stopped sending it
+  for (const r of held) r();
+}, 60000);
+
+test("a host with no slot before the call's deadline: the same 500, from the host", async () => {
   setOrgMiB(192);
   hostMode = (res) => {
     res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end('vsock-rpc: large reply streams full: 64 of 64 streaming; not run\n');
+    res.end('vsock-rpc: large reply streams full: waited 2000ms for a slot (64 of 64 streaming, 3 waiting); the command ran\n');
   };
   const { res, body } = await exec('echo x');
-  expect(res.status).toBe(503);
-  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: true, command_ran: false, budget_where: 'host' });
+  expect(res.status).toBe(500);
+  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: false, command_ran: true, budget_where: 'host' });
   expect(enqueued).toBe(0);
 });
 
@@ -377,17 +396,25 @@ test("the host's bound refuses before the guest runs: the same 503, from the hos
 const CHECKED_64 = stdoutReply(64 * MiB);
 const SHA_64 = answerSha(CHECKED_64);
 
+/** The longest the event loop was held while `f` ran: a 1 ms timer's worst lateness. */
+async function lagDuring<T>(f: () => Promise<T>): Promise<{ out: T; lagMs: number }> {
+  let worst = 0;
+  let last = performance.now();
+  const t = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last - 1); last = now; }, 1);
+  try { return { out: await f(), lagMs: worst }; } finally { clearInterval(t); }
+}
+
 for (const n of [8, 16]) {
   test(`${n} parallel 64 MiB reads from one org all pass whole, none refused`, async () => {
     setOrgMiB(192);
     guestReply = () => CHECKED_64;
     const t0 = performance.now();
-    const results = await Promise.all(Array.from({ length: n }, async () => {
+    const { out: results, lagMs } = await lagDuring(() => Promise.all(Array.from({ length: n }, async () => {
       const res = await request('base64 < /tmp/f');
       return { status: res.status, ...(res.status === 200 ? await drain(res) : { n: 0, sha: '', error: await res.text() }) };
-    }));
+    })));
     const ms = performance.now() - t0;
-    console.log(`[exec-large] ${n} parallel 64 MiB reads: ${ms.toFixed(0)} ms, peak streams ${replyBudget.execReplyBudgetStats().peakActive}`);
+    console.log(`[exec-large] ${n} parallel 64 MiB reads: ${ms.toFixed(0)} ms, peak streams ${replyBudget.execReplyBudgetStats().peakActive}, worst event-loop lag ${lagMs.toFixed(1)} ms`);
     expect(results.map((r) => r.status)).toEqual(Array(n).fill(200));
     expect(results.filter((r) => r.error !== null || r.sha !== SHA_64)).toHaveLength(0);
     expect(enqueued).toBe(0);
@@ -420,8 +447,8 @@ test('one org\'s stalled downloads do not hold up another org\'s large read', as
   expect((await drain(other)).sha).toBe(SHA_64);
   expect(performance.now() - t0).toBeLessThan(5000);
   // The stalled ones are cut by the read floor, and the host stops sending them.
-  expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0, 5000)).toBe(true);
-  expect(await until(() => abandoned.length === 2, 5000)).toBe(true);
+  expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0, 8000)).toBe(true);
+  expect(await until(() => abandoned.length === 2, 8000)).toBe(true);
 }, 30000);
 
 // ── a reply that is cut or turns invalid ──────────────────────────────────
@@ -443,11 +470,11 @@ const invalidAtStart: Array<[string, () => Uint8Array]> = [
   ['30 MiB of tiny members', () => tinyMembers(30 * MiB)],
 ];
 for (const [label, reply] of invalidAtStart) {
-  test(`a large reply with ${label} is a 502, never passed on`, async () => {
+  test(`a large reply with ${label} is a 500, never passed on`, async () => {
     setOrgMiB(192);
     guestReply = reply;
     const { res, body } = await exec('base64 < /tmp/f');
-    expect([res.status, body.code]).toEqual([502, 'exec_reply_invalid']);
+    expect([res.status, body.code]).toEqual([500, 'exec_reply_invalid']);
     expect(body.error).toContain('the command ran');
     expect(enqueued).toBe(0);
     expect(replyBudget.execReplyBudgetStats().activeStreams).toBe(0);
@@ -467,13 +494,13 @@ test('a large reply that turns invalid partway aborts the response: the client n
   expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0)).toBe(true);
 }, 30000);
 
-test('a large reply cut off by the host is never sent again: 502 before any byte, an aborted response after', async () => {
+test('a large reply cut off by the host is never sent again: 500 before any byte, an aborted response after', async () => {
   setOrgMiB(192);
   guestReply = () => CHECKED_64;
   // Cut before the reply's first chunk: the 200 has not gone out.
   cutAfter = 0;
   const early = await exec('base64 < /tmp/f');
-  expect([early.res.status, early.body.code]).toEqual([502, 'exec_reply_cut']);
+  expect([early.res.status, early.body.code]).toEqual([500, 'exec_reply_cut']);
   expect(early.body.error).toContain('Sending the call again runs the command again');
   // Cut 8 MiB in: the 200 is out, the response is aborted.
   cutAfter = 8 * MiB;
@@ -487,7 +514,7 @@ test('a large reply cut off by the host is never sent again: 502 before any byte
 }, 30000);
 
 // ── clients that stop reading ─────────────────────────────────────────────
-test('a client that stops reading a large reply is cut after the read-rate window, and the host stops sending', async () => {
+test('a client that stops reading a large reply is cut after the read-rate window (1 s here), and the host stops sending', async () => {
   setOrgMiB(192);
   guestReply = () => CHECKED_64;
   const res = await request('base64 < /tmp/f');
@@ -495,8 +522,8 @@ test('a client that stops reading a large reply is cut after the read-rate windo
   const r = res.body!.getReader();
   await r.read(); // one piece, then nothing
   expect(replyBudget.execReplyBudgetStats().activeStreams).toBe(1);
-  expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0, 3000)).toBe(true);
-  expect(await until(() => abandoned.length === 1, 3000)).toBe(true);
+  expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0, 6000)).toBe(true);
+  expect(await until(() => abandoned.length === 1, 6000)).toBe(true);
   await expect((async () => { for (;;) { const { done } = await r.read(); if (done) return 'done'; } })()).rejects.toThrow();
 }, 15000);
 
@@ -547,17 +574,18 @@ test('streamed: a large reply invalid from its start is exec_reply_invalid in th
   expect(body.result).toBeUndefined();
 });
 
-test('streamed: at the bound, a 503 before the 200, and nothing ran', async () => {
+test('streamed: with every slot held, the reply waits after the keepalives and passes once one frees', async () => {
   setStreamedOrg(192);
-  const held = Array.from({ length: 20 }, () => replyBudget.beginLargeStream());
-  const res = await execStreamed('sleep 100; echo x');
-  expect(res.status).toBe(503);
-  expect(res.headers.get('x-pt-exec-streamed')).toBeNull();
-  expect(res.headers.get('retry-after')).toBe('1');
-  expect(await res.json()).toMatchObject({ code: 'exec_output_budget_exhausted', command_ran: false });
-  expect(seen).toHaveLength(0);
+  const held = await saturate();
+  guestReply = () => CHECKED_64;
+  const res = await execStreamed('sleep 100; base64 < /tmp/f');
+  expect(res.status).toBe(200);
+  setTimeout(() => held[0](), 300);
+  const body = JSON.parse(await res.text());
+  expect(body.result.stdout.length).toBe(64 * MiB);
+  expect(replyBudget.execReplyBudgetStats().waited).toBe(1);
   for (const r of held) r();
-});
+}, 30000);
 
 test('streamed: over the org\'s cap is output_too_large with that cap, in the 200 body', async () => {
   setStreamedOrg(20);
@@ -576,8 +604,8 @@ test('streamed: a client that stops reading the large reply is cut too, and the 
   const r = res.body!.getReader();
   // Read past the keepalive spaces into the reply, then stop.
   for (;;) { const { value } = await r.read(); if (value && value.some((b: number) => b !== 0x20)) break; }
-  expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0, 3000)).toBe(true);
-  expect(await until(() => abandoned.length === 1, 3000)).toBe(true);
+  expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0, 6000)).toBe(true);
+  expect(await until(() => abandoned.length === 1, 6000)).toBe(true);
   await expect((async () => { for (;;) { const { done } = await r.read(); if (done) return 'done'; } })()).rejects.toThrow();
 }, 15000);
 
@@ -601,6 +629,27 @@ test('streamed: the drain cuts a large reply that is still going out, so a deplo
     } catch (e) { cut = e; }
     expect(cut).not.toBeNull();
     expect(body).toBeLessThan(64 * MiB);
+    expect(streamHolds()).toBe(0);
+    expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0, 2000)).toBe(true);
+    expect(await until(() => abandoned.length === 1, 2000)).toBe(true);
+  } finally {
+    _resetStreamHoldsForTests();
+  }
+}, 15000);
+
+test('a synchronous large reply is a stream the drain waits for, and cuts when it asks', async () => {
+  setOrgMiB(192);
+  guestReply = () => CHECKED_64;
+  const res = await request('base64 < /tmp/f');
+  expect(res.status).toBe(200);
+  const r = res.body!.getReader();
+  await r.read();
+  try {
+    expect(streamHolds()).toBe(1);   // the drain sees it (it returned at once with this open before)
+    finishStreams();
+    let cut: unknown = null;
+    try { for (;;) { const { done } = await r.read(); if (done) break; } } catch (e) { cut = e; }
+    expect(cut).not.toBeNull();
     expect(streamHolds()).toBe(0);
     expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0, 2000)).toBe(true);
     expect(await until(() => abandoned.length === 1, 2000)).toBe(true);

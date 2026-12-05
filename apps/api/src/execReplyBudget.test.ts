@@ -1,38 +1,56 @@
-// The bound on large replies streaming through one control-plane process
-// (execReplyBudget.ts): decided before a command runs, never after; nothing is
-// reserved, so any number of calls may run while it is not full; every stream
-// counts once and goes back once, however it ends.
+// Stream slots for large exec replies (execReplyBudget.ts): taken atomically
+// when a large reply starts, never before a command runs; past the bound a
+// reply waits in line until its call's deadline; while another org waits, an
+// org holds at most its share (a quarter), and alone it may use them all.
 import { beforeEach, expect, test } from 'bun:test';
 
-process.env.PT_EXEC_LARGE_STREAMS_MAX = '3';
+process.env.PT_EXEC_LARGE_STREAMS_MAX = '8'; // share: 2
 const b = await import('./execReplyBudget');
 
 beforeEach(() => b.__resetExecReplyBudgetForTest());
 
-test('nothing is reserved before the run: 100 calls go ahead while fewer than the most are streaming', () => {
-  const s1 = b.beginLargeStream();
-  const s2 = b.beginLargeStream();
-  const calls = Array.from({ length: 100 }, () => b.admitBeforeRun());
-  expect(calls.filter((c) => c !== null)).toHaveLength(0);
-  expect(b.execReplyBudgetStats()).toMatchObject({ activeStreams: 2, maxStreams: 3 });
-  s1(); s2();
+const settled = <T>(p: Promise<T>, ms = 30) =>
+  Promise.race([p.then(() => 'granted', () => 'refused'), Bun.sleep(ms).then(() => 'waiting')]);
+
+test('many replies starting at once never pass the bound; the rest wait in line and start as slots free', async () => {
+  const all = Array.from({ length: 20 }, () => b.acquireLargeStream('A'));
+  const states = await Promise.all(all.map((p) => settled(p)));
+  expect(states.filter((s) => s === 'granted')).toHaveLength(8);
+  expect(states.filter((s) => s === 'waiting')).toHaveLength(12);
+  expect(b.execReplyBudgetStats()).toMatchObject({ activeStreams: 8, peakActive: 8, waiting: 12 });
+  // Release them as they come: every one is granted, never more than 8 at once.
+  for (const p of all) (await p)();
+  expect(b.execReplyBudgetStats()).toMatchObject({ activeStreams: 0, peakActive: 8, waiting: 0, started: 20 });
 });
 
-test('at the most streaming, a call is refused before it runs, naming the bound; it runs once one ends', () => {
-  const streams = [b.beginLargeStream(), b.beginLargeStream(), b.beginLargeStream()];
-  const refused = b.admitBeforeRun();
-  expect(refused).toBeInstanceOf(b.ExecReplyBudgetExhausted);
-  expect(refused!.ran).toBe(false);
-  expect(refused!.message).toContain('streaming 3 exec replies over 16 MiB');
-  expect(refused!.message).toContain('not run');
-  streams[0]();
-  expect(b.admitBeforeRun()).toBeNull();
-  streams[1](); streams[2]();
+test('one org alone may use every slot; while another org waits, it gets no more than its share', async () => {
+  const a = await Promise.all(Array.from({ length: 8 }, () => b.acquireLargeStream('A')));
+  const aMore = b.acquireLargeStream('A');      // A waits first...
+  const bWaits = b.acquireLargeStream('B');     // ...then B
+  expect(await settled(aMore)).toBe('waiting');
+  a[0]();                                       // a slot frees: B's, not A's (A holds 7, past its share 2)
+  expect(await settled(bWaits)).toBe('granted');
+  expect(await settled(aMore)).toBe('waiting');
+  expect(b.execReplyOrgStreams('B')).toBe(1);
+  // While B has nothing more waiting, A may take slots again.
+  a[1]();
+  expect(await settled(aMore)).toBe('granted');
+  for (const r of a) r();
+  (await bWaits)();
+  (await aMore)();
+  expect(b.execReplyBudgetStats().activeStreams).toBe(0);
 });
 
-test('a reply that turns out large past the bound still streams (never refused after the run); each release counts once', () => {
-  const streams = [b.beginLargeStream(), b.beginLargeStream(), b.beginLargeStream(), b.beginLargeStream()];
-  expect(b.execReplyBudgetStats()).toMatchObject({ activeStreams: 4, peakActive: 4, started: 4 });
-  for (const s of streams) { s(); s(); }
+test('a reply that finds no slot before its call\'s deadline is refused, saying the command ran', async () => {
+  const held = await Promise.all(Array.from({ length: 8 }, () => b.acquireLargeStream('A')));
+  const ctl = new AbortController();
+  const late = b.acquireLargeStream('B', ctl.signal);
+  ctl.abort();
+  const e = await late.then(() => null, (err) => err);
+  expect(e).toBeInstanceOf(b.ExecReplyBudgetExhausted);
+  expect(e.ran).toBe(true);
+  expect(e.message).toContain('the command ran');
+  expect(b.execReplyBudgetStats()).toMatchObject({ waiting: 0, timedOut: 1 });
+  for (const r of held) { r(); r(); }
   expect(b.execReplyBudgetStats().activeStreams).toBe(0);
 });

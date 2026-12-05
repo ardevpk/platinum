@@ -24,13 +24,13 @@ const host = Bun.spawn([process.execPath, join(import.meta.dir, 'execLargeHost.f
 });
 // Its port, and the sha256 and length of the answer for its frame: this
 // process never builds the frame (its freed pages would hide the measure).
-const [port, wantSha, frameBytes] = await (async () => {
+const [port, wantSha, frameBytes, sha64] = await (async () => {
   const reader = host.stdout.getReader();
   let text = '';
   while (!text.includes('\n')) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); }
   reader.releaseLock();
-  const [p, sha, n] = text.trim().split(' ');
-  return [Number(p), sha, Number(n)] as const;
+  const [p, sha, n, s64] = text.trim().split(' ');
+  return [Number(p), sha, Number(n), s64] as const;
 })();
 afterAll(() => { host.kill(); rmSync(dir, { recursive: true, force: true }); });
 
@@ -72,6 +72,34 @@ app.route('/', sandboxesRoute);
 __setConfigValueForTest('limits.org_overrides', { [ORG]: { execOutputMaxMiB: 256 } });
 
 const canMeasure = (() => { try { writeFileSync('/proc/self/clear_refs', '5'); return true; } catch { return false; } })();
+const status = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(readFileSync('/proc/self/status', 'utf8'))![1]) * 1024;
+const { MIN_BUN_VERSION } = await import('../bunRuntime');
+const onCpRuntime = Bun.semver.satisfies(Bun.version, `>=${MIN_BUN_VERSION}`);
+
+/** Peak RSS growth, and the event loop's worst lateness (a 1 ms timer), while `f` runs. */
+async function measure<T>(f: () => Promise<T>): Promise<{ out: T; peakMiB: number; lagMs: number; ms: number }> {
+  Bun.gc(true);
+  const base = canMeasure ? status('VmRSS') : 0;
+  if (canMeasure) writeFileSync('/proc/self/clear_refs', '5');
+  let worst = 0;
+  let last = performance.now();
+  const t = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last - 1); last = now; }, 1);
+  const t0 = performance.now();
+  try {
+    const out = await f();
+    return { out, peakMiB: canMeasure ? (status('VmHWM') - base) / MiB : 0, lagMs: worst, ms: performance.now() - t0 };
+  } finally { clearInterval(t); }
+}
+const read64 = async (pauseMs: number) => {
+  const res = await app.request('/sbx_big/exec', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ cmd: ['sh', '-c', '[ -f /tmp/f64 ] || exit 2; base64 < /tmp/f64'], timeout_ms: 60000 }),
+  });
+  const h = new Bun.CryptoHasher('sha256');
+  if (res.status !== 200) return { status: res.status, sha: '' };
+  for await (const c of res.body as any) { h.update(c); if (pauseMs) await Bun.sleep(pauseMs); }
+  return { status: res.status, sha: h.digest('hex') };
+};
 
 test('the largest read measured costs the control plane tens of MiB, not its size', async () => {
   const status = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(readFileSync('/proc/self/status', 'utf8'))![1]) * 1024;
@@ -98,3 +126,26 @@ test('the largest read measured costs the control plane tens of MiB, not its siz
   const { MIN_BUN_VERSION } = await import('../bunRuntime');
   if (canMeasure && Bun.semver.satisfies(Bun.version, `>=${MIN_BUN_VERSION}`)) expect(peak).toBeLessThan(64 * MiB);
 }, 60000);
+
+test('16 parallel 64 MiB reads: tens of MiB, the event loop never held long', async () => {
+  replyBudget.__resetExecReplyBudgetForTest();
+  const m = await measure(() => Promise.all(Array.from({ length: 16 }, () => read64(0))));
+  const st = replyBudget.execReplyBudgetStats();
+  console.log(`[exec-large] 16 x 64 MiB: ${m.ms.toFixed(0)} ms, peak RSS +${m.peakMiB.toFixed(0)} MiB, peak streams ${st.peakActive} of ${st.maxStreams}, worst event-loop lag ${m.lagMs.toFixed(1)} ms`);
+  expect(m.out.every((r) => r.status === 200 && r.sha === sha64)).toBe(true);
+  expect(st.peakActive).toBeLessThanOrEqual(st.maxStreams);
+  if (canMeasure && onCpRuntime) expect(m.peakMiB).toBeLessThan(160);
+}, 120000);
+
+test('64 slow 64 MiB reads at once: never more streams than the bound, the rest wait and pass', async () => {
+  replyBudget.__resetExecReplyBudgetForTest();
+  // ~2 MiB/s each (a 64 KiB piece every 30 ms): well above the floor, slow enough to fill every slot.
+  const m = await measure(() => Promise.all(Array.from({ length: 64 }, () => read64(30))));
+  const st = replyBudget.execReplyBudgetStats();
+  console.log(`[exec-large] 64 x 64 MiB slow: ${m.ms.toFixed(0)} ms, peak RSS +${m.peakMiB.toFixed(0)} MiB, peak streams ${st.peakActive} of ${st.maxStreams}, waited ${st.waited}, worst event-loop lag ${m.lagMs.toFixed(1)} ms`);
+  expect(m.out.map((r) => r.status)).toEqual(Array(64).fill(200));
+  expect(m.out.every((r) => r.sha === sha64)).toBe(true);
+  expect(st.peakActive).toBe(st.maxStreams);
+  expect(st.waited).toBeGreaterThan(0);
+  if (canMeasure && onCpRuntime) expect(m.peakMiB).toBeLessThan(320);
+}, 240000);
