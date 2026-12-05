@@ -1,0 +1,109 @@
+File: pt-sharedfs-fdb
+Build ID: a74ec3df50203ce339553eb4cc503c6db1dbcf4b
+Type: cpu
+Time: 2026-12-05 22:00:56 UTC
+Duration: 20s, Total samples = 1.44s ( 7.20%)
+Showing nodes accounting for 1.44s, 100% of 1.44s total
+Showing top 45 nodes out of 304
+      flat  flat%   sum%        cum   cum%
+     0.28s 19.44% 19.44%      0.28s 19.44%  crypto/internal/fips140/sha256.blockSHANI
+     0.19s 13.19% 32.64%      0.19s 13.19%  internal/runtime/syscall/linux.Syscall6
+     0.15s 10.42% 43.06%      0.18s 12.50%  runtime.cgocall
+     0.14s  9.72% 52.78%      0.14s  9.72%  [libc.so.6]
+     0.11s  7.64% 60.42%      0.11s  7.64%  [libfdb_c.so-2mdEw6]
+     0.10s  6.94% 67.36%      0.10s  6.94%  [libfdb_c.so-8LfPg3]
+     0.08s  5.56% 72.92%      0.08s  5.56%  github.com/kortix-ai/platinum/hosts/volfmt.gearScan
+     0.05s  3.47% 76.39%      0.05s  3.47%  [libfdb_c.so-CzPJVg]
+     0.04s  2.78% 79.17%      0.04s  2.78%  runtime.futex
+     0.02s  1.39% 80.56%      0.02s  1.39%  crypto/internal/fips140/hmac.New[go.shape.interface { BlockSize int; Reset; Size int; Sum []uint8; Write  }]
+     0.02s  1.39% 81.94%      0.05s  3.47%  net/http.(*transferWriter).doBodyCopy
+     0.01s  0.69% 82.64%      0.01s  0.69%  [[vdso]]
+     0.01s  0.69% 83.33%      0.01s  0.69%  encoding/json.stateBeginValue
+     0.01s  0.69% 84.03%      0.01s  0.69%  fmt.(*buffer).writeString
+     0.01s  0.69% 84.72%      0.01s  0.69%  github.com/klauspost/compress/huff0.(*Scratch).huffSort
+     0.01s  0.69% 85.42%      0.01s  0.69%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*S3).putObjectH
+     0.01s  0.69% 86.11%      0.03s  2.08%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*fdbTx).Get
+     0.01s  0.69% 86.81%      0.01s  0.69%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.cat
+     0.01s  0.69% 87.50%      0.02s  1.39%  internal/poll.(*FD).Read
+     0.01s  0.69% 88.19%      0.01s  0.69%  internal/runtime/maps.ctrlGroup.matchH2
+     0.01s  0.69% 88.89%      0.01s  0.69%  io.nopCloserWriterTo.WriteTo
+     0.01s  0.69% 89.58%      0.01s  0.69%  net/http.(*chunkWriter).writeHeader
+     0.01s  0.69% 90.28%      0.01s  0.69%  net/http.(*persistConn).readLoop.func2
+     0.01s  0.69% 90.97%      0.01s  0.69%  runtime.(*mspan).specialFindSplicePoint (inline)
+     0.01s  0.69% 91.67%      0.01s  0.69%  runtime.(*timers).run
+     0.01s  0.69% 92.36%      0.01s  0.69%  runtime.exitsyscall
+     0.01s  0.69% 93.06%      0.01s  0.69%  runtime.getcallerfp
+     0.01s  0.69% 93.75%      0.01s  0.69%  runtime.makeSpanClass
+     0.01s  0.69% 94.44%      0.01s  0.69%  runtime.mapassign_faststr
+     0.01s  0.69% 95.14%      0.01s  0.69%  runtime.memclrNoHeapPointers
+     0.01s  0.69% 95.83%      0.01s  0.69%  runtime.nanotime (inline)
+     0.01s  0.69% 96.53%      0.01s  0.69%  runtime.rand
+     0.01s  0.69% 97.22%      0.01s  0.69%  runtime.releasem
+     0.01s  0.69% 97.92%      0.02s  1.39%  runtime.selectgo
+     0.01s  0.69% 98.61%      0.01s  0.69%  runtime.spanOf
+     0.01s  0.69% 99.31%      0.01s  0.69%  runtime.typedmemmove
+     0.01s  0.69%   100%      0.01s  0.69%  runtime.write1
+         0     0%   100%      0.01s  0.69%  _cgoexp_bf9758ec6036_unlockMutex
+         0     0%   100%      0.02s  1.39%  bufio.(*Reader).Peek
+         0     0%   100%      0.02s  1.39%  bufio.(*Reader).fill
+         0     0%   100%      0.02s  1.39%  bufio.(*Writer).Flush
+         0     0%   100%      0.02s  1.39%  bufio.(*Writer).ReadFrom
+         0     0%   100%      0.01s  0.69%  context.WithDeadline
+         0     0%   100%      0.01s  0.69%  context.WithDeadlineCause
+         0     0%   100%      0.02s  1.39%  crypto/hmac.New
+
+
+=== cumulative
+File: pt-sharedfs-fdb
+Build ID: a74ec3df50203ce339553eb4cc503c6db1dbcf4b
+Type: cpu
+Time: 2026-12-05 22:00:56 UTC
+Duration: 20s, Total samples = 1440ms ( 7.20%)
+Showing nodes accounting for 1100ms, 76.39% of 1440ms total
+Showing top 45 nodes out of 304
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      410ms 28.47%  runtime._ExternalCode
+         0     0%     0%      280ms 19.44%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0%     0%      280ms 19.44%  crypto/internal/fips140/sha256.block
+     280ms 19.44% 19.44%      280ms 19.44%  crypto/internal/fips140/sha256.blockSHANI
+         0     0% 19.44%      250ms 17.36%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).packChunks.func1
+         0     0% 19.44%      250ms 17.36%  net/http.(*conn).serve
+         0     0% 19.44%      240ms 16.67%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*Server).httpHandler.func1
+         0     0% 19.44%      240ms 16.67%  net/http.(*ServeMux).ServeHTTP
+         0     0% 19.44%      240ms 16.67%  net/http.HandlerFunc.ServeHTTP
+         0     0% 19.44%      240ms 16.67%  net/http.serverHandler.ServeHTTP
+     190ms 13.19% 32.64%      190ms 13.19%  internal/runtime/syscall/linux.Syscall6
+     150ms 10.42% 43.06%      180ms 12.50%  runtime.cgocall
+         0     0% 43.06%      170ms 11.81%  crypto/sha256.Sum256
+         0     0% 43.06%      170ms 11.81%  github.com/kortix-ai/platinum/hosts/volfmt.Sum (inline)
+         0     0% 43.06%      170ms 11.81%  syscall.RawSyscall6
+     140ms  9.72% 52.78%      140ms  9.72%  [libc.so.6]
+         0     0% 52.78%      140ms  9.72%  syscall.Syscall
+         0     0% 52.78%      120ms  8.33%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).putReplicatedF
+     110ms  7.64% 60.42%      110ms  7.64%  [libfdb_c.so-2mdEw6]
+         0     0% 60.42%      110ms  7.64%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).putLocalF
+         0     0% 60.42%      110ms  7.64%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.acceptChunk
+         0     0% 60.42%      110ms  7.64%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.verifyState
+     100ms  6.94% 67.36%      100ms  6.94%  [libfdb_c.so-8LfPg3]
+         0     0% 67.36%      100ms  6.94%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*Volume).groupRunner
+         0     0% 67.36%      100ms  6.94%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*Volume).runGroup
+         0     0% 67.36%      100ms  6.94%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*fdbKV).Update
+         0     0% 67.36%      100ms  6.94%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*fdbKV).update
+         0     0% 67.36%       90ms  6.25%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*fdbKV).update.func1
+         0     0% 67.36%       80ms  5.56%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*Volume).groupTxn
+         0     0% 67.36%       80ms  5.56%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*Volume).runGroup.func2
+         0     0% 67.36%       80ms  5.56%  github.com/kortix-ai/platinum/hosts/volfmt.(*Chunker).Cut
+         0     0% 67.36%       80ms  5.56%  github.com/kortix-ai/platinum/hosts/volfmt.(*Chunker).Split
+      80ms  5.56% 72.92%       80ms  5.56%  github.com/kortix-ai/platinum/hosts/volfmt.gearScan
+         0     0% 72.92%       80ms  5.56%  internal/poll.ignoringEINTRIO (inline)
+         0     0% 72.92%       70ms  4.86%  github.com/apple/foundationdb/bindings/go/src/fdb._Cfunc_fdb_run_network
+         0     0% 72.92%       70ms  4.86%  github.com/apple/foundationdb/bindings/go/src/fdb.startNetwork.func1
+         0     0% 72.92%       70ms  4.86%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*tailer).run
+         0     0% 72.92%       70ms  4.86%  internal/poll.(*FD).Write
+         0     0% 72.92%       70ms  4.86%  net/http.(*Request).write
+         0     0% 72.92%       70ms  4.86%  net/http.(*persistConn).writeLoop
+         0     0% 72.92%       70ms  4.86%  syscall.Write (inline)
+         0     0% 72.92%       70ms  4.86%  syscall.write
+         0     0% 72.92%       60ms  4.17%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).batcher.func1
+         0     0% 72.92%       60ms  4.17%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).uploadBatch
+      50ms  3.47% 76.39%       50ms  3.47%  [libfdb_c.so-CzPJVg]

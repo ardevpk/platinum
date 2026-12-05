@@ -1,0 +1,322 @@
+{
+ "env": {
+  "client_version": {
+   "A": "git:de7a4fd7e307",
+   "B": "git:de7a4fd7e307"
+  },
+  "metad_version": "git:de7a4fd7e307+fdb7.3.81",
+  "metad_args": "METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster -listen 0.0.0.0:7700 -http 0.0.0.0:7701 -chunks /srv/sfsperf/metad/chunks -cache-max 100G -durability s3 -s3-endpoint http://127.0.0.1:9300 -s3-region us-east-1 -s3-bucket sfsperf -s3-prefix rig -allow 127.0.0.1/32,51.159.203.248/32,51.159.110.98/32,100.64.0.0/10",
+  "metad_listen_line": "2026/12/05 22:06:26.130791 metad listening ops=[::]:7700 http=[::]:7701 kv=fdb prefix=sfs store=fbd3f57a9a34bf2b576032125ac539ee chunks=/srv/sfsperf/metad/chunks fsync=true durability=s3 peer=\"\" allow=\"127.0.0.1/32,51.159.203.248/32,51.159.110.98/32,100.64.0.0/10\" access=\"off\"",
+  "fdb": {
+   "version": [
+    "7.3.81"
+   ],
+   "redundancy": "single",
+   "storage_engine": "ssd-redwood-1",
+   "processes": [
+    "stateless",
+    "storage",
+    "storage",
+    "transaction"
+   ],
+   "commit_latency_p50_s": 0.0006954670000000001,
+   "grv_latency_s": 0.000537157
+  },
+  "rtt_A_to_B": "rtt min/avg/max/mdev = 0.109/0.238/0.949/0.212 ms",
+  "mount_args_extra": "",
+  "ra_kb_knob": "0",
+  "nvme_write_cache": {
+   "A": "write through",
+   "B": "write through"
+  },
+  "disk_profile": "plp",
+  "client_config": {
+   "cto": "stream (default, client2/client.go defaults())",
+   "async_close": "off (mount -async-close not passed)",
+   "journal_sync": "1s (default)",
+   "cache_mb": "474",
+   "cache_dirs": "A: /var/platinum/data/sfsperf/client (XFS RAID0 NVMe); B: /srv/sfsperf/client (ext4 RAID1 NVMe)",
+   "fuse_init_line": "sfs2 2026/12/05 22:18:55.952264 fuse init: kernel 7.39 flags=0x1f73fffffb; max_write=1048576 max_background=64 exp=[wbehind]"
+  },
+  "host_A": [
+   "allen-metal",
+   "6.8.0-88-generic",
+   "6",
+   "Model name: AMD EPYC 4245P 6-Core Processor",
+   "30 GiB"
+  ],
+  "host_B": [
+   "em-trusting-jang",
+   "6.8.0-88-generic",
+   "6",
+   "Model name: AMD EPYC 4245P 6-Core Processor",
+   "30 GiB"
+  ],
+  "disks": {
+   "A": "client cache + localref: XFS on md RAID0 of 2x Samsung MZVLQ1T0 NVMe",
+   "B": "FDB data/log, MinIO, metad chunk cache: ext4 on md RAID1 of 2x Samsung MZVL21T0 NVMe"
+  }
+ },
+ "runs": [
+  {
+   "mount": {
+    "create_ms": 28.902990045025945,
+    "cold_ms": 16.431831987574697,
+    "warm_ms": 8.291795034892857
+   },
+   "seqwrite": {
+    "1x_mib_s": 744.6774426851011,
+    "1x_close_s": 3.9109960198402405e-05,
+    "1x_fsync_s": 1.0149056690279394,
+    "1x_write_s": 0.36019223905168474,
+    "4x_mib_s": 320.45076953744143,
+    "4x_close_s": 5.324999801814556e-05
+   },
+   "seqread": {
+    "cold_s3_mib_s": 381.41377683079423,
+    "cold_s3_first_byte_ms": 12.992463074624538,
+    "cold_mib_s": 396.93145917661195,
+    "cold_first_byte_ms": 15.614107018336654,
+    "warm_mib_s": 4347.128722787847,
+    "pagecache_mib_s": 15205.031996129388,
+    "B_write_1x_mib_s": 216.89395809748225
+   },
+   "rand": {
+    "randwrite_iops": 63249.800638,
+    "randwrite_p99_ms": 0.52224,
+    "randwrite_direct": 1,
+    "randread_cold_iops": 91730.413479,
+    "randread_p99_ms": 0.191488,
+    "randread_direct": 1
+   },
+   "fsync": {
+    "fsync_n": 2000,
+    "fsync_p50_ms": 5.959925532806665,
+    "fsync_p95_ms": 7.080763974227011,
+    "fsync_p99_ms": 7.614376170095056,
+    "osync_n": 2000,
+    "osync_p50_ms": 5.964280921034515,
+    "osync_p95_ms": 7.084373559337109,
+    "osync_p99_ms": 7.741629583761096
+   },
+   "small": {
+    "write_ops_s": 18518.71433738842,
+    "write_p50_ms": 0.050089904107153416,
+    "write_p99_ms": 0.09955986635759474,
+    "write_s": 0.5399942899821326,
+    "stat_warm_s": 0.052887580008246005,
+    "find_cold_s": 0.7377544499468058,
+    "stat_after_find_s": 0.04631469410378486,
+    "read_cold_ops_s": 1702.1780733013666,
+    "read_cold_p50_ms": 0.4932020092383027,
+    "read_cold_p99_ms": 2.6657146867364663,
+    "read_cold_s": 5.874825999024324,
+    "rm_s": 1.3740134270628914,
+    "files_found": 10000
+   },
+   "vis": {
+    "A_to_B_p50_ms": 0.49436092376708984,
+    "A_to_B_p95_ms": 0.6361246109008789,
+    "B_to_A_p50_ms": -0.36466121673583984,
+    "B_to_A_p95_ms": 10.229718685150145,
+    "sym_p50_ms": 0.064849853515625,
+    "sym_p95_ms": 5.432921648025512,
+    "n": 200
+   },
+   "agent": {
+    "git_clone_s": 0.8924928490305319,
+    "git_status_s": 0.13489573798142374,
+    "git_files": 3320,
+    "sqlite_txns": 3368,
+    "sqlite_txn_s": 28.060364176739686,
+    "sqlite_p50_ms": 43.143031012732536,
+    "sqlite_p99_ms": 47.37723225145601,
+    "sqlite_10k_est_s": 356.3745622478194
+   }
+  },
+  {
+   "mount": {
+    "create_ms": 32.4813419720158,
+    "cold_ms": 16.540198936127126,
+    "warm_ms": 9.747973992489278
+   },
+   "seqwrite": {
+    "1x_mib_s": 740.2661821213095,
+    "1x_close_s": 4.3498934246599674e-05,
+    "1x_fsync_s": 0.9973771460354328,
+    "1x_write_s": 0.3859080820111558,
+    "4x_mib_s": 526.7709858321883,
+    "4x_close_s": 5.9048994444310665e-05
+   },
+   "seqread": {
+    "cold_s3_mib_s": 373.6565178168442,
+    "cold_s3_first_byte_ms": 20.91830992139876,
+    "cold_mib_s": 391.9137166920923,
+    "cold_first_byte_ms": 15.56190603878349,
+    "warm_mib_s": 634.328894329488,
+    "pagecache_mib_s": 16506.14173641739,
+    "B_write_1x_mib_s": 326.034320444715
+   },
+   "rand": {
+    "randwrite_iops": 65538.239654,
+    "randwrite_p99_ms": 0.244736,
+    "randwrite_direct": 1,
+    "randread_cold_iops": 88272.836358,
+    "randread_p99_ms": 0.264192,
+    "randread_direct": 1
+   },
+   "fsync": {
+    "fsync_n": 2000,
+    "fsync_p50_ms": 6.44198153167963,
+    "fsync_p95_ms": 9.172835486242548,
+    "fsync_p99_ms": 10.630155651597306,
+    "osync_n": 2000,
+    "osync_p50_ms": 6.063167937099934,
+    "osync_p95_ms": 7.601484743645414,
+    "osync_p99_ms": 9.200155364815146
+   },
+   "small": {
+    "write_ops_s": 18059.619085880182,
+    "write_p50_ms": 0.05149992648512125,
+    "write_p99_ms": 0.10655981837771834,
+    "write_s": 0.5537215349031612,
+    "stat_warm_s": 0.05235326895490289,
+    "find_cold_s": 0.7051056450000033,
+    "stat_after_find_s": 0.03985081799328327,
+    "read_cold_ops_s": 1939.4894380714088,
+    "read_cold_p50_ms": 0.48104801680892706,
+    "read_cold_p99_ms": 0.8267495036125184,
+    "read_cold_s": 5.155996110988781,
+    "rm_s": 1.3955088109942153,
+    "files_found": 10000
+   },
+   "vis": {
+    "A_to_B_p50_ms": -0.006198883056640625,
+    "A_to_B_p95_ms": 0.2608656883239742,
+    "B_to_A_p50_ms": 0.2048015594482422,
+    "B_to_A_p95_ms": 0.31265020370483393,
+    "sym_p50_ms": 0.09930133819580078,
+    "sym_p95_ms": 0.2867579460144041,
+    "n": 200
+   },
+   "agent": {
+    "git_clone_s": 0.7055218620225787,
+    "git_status_s": 0.1250213700113818,
+    "git_files": 3320,
+    "sqlite_txns": 3488,
+    "sqlite_txn_s": 29.06138177665239,
+    "sqlite_p50_ms": 42.96858498128131,
+    "sqlite_p99_ms": 45.07623523008079,
+    "sqlite_10k_est_s": 344.0992612413872
+   }
+  },
+  {
+   "mount": {
+    "create_ms": 26.54448209796101,
+    "cold_ms": 16.19907096028328,
+    "warm_ms": 9.534576907753944
+   },
+   "seqwrite": {
+    "1x_mib_s": 196.18144432120226,
+    "1x_close_s": 8.681998588144779e-05,
+    "1x_fsync_s": 4.898766905069351,
+    "1x_write_s": 0.32084147294517606,
+    "4x_mib_s": 262.76407210503845,
+    "4x_close_s": 0.00010703899897634983
+   },
+   "seqread": {
+    "cold_s3_mib_s": 328.03958597514935,
+    "cold_s3_first_byte_ms": 72.8176130214706,
+    "cold_mib_s": 340.92296708056875,
+    "cold_first_byte_ms": 371.9767580041662,
+    "warm_mib_s": 4324.813860639147,
+    "pagecache_mib_s": 15571.36886043183,
+    "B_write_1x_mib_s": 259.40143825119884
+   },
+   "rand": {
+    "randwrite_iops": 76855.300264,
+    "randwrite_p99_ms": 0.2304,
+    "randwrite_direct": 1,
+    "randread_cold_iops": 93966.901655,
+    "randread_p99_ms": 0.187392,
+    "randread_direct": 1
+   },
+   "fsync": {
+    "fsync_n": 2000,
+    "fsync_p50_ms": 5.956869979854673,
+    "fsync_p95_ms": 7.115529489237815,
+    "fsync_p99_ms": 7.740750483935698,
+    "osync_n": 2000,
+    "osync_p50_ms": 5.904134945012629,
+    "osync_p95_ms": 7.141676457831636,
+    "osync_p99_ms": 7.716987148160115
+   },
+   "small": {
+    "write_ops_s": 18612.775859091133,
+    "write_p50_ms": 0.04879903281107545,
+    "write_p99_ms": 0.1011997344903648,
+    "write_s": 0.5372653749072924,
+    "stat_warm_s": 0.05182572302874178,
+    "find_cold_s": 0.7082642809255049,
+    "stat_after_find_s": 0.04006214195396751,
+    "read_cold_ops_s": 1916.4693513734871,
+    "read_cold_p50_ms": 0.47964148689061403,
+    "read_cold_p99_ms": 0.8450348011683677,
+    "read_cold_s": 5.217928475001827,
+    "rm_s": 1.3743637969018891,
+    "files_found": 10000
+   },
+   "vis": {
+    "A_to_B_p50_ms": -0.9194612503051758,
+    "A_to_B_p95_ms": -0.8269667625427246,
+    "B_to_A_p50_ms": 1.038193702697754,
+    "B_to_A_p95_ms": 1.1278271675109863,
+    "sym_p50_ms": 0.05936622619628906,
+    "sym_p95_ms": 0.15043020248413086,
+    "n": 200
+   },
+   "agent": {
+    "git_clone_s": 0.748546609072946,
+    "git_status_s": 0.09727876505348831,
+    "git_files": 3320,
+    "sqlite_txns": 4372,
+    "sqlite_txn_s": 36.42703868548515,
+    "sqlite_p50_ms": 28.41221896233037,
+    "sqlite_p99_ms": 34.105150614632294,
+    "sqlite_10k_est_s": 274.5213544900271
+   }
+  }
+ ],
+ "local_ref": {
+  "seqwrite": {
+   "1x_mib_s": 3950.1077930884376,
+   "4x_mib_s": 4096.154068542932
+  },
+  "seqread": {
+   "cold_mib_s": 5331.884255068237
+  },
+  "rand": {
+   "randwrite_iops": 151082.591741,
+   "randread_cold_iops": 218757.324268
+  },
+  "fsync": {
+   "fsync_p50_ms": 0.05949998740106821,
+   "fsync_p99_ms": 0.08520072791725397,
+   "osync_p50_ms": 0.0593594741076231,
+   "osync_p99_ms": 0.09647004306316374
+  },
+  "small": {
+   "write_p50_ms": 0.009610084816813469,
+   "write_p99_ms": 0.1880005770362914,
+   "write_ops_s": 49285.519181849515,
+   "read_cold_ops_s": 15335.704184363787,
+   "find_cold_s": 0.012789790984243155
+  },
+  "agent": {
+   "git_clone_s": 0.25577096303459257,
+   "sqlite_txn_s": 6762.173939187419,
+   "sqlite_p50_ms": 0.13754895189777017,
+   "sqlite_10k_est_s": 1.4788143709301949
+  }
+ }
+}

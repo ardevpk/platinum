@@ -1,0 +1,147 @@
+{
+ "label": "ab-durability-node",
+ "utc": "20261205T220451Z",
+ "env": {
+  "client_version": {
+   "A": "git:de7a4fd7e307",
+   "B": "git:de7a4fd7e307"
+  },
+  "metad_version": "git:de7a4fd7e307+fdb7.3.81",
+  "metad_args": "METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster -listen 0.0.0.0:7700 -http 0.0.0.0:7701 -chunks /srv/sfsperf/metad/chunks -cache-max 100G -durability node -s3-endpoint http://127.0.0.1:9300 -s3-region us-east-1 -s3-bucket sfsperf -s3-prefix rig -allow 127.0.0.1/32,51.159.203.248/32,51.159.110.98/32,100.64.0.0/10",
+  "metad_listen_line": "2026/12/05 22:04:49.715069 metad listening ops=[::]:7700 http=[::]:7701 kv=fdb prefix=sfs store=fbd3f57a9a34bf2b576032125ac539ee chunks=/srv/sfsperf/metad/chunks fsync=true durability=node peer=\"\" allow=\"127.0.0.1/32,51.159.203.248/32,51.159.110.98/32,100.64.0.0/10\" access=\"off\"",
+  "fdb": {
+   "version": [
+    "7.3.81"
+   ],
+   "redundancy": "single",
+   "storage_engine": "ssd-redwood-1",
+   "processes": [
+    "stateless",
+    "storage",
+    "storage",
+    "transaction"
+   ],
+   "commit_latency_p50_s": 0.0219927,
+   "grv_latency_s": 0.019965200000000002
+  },
+  "rtt_A_to_B": "rtt min/avg/max/mdev = 0.056/0.093/0.416/0.077 ms",
+  "mount_args_extra": "",
+  "client_config": {
+   "cto": "stream (default, client2/client.go defaults())",
+   "async_close": "off (mount -async-close not passed)",
+   "journal_sync": "1s (default)",
+   "cache_mb": "474",
+   "cache_dirs": "A: /var/platinum/data/sfsperf/client (XFS RAID0 NVMe); B: /srv/sfsperf/client (ext4 RAID1 NVMe)",
+   "fuse_init_line": "sfs2 2026/12/05 22:03:51.922975 fuse init: kernel 7.39 flags=0x1f73fffffb; max_write=1048576 max_background=64 exp=[wbehind]"
+  },
+  "host_A": [
+   "allen-metal",
+   "6.8.0-88-generic",
+   "6",
+   "Model name: AMD EPYC 4245P 6-Core Processor",
+   "30 GiB"
+  ],
+  "host_B": [
+   "em-trusting-jang",
+   "6.8.0-88-generic",
+   "6",
+   "Model name: AMD EPYC 4245P 6-Core Processor",
+   "30 GiB"
+  ],
+  "disks": {
+   "A": "client cache + localref: XFS on md RAID0 of 2x Samsung MZVLQ1T0 NVMe",
+   "B": "FDB data/log, MinIO, metad chunk cache: ext4 on md RAID1 of 2x Samsung MZVL21T0 NVMe"
+  }
+ },
+ "summary": {
+  "seqwrite": {
+   "1x_mib_s": {
+    "median": 747.6155464591274,
+    "min": 747.6155464591274,
+    "max": 747.6155464591274,
+    "n": 1
+   },
+   "1x_close_s": {
+    "median": 5.9450045228004456e-05,
+    "min": 5.9450045228004456e-05,
+    "max": 5.9450045228004456e-05,
+    "n": 1
+   },
+   "1x_fsync_s": {
+    "median": 1.0142146999714896,
+    "min": 1.0142146999714896,
+    "max": 1.0142146999714896,
+    "n": 1
+   },
+   "1x_write_s": {
+    "median": 0.3554656329797581,
+    "min": 0.3554656329797581,
+    "max": 0.3554656329797581,
+    "n": 1
+   },
+   "4x_mib_s": {
+    "median": 392.4188957571443,
+    "min": 392.4188957571443,
+    "max": 392.4188957571443,
+    "n": 1
+   },
+   "4x_close_s": {
+    "median": 9.994907304644585e-05,
+    "min": 9.994907304644585e-05,
+    "max": 9.994907304644585e-05,
+    "n": 1
+   }
+  },
+  "fsync": {
+   "fsync_n": {
+    "median": 576,
+    "min": 576,
+    "max": 576,
+    "n": 1
+   },
+   "fsync_p50_ms": {
+    "median": 23.436008021235466,
+    "min": 23.436008021235466,
+    "max": 23.436008021235466,
+    "n": 1
+   },
+   "fsync_p95_ms": {
+    "median": 38.18221602705307,
+    "min": 38.18221602705307,
+    "max": 38.18221602705307,
+    "n": 1
+   },
+   "fsync_p99_ms": {
+    "median": 58.07430122513324,
+    "min": 58.07430122513324,
+    "max": 58.07430122513324,
+    "n": 1
+   },
+   "osync_n": {
+    "median": 540,
+    "min": 540,
+    "max": 540,
+    "n": 1
+   },
+   "osync_p50_ms": {
+    "median": 25.407691951841116,
+    "min": 25.407691951841116,
+    "max": 25.407691951841116,
+    "n": 1
+   },
+   "osync_p95_ms": {
+    "median": 46.33541150833479,
+    "min": 46.33541150833479,
+    "max": 46.33541150833479,
+    "n": 1
+   },
+   "osync_p99_ms": {
+    "median": 59.38247247715483,
+    "min": 59.38247247715483,
+    "max": 59.38247247715483,
+    "n": 1
+   }
+  }
+ },
+ "local_ref": null
+}

@@ -1,0 +1,460 @@
+{
+ "label": "baseline-main-de7a4fd7e-plp",
+ "utc": "20261205T221939Z",
+ "env": {
+  "client_version": {
+   "A": "git:de7a4fd7e307",
+   "B": "git:de7a4fd7e307"
+  },
+  "metad_version": "git:de7a4fd7e307+fdb7.3.81",
+  "metad_args": "METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster -listen 0.0.0.0:7700 -http 0.0.0.0:7701 -chunks /srv/sfsperf/metad/chunks -cache-max 100G -durability s3 -s3-endpoint http://127.0.0.1:9300 -s3-region us-east-1 -s3-bucket sfsperf -s3-prefix rig -allow 127.0.0.1/32,51.159.203.248/32,51.159.110.98/32,100.64.0.0/10",
+  "metad_listen_line": "2026/12/05 22:06:26.130791 metad listening ops=[::]:7700 http=[::]:7701 kv=fdb prefix=sfs store=fbd3f57a9a34bf2b576032125ac539ee chunks=/srv/sfsperf/metad/chunks fsync=true durability=s3 peer=\"\" allow=\"127.0.0.1/32,51.159.203.248/32,51.159.110.98/32,100.64.0.0/10\" access=\"off\"",
+  "fdb": {
+   "version": [
+    "7.3.81"
+   ],
+   "redundancy": "single",
+   "storage_engine": "ssd-redwood-1",
+   "processes": [
+    "stateless",
+    "storage",
+    "storage",
+    "transaction"
+   ],
+   "commit_latency_p50_s": 0.0006954670000000001,
+   "grv_latency_s": 0.000537157
+  },
+  "rtt_A_to_B": "rtt min/avg/max/mdev = 0.109/0.238/0.949/0.212 ms",
+  "mount_args_extra": "",
+  "ra_kb_knob": "0",
+  "nvme_write_cache": {
+   "A": "write through",
+   "B": "write through"
+  },
+  "disk_profile": "plp",
+  "client_config": {
+   "cto": "stream (default, client2/client.go defaults())",
+   "async_close": "off (mount -async-close not passed)",
+   "journal_sync": "1s (default)",
+   "cache_mb": "474",
+   "cache_dirs": "A: /var/platinum/data/sfsperf/client (XFS RAID0 NVMe); B: /srv/sfsperf/client (ext4 RAID1 NVMe)",
+   "fuse_init_line": "sfs2 2026/12/05 22:18:55.952264 fuse init: kernel 7.39 flags=0x1f73fffffb; max_write=1048576 max_background=64 exp=[wbehind]"
+  },
+  "host_A": [
+   "allen-metal",
+   "6.8.0-88-generic",
+   "6",
+   "Model name: AMD EPYC 4245P 6-Core Processor",
+   "30 GiB"
+  ],
+  "host_B": [
+   "em-trusting-jang",
+   "6.8.0-88-generic",
+   "6",
+   "Model name: AMD EPYC 4245P 6-Core Processor",
+   "30 GiB"
+  ],
+  "disks": {
+   "A": "client cache + localref: XFS on md RAID0 of 2x Samsung MZVLQ1T0 NVMe",
+   "B": "FDB data/log, MinIO, metad chunk cache: ext4 on md RAID1 of 2x Samsung MZVL21T0 NVMe"
+  }
+ },
+ "summary": {
+  "mount": {
+   "create_ms": {
+    "median": 28.902990045025945,
+    "min": 26.54448209796101,
+    "max": 32.4813419720158,
+    "n": 3
+   },
+   "cold_ms": {
+    "median": 16.431831987574697,
+    "min": 16.19907096028328,
+    "max": 16.540198936127126,
+    "n": 3
+   },
+   "warm_ms": {
+    "median": 9.534576907753944,
+    "min": 8.291795034892857,
+    "max": 9.747973992489278,
+    "n": 3
+   }
+  },
+  "seqwrite": {
+   "1x_mib_s": {
+    "median": 740.2661821213095,
+    "min": 196.18144432120226,
+    "max": 744.6774426851011,
+    "n": 3
+   },
+   "1x_close_s": {
+    "median": 4.3498934246599674e-05,
+    "min": 3.9109960198402405e-05,
+    "max": 8.681998588144779e-05,
+    "n": 3
+   },
+   "1x_fsync_s": {
+    "median": 1.0149056690279394,
+    "min": 0.9973771460354328,
+    "max": 4.898766905069351,
+    "n": 3
+   },
+   "1x_write_s": {
+    "median": 0.36019223905168474,
+    "min": 0.32084147294517606,
+    "max": 0.3859080820111558,
+    "n": 3
+   },
+   "4x_mib_s": {
+    "median": 320.45076953744143,
+    "min": 262.76407210503845,
+    "max": 526.7709858321883,
+    "n": 3
+   },
+   "4x_close_s": {
+    "median": 5.9048994444310665e-05,
+    "min": 5.324999801814556e-05,
+    "max": 0.00010703899897634983,
+    "n": 3
+   }
+  },
+  "seqread": {
+   "cold_s3_mib_s": {
+    "median": 373.6565178168442,
+    "min": 328.03958597514935,
+    "max": 381.41377683079423,
+    "n": 3
+   },
+   "cold_s3_first_byte_ms": {
+    "median": 20.91830992139876,
+    "min": 12.992463074624538,
+    "max": 72.8176130214706,
+    "n": 3
+   },
+   "cold_mib_s": {
+    "median": 391.9137166920923,
+    "min": 340.92296708056875,
+    "max": 396.93145917661195,
+    "n": 3
+   },
+   "cold_first_byte_ms": {
+    "median": 15.614107018336654,
+    "min": 15.56190603878349,
+    "max": 371.9767580041662,
+    "n": 3
+   },
+   "warm_mib_s": {
+    "median": 4324.813860639147,
+    "min": 634.328894329488,
+    "max": 4347.128722787847,
+    "n": 3
+   },
+   "pagecache_mib_s": {
+    "median": 15571.36886043183,
+    "min": 15205.031996129388,
+    "max": 16506.14173641739,
+    "n": 3
+   },
+   "B_write_1x_mib_s": {
+    "median": 259.40143825119884,
+    "min": 216.89395809748225,
+    "max": 326.034320444715,
+    "n": 3
+   }
+  },
+  "rand": {
+   "randwrite_iops": {
+    "median": 65538.239654,
+    "min": 63249.800638,
+    "max": 76855.300264,
+    "n": 3
+   },
+   "randwrite_p99_ms": {
+    "median": 0.244736,
+    "min": 0.2304,
+    "max": 0.52224,
+    "n": 3
+   },
+   "randwrite_direct": {
+    "median": 1,
+    "min": 1,
+    "max": 1,
+    "n": 3
+   },
+   "randread_cold_iops": {
+    "median": 91730.413479,
+    "min": 88272.836358,
+    "max": 93966.901655,
+    "n": 3
+   },
+   "randread_p99_ms": {
+    "median": 0.191488,
+    "min": 0.187392,
+    "max": 0.264192,
+    "n": 3
+   },
+   "randread_direct": {
+    "median": 1,
+    "min": 1,
+    "max": 1,
+    "n": 3
+   }
+  },
+  "fsync": {
+   "fsync_n": {
+    "median": 2000,
+    "min": 2000,
+    "max": 2000,
+    "n": 3
+   },
+   "fsync_p50_ms": {
+    "median": 5.959925532806665,
+    "min": 5.956869979854673,
+    "max": 6.44198153167963,
+    "n": 3
+   },
+   "fsync_p95_ms": {
+    "median": 7.115529489237815,
+    "min": 7.080763974227011,
+    "max": 9.172835486242548,
+    "n": 3
+   },
+   "fsync_p99_ms": {
+    "median": 7.740750483935698,
+    "min": 7.614376170095056,
+    "max": 10.630155651597306,
+    "n": 3
+   },
+   "osync_n": {
+    "median": 2000,
+    "min": 2000,
+    "max": 2000,
+    "n": 3
+   },
+   "osync_p50_ms": {
+    "median": 5.964280921034515,
+    "min": 5.904134945012629,
+    "max": 6.063167937099934,
+    "n": 3
+   },
+   "osync_p95_ms": {
+    "median": 7.141676457831636,
+    "min": 7.084373559337109,
+    "max": 7.601484743645414,
+    "n": 3
+   },
+   "osync_p99_ms": {
+    "median": 7.741629583761096,
+    "min": 7.716987148160115,
+    "max": 9.200155364815146,
+    "n": 3
+   }
+  },
+  "small": {
+   "write_ops_s": {
+    "median": 18518.71433738842,
+    "min": 18059.619085880182,
+    "max": 18612.775859091133,
+    "n": 3
+   },
+   "write_p50_ms": {
+    "median": 0.050089904107153416,
+    "min": 0.04879903281107545,
+    "max": 0.05149992648512125,
+    "n": 3
+   },
+   "write_p99_ms": {
+    "median": 0.1011997344903648,
+    "min": 0.09955986635759474,
+    "max": 0.10655981837771834,
+    "n": 3
+   },
+   "write_s": {
+    "median": 0.5399942899821326,
+    "min": 0.5372653749072924,
+    "max": 0.5537215349031612,
+    "n": 3
+   },
+   "stat_warm_s": {
+    "median": 0.05235326895490289,
+    "min": 0.05182572302874178,
+    "max": 0.052887580008246005,
+    "n": 3
+   },
+   "find_cold_s": {
+    "median": 0.7082642809255049,
+    "min": 0.7051056450000033,
+    "max": 0.7377544499468058,
+    "n": 3
+   },
+   "stat_after_find_s": {
+    "median": 0.04006214195396751,
+    "min": 0.03985081799328327,
+    "max": 0.04631469410378486,
+    "n": 3
+   },
+   "read_cold_ops_s": {
+    "median": 1916.4693513734871,
+    "min": 1702.1780733013666,
+    "max": 1939.4894380714088,
+    "n": 3
+   },
+   "read_cold_p50_ms": {
+    "median": 0.48104801680892706,
+    "min": 0.47964148689061403,
+    "max": 0.4932020092383027,
+    "n": 3
+   },
+   "read_cold_p99_ms": {
+    "median": 0.8450348011683677,
+    "min": 0.8267495036125184,
+    "max": 2.6657146867364663,
+    "n": 3
+   },
+   "read_cold_s": {
+    "median": 5.217928475001827,
+    "min": 5.155996110988781,
+    "max": 5.874825999024324,
+    "n": 3
+   },
+   "rm_s": {
+    "median": 1.3743637969018891,
+    "min": 1.3740134270628914,
+    "max": 1.3955088109942153,
+    "n": 3
+   },
+   "files_found": {
+    "median": 10000,
+    "min": 10000,
+    "max": 10000,
+    "n": 3
+   }
+  },
+  "vis": {
+   "A_to_B_p50_ms": {
+    "median": -0.006198883056640625,
+    "min": -0.9194612503051758,
+    "max": 0.49436092376708984,
+    "n": 3
+   },
+   "A_to_B_p95_ms": {
+    "median": 0.2608656883239742,
+    "min": -0.8269667625427246,
+    "max": 0.6361246109008789,
+    "n": 3
+   },
+   "B_to_A_p50_ms": {
+    "median": 0.2048015594482422,
+    "min": -0.36466121673583984,
+    "max": 1.038193702697754,
+    "n": 3
+   },
+   "B_to_A_p95_ms": {
+    "median": 1.1278271675109863,
+    "min": 0.31265020370483393,
+    "max": 10.229718685150145,
+    "n": 3
+   },
+   "sym_p50_ms": {
+    "median": 0.064849853515625,
+    "min": 0.05936622619628906,
+    "max": 0.09930133819580078,
+    "n": 3
+   },
+   "sym_p95_ms": {
+    "median": 0.2867579460144041,
+    "min": 0.15043020248413086,
+    "max": 5.432921648025512,
+    "n": 3
+   },
+   "n": {
+    "median": 200,
+    "min": 200,
+    "max": 200,
+    "n": 3
+   }
+  },
+  "agent": {
+   "git_clone_s": {
+    "median": 0.748546609072946,
+    "min": 0.7055218620225787,
+    "max": 0.8924928490305319,
+    "n": 3
+   },
+   "git_status_s": {
+    "median": 0.1250213700113818,
+    "min": 0.09727876505348831,
+    "max": 0.13489573798142374,
+    "n": 3
+   },
+   "git_files": {
+    "median": 3320,
+    "min": 3320,
+    "max": 3320,
+    "n": 3
+   },
+   "sqlite_txns": {
+    "median": 3488,
+    "min": 3368,
+    "max": 4372,
+    "n": 3
+   },
+   "sqlite_txn_s": {
+    "median": 29.06138177665239,
+    "min": 28.060364176739686,
+    "max": 36.42703868548515,
+    "n": 3
+   },
+   "sqlite_p50_ms": {
+    "median": 42.96858498128131,
+    "min": 28.41221896233037,
+    "max": 43.143031012732536,
+    "n": 3
+   },
+   "sqlite_p99_ms": {
+    "median": 45.07623523008079,
+    "min": 34.105150614632294,
+    "max": 47.37723225145601,
+    "n": 3
+   },
+   "sqlite_10k_est_s": {
+    "median": 344.0992612413872,
+    "min": 274.5213544900271,
+    "max": 356.3745622478194,
+    "n": 3
+   }
+  }
+ },
+ "local_ref": {
+  "seqwrite": {
+   "1x_mib_s": 3950.1077930884376,
+   "4x_mib_s": 4096.154068542932
+  },
+  "seqread": {
+   "cold_mib_s": 5331.884255068237
+  },
+  "rand": {
+   "randwrite_iops": 151082.591741,
+   "randread_cold_iops": 218757.324268
+  },
+  "fsync": {
+   "fsync_p50_ms": 0.05949998740106821,
+   "fsync_p99_ms": 0.08520072791725397,
+   "osync_p50_ms": 0.0593594741076231,
+   "osync_p99_ms": 0.09647004306316374
+  },
+  "small": {
+   "write_p50_ms": 0.009610084816813469,
+   "write_p99_ms": 0.1880005770362914,
+   "write_ops_s": 49285.519181849515,
+   "read_cold_ops_s": 15335.704184363787,
+   "find_cold_s": 0.012789790984243155
+  },
+  "agent": {
+   "git_clone_s": 0.25577096303459257,
+   "sqlite_txn_s": 6762.173939187419,
+   "sqlite_p50_ms": 0.13754895189777017,
+   "sqlite_10k_est_s": 1.4788143709301949
+  }
+ }
+}

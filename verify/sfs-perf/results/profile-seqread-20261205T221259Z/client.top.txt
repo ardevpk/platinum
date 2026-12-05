@@ -1,0 +1,111 @@
+File: pt-sharedfs
+Build ID: 5638ea198e8409e45851b5c22692a6e51f2dc84e
+Type: cpu
+Time: 2026-12-05 22:13:41 UTC
+Duration: 5s, Total samples = 2.62s (52.40%)
+Showing nodes accounting for 2.49s, 95.04% of 2.62s total
+Dropped 75 nodes (cum <= 0.01s)
+Showing top 45 nodes out of 125
+      flat  flat%   sum%        cum   cum%
+     0.85s 32.44% 32.44%      0.85s 32.44%  crypto/internal/fips140/sha256.blockSHANI
+     0.73s 27.86% 60.31%      0.73s 27.86%  internal/runtime/syscall/linux.Syscall6
+     0.43s 16.41% 76.72%      0.43s 16.41%  runtime.memclrNoHeapPointers
+     0.10s  3.82% 80.53%      0.10s  3.82%  runtime.madvise
+     0.08s  3.05% 83.59%      0.08s  3.05%  runtime.memmove
+     0.05s  1.91% 85.50%      0.05s  1.91%  runtime.futex
+     0.03s  1.15% 86.64%      0.03s  1.15%  runtime.typePointers.next
+     0.02s  0.76% 87.40%      0.02s  0.76%  runtime.exitsyscall
+     0.02s  0.76% 88.17%      0.02s  0.76%  runtime.getpid
+     0.02s  0.76% 88.93%      0.07s  2.67%  runtime.scanObject
+     0.02s  0.76% 89.69%      0.02s  0.76%  runtime.scanblock
+     0.02s  0.76% 90.46%      0.02s  0.76%  runtime.tryDeferToSpanScan
+     0.02s  0.76% 91.22%      0.68s 25.95%  syscall.RawSyscall6
+     0.01s  0.38% 91.60%      0.02s  0.76%  bufio.(*Reader).Peek
+     0.01s  0.38% 91.98%      0.37s 14.12%  bufio.(*Reader).Read
+     0.01s  0.38% 92.37%      0.36s 13.74%  internal/poll.(*FD).Read
+     0.01s  0.38% 92.75%      0.38s 14.50%  io.(*LimitedReader).Read
+     0.01s  0.38% 93.13%      0.37s 14.12%  net.(*conn).Read
+     0.01s  0.38% 93.51%      0.02s  0.76%  runtime.lock2
+     0.01s  0.38% 93.89%      0.06s  2.29%  runtime.mallocgc
+     0.01s  0.38% 94.27%      0.09s  3.44%  runtime.netpoll
+     0.01s  0.38% 94.66%      0.02s  0.76%  runtime.scanSpan
+     0.01s  0.38% 95.04%      0.02s  0.76%  runtime.stealWork
+         0     0% 95.04%      0.03s  1.15%  bufio.(*Writer).Flush
+         0     0% 95.04%      0.85s 32.44%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0% 95.04%      0.85s 32.44%  crypto/internal/fips140/sha256.block
+         0     0% 95.04%      0.85s 32.44%  crypto/sha256.Sum256
+         0     0% 95.04%      0.11s  4.20%  github.com/hanwen/go-fuse/v2/fs.(*rawBridge).Read
+         0     0% 95.04%      0.06s  2.29%  github.com/hanwen/go-fuse/v2/fuse.(*Server).Serve
+         0     0% 95.04%      0.17s  6.49%  github.com/hanwen/go-fuse/v2/fuse.(*Server).handleRequest
+         0     0% 95.04%      0.21s  8.02%  github.com/hanwen/go-fuse/v2/fuse.(*Server).loop
+         0     0% 95.04%      0.04s  1.53%  github.com/hanwen/go-fuse/v2/fuse.(*fuseFD).readRequest
+         0     0% 95.04%      0.06s  2.29%  github.com/hanwen/go-fuse/v2/fuse.(*fuseFD).write
+         0     0% 95.04%      0.05s  1.91%  github.com/hanwen/go-fuse/v2/fuse.(*fuseFD).writeReply
+         0     0% 95.04%      0.05s  1.91%  github.com/hanwen/go-fuse/v2/fuse.(*fuseFD).writeReply.func1
+         0     0% 95.04%      0.11s  4.20%  github.com/hanwen/go-fuse/v2/fuse.(*protocolServer).handleRequest
+         0     0% 95.04%      0.11s  4.20%  github.com/hanwen/go-fuse/v2/fuse.(*protocolServer).handleRequest.func1
+         0     0% 95.04%      0.03s  1.15%  github.com/hanwen/go-fuse/v2/fuse.NewServer.func2
+         0     0% 95.04%      0.11s  4.20%  github.com/hanwen/go-fuse/v2/fuse.doRead
+         0     0% 95.04%      0.05s  1.91%  github.com/hanwen/go-fuse/v2/fuse.writev (inline)
+         0     0% 95.04%      1.74s 66.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*Client).getChunkShared
+         0     0% 95.04%      0.11s  4.20%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*countingFS).Read
+         0     0% 95.04%      0.16s  6.11%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*fileData).land
+         0     0% 95.04%      0.10s  3.82%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*fileData).read
+         0     0% 95.04%      1.90s 72.52%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*fileData).runFetch
+
+
+=== cumulative
+File: pt-sharedfs
+Build ID: 5638ea198e8409e45851b5c22692a6e51f2dc84e
+Type: cpu
+Time: 2026-12-05 22:13:41 UTC
+Duration: 5s, Total samples = 2.62s (52.40%)
+Showing nodes accounting for 2.07s, 79.01% of 2.62s total
+Dropped 75 nodes (cum <= 0.01s)
+Showing top 45 nodes out of 125
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      1.90s 72.52%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*fileData).runFetch
+         0     0%     0%      1.74s 66.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*Client).getChunkShared
+         0     0%     0%      1.74s 66.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*store).getChunk
+         0     0%     0%      1.74s 66.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*store).getChunk.func1
+         0     0%     0%      1.74s 66.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*store).retry
+         0     0%     0%      0.89s 33.97%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*store).getFrom
+         0     0%     0%      0.88s 33.59%  io.ReadAll
+         0     0%     0%      0.85s 32.44%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0%     0%      0.85s 32.44%  crypto/internal/fips140/sha256.block
+     0.85s 32.44% 32.44%      0.85s 32.44%  crypto/internal/fips140/sha256.blockSHANI
+         0     0% 32.44%      0.85s 32.44%  crypto/sha256.Sum256
+         0     0% 32.44%      0.85s 32.44%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe.Verify
+         0     0% 32.44%      0.85s 32.44%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe.shaHex
+     0.73s 27.86% 60.31%      0.73s 27.86%  internal/runtime/syscall/linux.Syscall6
+     0.02s  0.76% 61.07%      0.68s 25.95%  syscall.RawSyscall6
+         0     0% 61.07%      0.44s 16.79%  syscall.Syscall
+     0.43s 16.41% 77.48%      0.43s 16.41%  runtime.memclrNoHeapPointers
+         0     0% 77.48%      0.38s 14.50%  internal/poll.ignoringEINTRIO (inline)
+     0.01s  0.38% 77.86%      0.38s 14.50%  io.(*LimitedReader).Read
+         0     0% 77.86%      0.38s 14.50%  net/http.(*body).Read
+         0     0% 77.86%      0.38s 14.50%  net/http.(*body).readLocked
+         0     0% 77.86%      0.38s 14.50%  net/http.(*bodyEOFSignal).Read
+         0     0% 77.86%      0.38s 14.50%  net/http.(*cancelTimerBody).Read
+     0.01s  0.38% 78.24%      0.37s 14.12%  bufio.(*Reader).Read
+     0.01s  0.38% 78.63%      0.37s 14.12%  net.(*conn).Read
+         0     0% 78.63%      0.37s 14.12%  net/http.(*persistConn).Read
+     0.01s  0.38% 79.01%      0.36s 13.74%  internal/poll.(*FD).Read
+         0     0% 79.01%      0.36s 13.74%  net.(*netFD).Read
+         0     0% 79.01%      0.36s 13.74%  syscall.Read (inline)
+         0     0% 79.01%      0.36s 13.74%  syscall.read
+         0     0% 79.01%      0.26s  9.92%  syscall.Syscall6
+         0     0% 79.01%      0.25s  9.54%  runtime.systemstack
+         0     0% 79.01%      0.21s  8.02%  github.com/hanwen/go-fuse/v2/fuse.(*Server).loop
+         0     0% 79.01%      0.18s  6.87%  runtime.findRunnable
+         0     0% 79.01%      0.18s  6.87%  runtime.mcall
+         0     0% 79.01%      0.18s  6.87%  runtime.schedule
+         0     0% 79.01%      0.17s  6.49%  github.com/hanwen/go-fuse/v2/fuse.(*Server).handleRequest
+         0     0% 79.01%      0.16s  6.11%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*fileData).land
+         0     0% 79.01%      0.16s  6.11%  internal/poll.(*FD).Pwrite
+         0     0% 79.01%      0.16s  6.11%  os.(*File).WriteAt
+         0     0% 79.01%      0.16s  6.11%  os.(*File).pwrite (inline)
+         0     0% 79.01%      0.16s  6.11%  runtime.park_m
+         0     0% 79.01%      0.16s  6.11%  syscall.Pwrite (inline)
+         0     0% 79.01%      0.16s  6.11%  syscall.pwrite
+         0     0% 79.01%      0.14s  5.34%  runtime.gcBgMarkWorker

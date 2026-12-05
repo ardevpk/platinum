@@ -1,0 +1,111 @@
+File: pt-sharedfs-fdb
+Build ID: a74ec3df50203ce339553eb4cc503c6db1dbcf4b
+Type: cpu
+Time: 2026-12-05 22:12:34 UTC
+Duration: 6s, Total samples = 9.23s (153.83%)
+Showing nodes accounting for 8.35s, 90.47% of 9.23s total
+Dropped 245 nodes (cum <= 0.05s)
+Showing top 45 nodes out of 132
+      flat  flat%   sum%        cum   cum%
+     4.04s 43.77% 43.77%      4.04s 43.77%  crypto/internal/fips140/sha256.blockSHANI
+     2.44s 26.44% 70.21%      2.44s 26.44%  internal/runtime/syscall/linux.Syscall6
+     0.75s  8.13% 78.33%      0.76s  8.23%  github.com/kortix-ai/platinum/hosts/volfmt.gearScan
+     0.48s  5.20% 83.53%      0.48s  5.20%  runtime.memclrNoHeapPointers
+     0.14s  1.52% 85.05%      0.15s  1.63%  github.com/klauspost/compress/zstd.(*doubleFastEncoder).EncodeNoHist
+     0.13s  1.41% 86.46%      0.13s  1.41%  runtime.memmove
+     0.05s  0.54% 87.00%      0.05s  0.54%  runtime.findObject
+     0.05s  0.54% 87.54%      0.05s  0.54%  runtime.spanClass.sizeclass (inline)
+     0.05s  0.54% 88.08%      0.05s  0.54%  runtime.typePointers.next
+     0.03s  0.33% 88.41%      0.10s  1.08%  runtime.mapassign
+     0.03s  0.33% 88.73%      0.13s  1.41%  runtime.scanObject
+     0.03s  0.33% 89.06%      0.05s  0.54%  runtime.sweepone
+     0.02s  0.22% 89.27%      1.61s 17.44%  github.com/kortix-ai/platinum/hosts/volfmt.(*PackBuilder).finish
+     0.02s  0.22% 89.49%      0.60s  6.50%  runtime.mallocgc
+     0.01s  0.11% 89.60%      0.06s  0.65%  bufio.(*Reader).Peek
+     0.01s  0.11% 89.71%      0.16s  1.73%  github.com/klauspost/compress/zstd.(*blockEnc).encode
+     0.01s  0.11% 89.82%      2.09s 22.64%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).packChunks.func1
+     0.01s  0.11% 89.92%      0.18s  1.95%  golang.org/x/sys/unix.Fadvise
+     0.01s  0.11% 90.03%      0.49s  5.31%  io.copyBuffer
+     0.01s  0.11% 90.14%      0.06s  0.65%  net/http.(*persistConn).readLoop
+     0.01s  0.11% 90.25%      0.06s  0.65%  runtime.newobject
+     0.01s  0.11% 90.36%      0.11s  1.19%  runtime.park_m
+     0.01s  0.11% 90.47%      0.06s  0.65%  runtime.tryDeferToSpanScan
+         0     0% 90.47%      0.59s  6.39%  bufio.(*Reader).Read
+         0     0% 90.47%      0.05s  0.54%  bufio.(*Reader).fill
+         0     0% 90.47%      0.49s  5.31%  bufio.(*Writer).ReadFrom
+         0     0% 90.47%      4.04s 43.77%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0% 90.47%      4.04s 43.77%  crypto/internal/fips140/sha256.block
+         0     0% 90.47%      1.28s 13.87%  crypto/sha256.Sum256
+         0     0% 90.47%      0.10s  1.08%  github.com/klauspost/compress/huff0.Compress4X
+         0     0% 90.47%      0.10s  1.08%  github.com/klauspost/compress/huff0.compress
+         0     0% 90.47%      0.32s  3.47%  github.com/klauspost/compress/zstd.(*Encoder).EncodeAll
+         0     0% 90.47%      0.32s  3.47%  github.com/klauspost/compress/zstd.(*Encoder).encodeAll
+         0     0% 90.47%      0.13s  1.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).batcher.func1
+         0     0% 90.47%      0.13s  1.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).packChunks
+         0     0% 90.47%      1.62s 17.55%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).packChunks.func2
+         0     0% 90.47%      0.32s  3.47%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).packChunks.func4
+         0     0% 90.47%      1.46s 15.82%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).putLocalF
+         0     0% 90.47%      1.46s 15.82%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).putReplicatedF
+         0     0% 90.47%      0.32s  3.47%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).recipePut
+         0     0% 90.47%      0.13s  1.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).storeChunks
+         0     0% 90.47%      0.05s  0.54%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).syncChunkDir
+         0     0% 90.47%      0.13s  1.41%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).uploadBatch
+         0     0% 90.47%      0.09s  0.98%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*S3).doCtxV
+         0     0% 90.47%      0.09s  0.98%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*S3).putObjectH.func1
+
+
+=== cumulative
+File: pt-sharedfs-fdb
+Build ID: a74ec3df50203ce339553eb4cc503c6db1dbcf4b
+Type: cpu
+Time: 2026-12-05 22:12:34 UTC
+Duration: 6s, Total samples = 9.23s (153.83%)
+Showing nodes accounting for 7.28s, 78.87% of 9.23s total
+Dropped 245 nodes (cum <= 0.05s)
+Showing top 45 nodes out of 132
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      4.04s 43.77%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0%     0%      4.04s 43.77%  crypto/internal/fips140/sha256.block
+     4.04s 43.77% 43.77%      4.04s 43.77%  crypto/internal/fips140/sha256.blockSHANI
+         0     0% 43.77%      3.86s 41.82%  net/http.(*conn).serve
+         0     0% 43.77%      3.74s 40.52%  net/http.(*ServeMux).ServeHTTP
+         0     0% 43.77%      3.74s 40.52%  net/http.serverHandler.ServeHTTP
+         0     0% 43.77%      3.73s 40.41%  net/http.HandlerFunc.ServeHTTP
+         0     0% 43.77%      3.71s 40.20%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*Server).httpHandler.func1
+     2.44s 26.44% 70.21%      2.44s 26.44%  internal/runtime/syscall/linux.Syscall6
+         0     0% 70.21%      2.41s 26.11%  syscall.RawSyscall6
+         0     0% 70.21%      2.11s 22.86%  syscall.Syscall
+     0.01s  0.11% 70.31%      2.09s 22.64%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).packChunks.func1
+         0     0% 70.31%      1.78s 19.28%  internal/poll.ignoringEINTRIO (inline)
+         0     0% 70.31%      1.62s 17.55%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).packChunks.func2
+         0     0% 70.31%      1.61s 17.44%  github.com/kortix-ai/platinum/hosts/volfmt.(*PackBuilder).FinishParts (inline)
+     0.02s  0.22% 70.53%      1.61s 17.44%  github.com/kortix-ai/platinum/hosts/volfmt.(*PackBuilder).finish
+         0     0% 70.53%      1.49s 16.14%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.acceptChunk
+         0     0% 70.53%      1.49s 16.14%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.verifyState
+         0     0% 70.53%      1.46s 15.82%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).putLocalF
+         0     0% 70.53%      1.46s 15.82%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.(*ChunkStore).putReplicatedF
+         0     0% 70.53%      1.28s 13.87%  crypto/sha256.Sum256
+         0     0% 70.53%      1.27s 13.76%  github.com/kortix-ai/platinum/hosts/volfmt.Sum (inline)
+         0     0% 70.53%      1.17s 12.68%  internal/poll.(*FD).Write
+         0     0% 70.53%      1.16s 12.57%  syscall.Write (inline)
+         0     0% 70.53%      1.16s 12.57%  syscall.write
+         0     0% 70.53%      0.81s  8.78%  os.(*File).Write
+         0     0% 70.53%      0.81s  8.78%  os.(*File).write (inline)
+         0     0% 70.53%      0.78s  8.45%  github.com/kortix-ai/platinum/hosts/volfmt.(*Chunker).Split
+         0     0% 70.53%      0.76s  8.23%  github.com/kortix-ai/platinum/hosts/volfmt.(*Chunker).Cut
+     0.75s  8.13% 78.66%      0.76s  8.23%  github.com/kortix-ai/platinum/hosts/volfmt.gearScan
+         0     0% 78.66%      0.74s  8.02%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad.readChunkBody
+         0     0% 78.66%      0.72s  7.80%  io.(*LimitedReader).Read
+         0     0% 78.66%      0.63s  6.83%  internal/poll.(*FD).Read
+         0     0% 78.66%      0.63s  6.83%  net.(*conn).Read
+         0     0% 78.66%      0.63s  6.83%  net.(*netFD).Read
+         0     0% 78.66%      0.62s  6.72%  net/http.(*connReader).Read
+         0     0% 78.66%      0.62s  6.72%  syscall.Read (inline)
+         0     0% 78.66%      0.62s  6.72%  syscall.read
+         0     0% 78.66%      0.60s  6.50%  io.ReadAtLeast
+         0     0% 78.66%      0.60s  6.50%  io.ReadFull (inline)
+         0     0% 78.66%      0.60s  6.50%  net/http.(*body).Read
+         0     0% 78.66%      0.60s  6.50%  net/http.(*body).readLocked
+     0.02s  0.22% 78.87%      0.60s  6.50%  runtime.mallocgc
+         0     0% 78.87%      0.59s  6.39%  bufio.(*Reader).Read
+         0     0% 78.87%      0.57s  6.18%  net/http.(*persistConn).writeLoop

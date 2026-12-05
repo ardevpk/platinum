@@ -120,8 +120,15 @@ class locked:
 
     def __enter__(self):
         global _worker
-        log("waiting for the rig lock on B ...")
-        _worker = Worker()
+        for attempt in range(3):  # a deep queue can outlast flock -w 1800; keep the run alive
+            log("waiting for the rig lock on B ...")
+            try:
+                _worker = Worker()
+                break
+            except RuntimeError as e:
+                log(f"  {e}; retrying")
+        else:
+            raise RuntimeError("no rig lock after 3 x 30 min")
         log("rig lock held")
         return _worker
 

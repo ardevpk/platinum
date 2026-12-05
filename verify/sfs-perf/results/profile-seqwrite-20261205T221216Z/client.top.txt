@@ -1,0 +1,111 @@
+File: pt-sharedfs
+Build ID: 5638ea198e8409e45851b5c22692a6e51f2dc84e
+Type: cpu
+Time: 2026-12-05 22:12:34 UTC
+Duration: 6s, Total samples = 3.87s (64.50%)
+Showing nodes accounting for 3.63s, 93.80% of 3.87s total
+Dropped 94 nodes (cum <= 0.02s)
+Showing top 45 nodes out of 165
+      flat  flat%   sum%        cum   cum%
+     1.66s 42.89% 42.89%      1.66s 42.89%  crypto/internal/fips140/sha256.blockSHANI
+     1.29s 33.33% 76.23%      1.29s 33.33%  internal/runtime/syscall/linux.Syscall6
+     0.25s  6.46% 82.69%      0.25s  6.46%  runtime.memclrNoHeapPointers
+     0.12s  3.10% 85.79%      0.12s  3.10%  runtime.memmove
+     0.05s  1.29% 87.08%      0.06s  1.55%  github.com/klauspost/compress/zstd.(*doubleFastEncoder).EncodeNoHist
+     0.04s  1.03% 88.11%      0.73s 18.86%  io.copyBuffer
+     0.03s  0.78% 88.89%      0.03s  0.78%  runtime.step
+     0.02s  0.52% 89.41%      0.03s  0.78%  runtime.(*unwinder).resolveInternal
+     0.02s  0.52% 89.92%      0.02s  0.52%  runtime.findfunc
+     0.02s  0.52% 90.44%      0.02s  0.52%  runtime.tryDeferToSpanScan
+     0.01s  0.26% 90.70%      0.02s  0.52%  bytes.IndexByte (inline)
+     0.01s  0.26% 90.96%      0.57s 14.73%  internal/poll.(*FD).Write
+     0.01s  0.26% 91.21%      0.58s 14.99%  net.(*netFD).Write
+     0.01s  0.26% 91.47%      0.05s  1.29%  net/http.(*persistConn).Read
+     0.01s  0.26% 91.73%      0.73s 18.86%  net/http.persistConnWriter.ReadFrom
+     0.01s  0.26% 91.99%      0.02s  0.52%  runtime.(*spanSet).pop
+     0.01s  0.26% 92.25%      0.02s  0.52%  runtime.fpTracebackPartialExpand
+     0.01s  0.26% 92.51%      0.08s  2.07%  runtime.gcDrain
+     0.01s  0.26% 92.76%      0.02s  0.52%  runtime.lock (inline)
+     0.01s  0.26% 93.02%      0.32s  8.27%  runtime.mallocgc
+     0.01s  0.26% 93.28%      0.05s  1.29%  runtime.mcall
+     0.01s  0.26% 93.54%      0.03s  0.78%  runtime.scanObject
+     0.01s  0.26% 93.80%      0.20s  5.17%  syscall.Read (inline)
+         0     0% 93.80%      0.05s  1.29%  bufio.(*Reader).Peek
+         0     0% 93.80%      0.02s  0.52%  bufio.(*Reader).ReadLine
+         0     0% 93.80%      0.02s  0.52%  bufio.(*Reader).ReadSlice
+         0     0% 93.80%      0.05s  1.29%  bufio.(*Reader).fill
+         0     0% 93.80%      0.02s  0.52%  bufio.(*Writer).Flush
+         0     0% 93.80%      0.73s 18.86%  bufio.(*Writer).ReadFrom
+         0     0% 93.80%      0.11s  2.84%  bytes.(*Reader).Read
+         0     0% 93.80%      0.02s  0.52%  context.(*cancelCtx).Done
+         0     0% 93.80%      1.66s 42.89%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0% 93.80%      1.66s 42.89%  crypto/internal/fips140/sha256.block
+         0     0% 93.80%      1.66s 42.89%  crypto/sha256.Sum256
+         0     0% 93.80%      0.02s  0.52%  fmt.Fprintf
+         0     0% 93.80%      0.02s  0.52%  github.com/hanwen/go-fuse/v2/fs.(*rawBridge).Fsync
+         0     0% 93.80%      0.28s  7.24%  github.com/hanwen/go-fuse/v2/fs.(*rawBridge).Writev
+         0     0% 93.80%      0.27s  6.98%  github.com/hanwen/go-fuse/v2/fs.(*rawBridge).write
+         0     0% 93.80%      0.15s  3.88%  github.com/hanwen/go-fuse/v2/fuse.(*Server).Serve
+         0     0% 93.80%      0.32s  8.27%  github.com/hanwen/go-fuse/v2/fuse.(*Server).handleRequest
+         0     0% 93.80%      0.48s 12.40%  github.com/hanwen/go-fuse/v2/fuse.(*Server).loop
+         0     0% 93.80%      0.16s  4.13%  github.com/hanwen/go-fuse/v2/fuse.(*fuseFD).readRequest
+         0     0% 93.80%      0.16s  4.13%  github.com/hanwen/go-fuse/v2/fuse.(*fuseFD).readRequest.func1
+         0     0% 93.80%      0.31s  8.01%  github.com/hanwen/go-fuse/v2/fuse.(*protocolServer).handleRequest
+         0     0% 93.80%      0.31s  8.01%  github.com/hanwen/go-fuse/v2/fuse.(*protocolServer).handleRequest.func1
+
+
+=== cumulative
+File: pt-sharedfs
+Build ID: 5638ea198e8409e45851b5c22692a6e51f2dc84e
+Type: cpu
+Time: 2026-12-05 22:12:34 UTC
+Duration: 6s, Total samples = 3.87s (64.50%)
+Showing nodes accounting for 3.03s, 78.29% of 3.87s total
+Dropped 94 nodes (cum <= 0.02s)
+Showing top 45 nodes out of 165
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      1.66s 42.89%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0%     0%      1.66s 42.89%  crypto/internal/fips140/sha256.block
+     1.66s 42.89% 42.89%      1.66s 42.89%  crypto/internal/fips140/sha256.blockSHANI
+         0     0% 42.89%      1.66s 42.89%  crypto/sha256.Sum256
+         0     0% 42.89%      1.66s 42.89%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.shaHexB
+         0     0% 42.89%      1.34s 34.63%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*fileData).hashChunks.func1
+     1.29s 33.33% 76.23%      1.29s 33.33%  internal/runtime/syscall/linux.Syscall6
+         0     0% 76.23%      1.29s 33.33%  syscall.RawSyscall6
+         0     0% 76.23%      0.79s 20.41%  net/http.(*persistConn).writeLoop
+         0     0% 76.23%      0.77s 19.90%  net/http.(*Request).write
+         0     0% 76.23%      0.76s 19.64%  syscall.Syscall
+         0     0% 76.23%      0.73s 18.86%  bufio.(*Writer).ReadFrom
+         0     0% 76.23%      0.73s 18.86%  io.CopyBuffer
+     0.04s  1.03% 77.26%      0.73s 18.86%  io.copyBuffer
+         0     0% 77.26%      0.73s 18.86%  net/http.(*transferWriter).doBodyCopy
+         0     0% 77.26%      0.73s 18.86%  net/http.(*transferWriter).writeBody
+     0.01s  0.26% 77.52%      0.73s 18.86%  net/http.persistConnWriter.ReadFrom
+         0     0% 77.52%      0.72s 18.60%  io.Copy (inline)
+         0     0% 77.52%      0.72s 18.60%  net.(*TCPConn).ReadFrom
+         0     0% 77.52%      0.72s 18.60%  net.(*TCPConn).readFrom
+         0     0% 77.52%      0.72s 18.60%  net.genericReadFrom
+         0     0% 77.52%      0.60s 15.50%  internal/poll.ignoringEINTRIO (inline)
+         0     0% 77.52%      0.58s 14.99%  net.(*conn).Write
+     0.01s  0.26% 77.78%      0.58s 14.99%  net.(*netFD).Write
+     0.01s  0.26% 78.04%      0.57s 14.73%  internal/poll.(*FD).Write
+         0     0% 78.04%      0.56s 14.47%  syscall.Write (inline)
+         0     0% 78.04%      0.56s 14.47%  syscall.write
+         0     0% 78.04%      0.54s 13.95%  syscall.Syscall6
+         0     0% 78.04%      0.51s 13.18%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*fileData).upload.func1
+         0     0% 78.04%      0.51s 13.18%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.(*fileData).wbQueue.func1
+         0     0% 78.04%      0.51s 13.18%  github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2.wbStart.func1.1
+         0     0% 78.04%      0.48s 12.40%  github.com/hanwen/go-fuse/v2/fuse.(*Server).loop
+         0     0% 78.04%      0.41s 10.59%  internal/poll.(*FD).Pread
+         0     0% 78.04%      0.41s 10.59%  internal/poll.(*FD).Pread.func1 (inline)
+         0     0% 78.04%      0.41s 10.59%  internal/poll.ignoringEINTR2[go.shape.int] (inline)
+         0     0% 78.04%      0.41s 10.59%  os.(*File).ReadAt
+         0     0% 78.04%      0.41s 10.59%  os.(*File).pread (inline)
+         0     0% 78.04%      0.41s 10.59%  syscall.Pread (inline)
+         0     0% 78.04%      0.41s 10.59%  syscall.pread
+         0     0% 78.04%      0.32s  8.27%  github.com/hanwen/go-fuse/v2/fuse.(*Server).handleRequest
+     0.01s  0.26% 78.29%      0.32s  8.27%  runtime.mallocgc
+         0     0% 78.29%      0.31s  8.01%  github.com/hanwen/go-fuse/v2/fuse.(*protocolServer).handleRequest
+         0     0% 78.29%      0.31s  8.01%  github.com/hanwen/go-fuse/v2/fuse.(*protocolServer).handleRequest.func1
+         0     0% 78.29%      0.28s  7.24%  github.com/hanwen/go-fuse/v2/fs.(*rawBridge).Writev
+         0     0% 78.29%      0.28s  7.24%  github.com/hanwen/go-fuse/v2/fuse.doWrite
