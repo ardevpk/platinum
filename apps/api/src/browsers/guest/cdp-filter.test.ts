@@ -957,6 +957,10 @@ test('private contexts: a client hears of none of their targets, and an auto-att
   // A page's own child (an iframe auto-attached on the client's session) is judged the same way.
   expect(e({ method: 'Target.attachedToTarget', sessionId: 'S', params: { sessionId: 'HS2', targetInfo: info('P3', PRIV, 'iframe'), waitingForDebugger: false } })).toBeNull();
   expect(st.outbox.at(-1)).toEqual({ method: 'Target.detachFromTarget', params: { sessionId: 'HS2' }, sessionId: 'S' });
+  // A window the login's page opens (a page with an opener) is only detached: the login component alone lets it go.
+  const n = st.outbox.length;
+  expect(e({ method: 'Target.attachedToTarget', params: { sessionId: 'HS3', targetInfo: { ...info('P4', PRIV), openerId: 'P2' }, waitingForDebugger: true } })).toBeNull();
+  expect(st.outbox.slice(n)).toEqual([{ method: 'Target.detachFromTarget', params: { sessionId: 'HS3' }, sessionId: undefined }]);
 });
 
 test('private contexts: a command naming one of their targets or the context is answered as Chromium answers an unknown one', () => {

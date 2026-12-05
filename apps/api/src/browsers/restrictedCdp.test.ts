@@ -105,7 +105,10 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // Generation 3 stays with #3923's filter changes merged in (its per-answer filter, private contexts, remote
 // objects): no guest was ever recorded at 3 before this merge (#4063 was unmerged), and every browser made
 // before it is recorded null, so stale, and upgraded to this filter either way.
-const PINNED = { generation: 3, filter: 'f43ca2d6e2e2295b229fb9e7609db0a857e757083e70d083192164bc0ecacde4', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+// It stays 3 with a login window left held (a private page with an opener, only detached): the CDP
+// proxy's half of that ships only with a new guest, so an in-place upgrade of the filter alone
+// would restart every restricted browser without holding the window.
+const PINNED = { generation: 3, filter: 'e828190e5ef76db842e762635ac5cacf56e80511b3751b3d8ede780cc2185a43', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {

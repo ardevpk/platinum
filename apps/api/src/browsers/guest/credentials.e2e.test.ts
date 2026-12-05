@@ -97,8 +97,6 @@ let SITE = '', ORIGIN = '';
 /** Every GET another origin got, and whether it carried the username, the password or a code
  *  (in its URL, decoded, or its Referer). */
 const gets: { path: string; carried: boolean }[] = [];
-/** Every request the site got, in order of arrival (method and path). */
-const order: string[] = [];
 const carriesAny = (text: string) => {
   const all = [text, decodeURIComponent(text.replace(/\+/g, ' '))];
   return [USERNAME, PASSWORD, ...totpWindows(parseTotp(TOTP_SECRET)).map((w) => w.code)].some((v) => all.some((t) => t.includes(v)));
@@ -107,7 +105,6 @@ const carriesAny = (text: string) => {
 async function handle(req: Request): Promise<Response> {
   const u = new URL(req.url);
   const host = (req.headers.get('host') ?? '').split(':')[0];
-  order.push(`${req.method} ${u.pathname}`);
   if (host !== HOST && req.method === 'GET' && u.pathname !== '/favicon.ico') gets.push({ path: u.pathname, carried: carriesAny(u.pathname + u.search + '\n' + (req.headers.get('referer') ?? '')) });
   agents.set(`${req.method} ${u.pathname}`, req.headers.get('user-agent') ?? '');
   const at = (h: string, p: string) => `https://${h}:${site.port}${p}`;
@@ -524,9 +521,12 @@ async function direct() {
   await new Promise((r) => { w.onopen = r; });
   let id = 0;
   const pend = new Map<number, (m: Msg) => void>();
-  w.onmessage = (m) => { const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); };
-  const call = (method: string, params: object = {}) => new Promise<Msg>((r) => { const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params })); });
-  return { call, close: () => w.close() };
+  const events = new Set<(m: Msg) => void>();
+  w.onmessage = (m) => { const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); else for (const h of events) h(x); };
+  const call = (method: string, params: object = {}, sessionId?: string) => new Promise<Msg>((r) => {
+    const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
+  });
+  return { call, events, close: () => w.close() };
 }
 const stolen = () => posts.filter((p) => p.host !== HOST && p.carriedSecret);
 
@@ -692,28 +692,74 @@ test.skipIf(!chrome)('N4: a page script sending each value elsewhere (beacon, ke
   expect(gets.filter((g) => g.path === '/popupget')).toEqual([]);
 }, 60_000);
 
-test.skipIf(!chrome)('N2: a window the login page opens is caught before anything is typed: it carries nothing, and asks nothing after', async () => {
-  // Opened while the login page loads, with no value in it. The component holds every new page of
-  // the login's context (browser-wide auto-attach, waiting for the debugger) and refuses its requests
-  // from the moment it sees it, which is before it has typed anything (the attach comes on the same
-  // connection before the page's load event). Chromium 159 lets a held page run on the first release
-  // of ANY session holding it, and the proxy's fingerprint session releases every new page once it is
-  // prepared: on a loaded machine the window's first navigation (and what it asks right after) can
-  // leave before the component's Fetch takes it (CI 2026-12-05, #3994's head, twice). The page's own
-  // script can send that same request, so no more leaves than the page can send; the exact guarantee
-  // is the known residual below.
-  posts.length = 0; gets.length = 0; order.length = 0;
+test.skipIf(!chrome)('N2: a window the login page opens never gets a request out', async () => {
+  // Opened while the login page loads, with no value in it: held from its start (the component's
+  // browser-wide auto-attach, waiting for the debugger), and closed before its first request.
+  posts.length = 0; gets.length = 0;
   const r = await runLogin({ url: `${SITE}/login-opens` });
   await Bun.sleep(1200);
   expect(r.answer.status).toBe('logged_in');
-  const opened = order.map((x, i) => [x, i] as const).filter(([x]) => x.startsWith('GET /opened'));
-  const firstSubmit = order.indexOf('POST /session');
-  expect(firstSubmit).toBeGreaterThan(-1);
-  // Caught before the first value was submitted: the self-reloading window asked nothing after it.
-  expect(opened.filter(([, i]) => i > firstSubmit).map(([x]) => x)).toEqual([]);
-  // And no request of it carried a value.
-  expect(gets.filter((g) => g.path.startsWith('/opened') && g.carried)).toEqual([]);
+  expect(gets.map((g) => g.path).filter((p) => p.startsWith('/opened'))).toEqual([]);
 }, 60_000);
+
+/** The login component's hold on a window its page opens (credentialGuest.ts openTab and
+ *  closeNewWindows, in that order, on Chromium's own port), with its answer to the window's attach
+ *  `late` ms late, as on a loaded machine; with `agent`, a restricted client of the proxy
+ *  auto-attached browser-wide, waiting for the debugger, meanwhile. Chromium runs a window opened
+ *  with its opener on the FIRST release of any session holding it: the proxy's fingerprint session
+ *  and the filter (for that client) must leave it held for the component. What reached the site. */
+async function heldWindow(late: number, agent: boolean) {
+  gets.length = 0;
+  const c = agent ? await client() : null;
+  if (c) expect((await c.call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })).error).toBeUndefined();
+  const d = await direct();
+  const { result: { browserContextId: ctx } } = await d.call('Target.createBrowserContext', { disposeOnDetach: true });
+  writeFileSync(join(privateDir, ctx), '');
+  const { result: { targetId: tab } } = await d.call('Target.createTarget', { url: 'about:blank', browserContextId: ctx });
+  const { result: { sessionId: s } } = await d.call('Target.attachToTarget', { targetId: tab, flatten: true });
+  const caught = new Set<string>();
+  let paused = 0;
+  d.events.add(async (m) => {
+    if (m.method === 'Fetch.requestPaused' && caught.has(m.sessionId!)) {
+      paused++;
+      d.call('Fetch.failRequest', { requestId: m.params.requestId, errorReason: 'BlockedByClient' }, m.sessionId);
+      return;
+    }
+    if (m.method !== 'Target.attachedToTarget' || m.sessionId) return;
+    const t = m.params.targetInfo, ps = m.params.sessionId;
+    if (t.browserContextId !== ctx || t.targetId === tab) { d.call('Runtime.runIfWaitingForDebugger', {}, ps).then(() => d.call('Target.detachFromTarget', { sessionId: ps })); return; }
+    caught.add(ps);
+    await Bun.sleep(late);
+    await d.call('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, ps);
+    await d.call('Runtime.runIfWaitingForDebugger', {}, ps);
+    await Bun.sleep(200);
+    await d.call('Target.closeTarget', { targetId: t.targetId });
+  });
+  await d.call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'page' }] });
+  await d.call('Page.navigate', { url: `${SITE}/login-opens` }, s);
+  // Until both windows' first requests met the component's Fetch (the later window opens only once
+  // the first is let go: they share the page's renderer), then long enough for a window let run to ask.
+  for (const end = Date.now() + 2 * late + 5000; paused < 2 && Date.now() < end;) await Bun.sleep(50);
+  await Bun.sleep(500);
+  await d.call('Target.disposeBrowserContext', { browserContextId: ctx });
+  rmSync(join(privateDir, ctx), { force: true });
+  d.close(); c?.close();
+  return { caught: caught.size, paused, out: gets.map((g) => g.path).filter((p) => p.startsWith('/opened')) };
+}
+
+test.skipIf(!chrome)('N2: a window the login page opens stays held until the login component lets it go: none of its requests leaves, with the component 300 or 1500 ms late', async () => {
+  const runs: object[] = [];
+  for (const agent of [false, true]) {
+    for (const late of [300, 1500]) {
+      const r = await heldWindow(late, agent);
+      console.log(`[browser-credentials] held window, component ${late} ms late${agent ? ', restricted client attached' : ''}: ${r.caught} caught, ${r.paused} paused, ${r.out.length} out`);
+      // Both windows were caught (one as the page loads, one 900 ms later) and their requests met
+      // the component's Fetch: none reached the network.
+      runs.push({ agent, late, caught: r.caught >= 2, paused: r.paused >= 2, out: r.out.length });
+    }
+  }
+  expect(runs).toEqual([false, true].flatMap((agent) => [300, 1500].map((late) => ({ agent, late, caught: true, paused: true, out: 0 }))));
+}, 90_000);
 
 test.skipIf(!chrome)('N5: with certificate checks off another way, an insecure script that arrives while the login runs gets no value and no code', async () => {
   const d = await direct();
@@ -771,16 +817,6 @@ test.skip('known residual: a page script sends each value over a WebSocket', asy
   await runLogin({ url: `${SITE}/login-js?k=ws` });
   await Bun.sleep(700);
   expect(gets.filter((g) => g.path === '/ws')).toEqual([]);
-});
-// Chromium runs a held page on the first release of any session holding it (the proxy's fingerprint
-// session releases at once), so a window opened as the page loads can get its first request out
-// before the component's Fetch takes it on a loaded machine. Fails when the component is slower
-// than the proxy (deterministic with a 300 ms delay before closeNewWindows's Fetch.enable).
-test.skip('known residual: a window the login page opens gets no request out at all', async () => {
-  posts.length = 0; gets.length = 0;
-  await runLogin({ url: `${SITE}/login-opens` });
-  await Bun.sleep(1200);
-  expect(gets.map((g) => g.path).filter((p) => p.startsWith('/opened'))).toEqual([]);
 });
 test.skip('known residual: a page script sends each value base64-encoded in an image GET', async () => {
   posts.length = 0; gets.length = 0;
