@@ -10,7 +10,7 @@
 import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { and, count, desc, eq, inArray, isNull, like, lt, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull, like, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, templates } from '../db/schema';
 import { browsers } from './schema';
@@ -451,6 +451,8 @@ async function checkThenRelease(
     const code = e instanceof BrowserError ? e.code : 'browser_init_failed';
     await execInvm(sandboxId, exitRefuseCmd(code), 10_000).catch(() => {});
     console.warn(`[browsers] ${id}: answered at restore, then failed: ${code}: ${why}`);
+    // Marked first: a delete failAndClean cannot make is retried by retryStrandedCleanups.
+    await markForCleanup(sandboxId, 'after_answer').catch(() => {});
     await failAndClean(auth, id, why).catch((err) => console.warn('[browsers] cleanup', id, (err as Error).message));
     void auditRaw({
       orgId: auth.orgId, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null, action: 'browser.create',
@@ -1096,26 +1098,35 @@ export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> 
   return ids;
 }
 
-const STRANDED_BATCH = 50;
+/** The stranded-start reaper's knobs (a settings object, so a test can shrink them). */
+export const STRANDED = {
+  /** Browsers read per pass, oldest first. */
+  batch: 50,
+  /** A browser left for later (a silent guest, a sandbox not running) is not read again for this
+   *  long, so a batch of those never starves the ones behind it. In this process only: a new
+   *  leader reads them once more. */
+  leaveMs: 30 * 60_000,
+  /** Tries at deleting the sandbox of a browser it failed (or a failed early answer's), counted on
+   *  the sandbox (CLEANUP_KEY), before it stops and audits that it gave up. */
+  cleanupTries: 5,
+};
+const leftUntil = new Map<string, number>();
+/** Tests: forget the browsers left for later. */
+export function resetStrandedLeft(): void { leftUntil.clear(); }
+
+/** On the sandbox of a browser failed by a path that cleans it up itself (the stranded-start reaper,
+ *  an early answer's failed check): why, and how often its delete was tried. retryStrandedCleanups
+ *  reads it, so a delete that failed once is not left billing until someone deletes the browser. */
+export const CLEANUP_KEY = 'browser_cleanup';
+async function markForCleanup(sandboxId: string, reason: 'stranded_start' | 'after_answer'): Promise<void> {
+  await db.execute(sql`UPDATE sandboxes SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), ${`{${CLEANUP_KEY}}`}::text[],
+    jsonb_build_object('reason', ${reason}::text, 'tries', 1::int, 'at', ${new Date().toISOString()}::text))
+    WHERE id = ${sandboxId} AND deleted_at IS NULL`);
+}
+
 /** A system caller acting for the org that owns the browser, as the lifetime expiry does (expiry.ts). */
 const ownerOf = (orgId: string): AuthCtx => ({ orgId, apiKeyId: null, role: 'org', orgRole: 'owner' } as AuthCtx);
 
-/**
- * Browsers still `starting` STARTING_STALE_MS after their create began, so no create is still on
- * them: the control plane that made them died (a deploy, a crash) before it marked them ready or
- * failed, and their sandbox kept running and billing. Runs whatever browsers.answer_at_restore says:
- * a create without it can be left the same way. The guest decides, and nothing is destroyed on a
- * guess:
- *   - released (exit-released: an early answer's check passed and clients were let through):
- *     marked ready;
- *   - held, but the row records the exit its check found (exit_ip): the check passed and only the
- *     release was lost, so the release is retried, and the browser marked ready once it lands;
- *   - held with no recorded exit, refused, or never held: never handed out ready (its ready_at is
- *     NULL in the very UPDATE that fails it), failed and its sandbox deleted, as a failed create is;
- *   - a running sandbox whose guest does not answer, or a sandbox that is not running: left for the
- *     next pass.
- * A browser that became ready or failed after the read is left as it is (each write is guarded).
- */
 /** Marks a browser failed only if it was never made ready (and is not failed or deleted), in one
  *  UPDATE; the row when it did, null when the browser changed since it was read. The proof the
  *  stranded-start reaper's delete rests on (destruction.ts never-handed-out). */
@@ -1126,13 +1137,34 @@ async function failNeverReady(id: string, why: string): Promise<Row | null> {
   return row ?? null;
 }
 
+/**
+ * Browsers still `starting` STARTING_STALE_MS after their create began, so no create is still on
+ * them: the control plane that made them died (a deploy, a crash) before it marked them ready or
+ * failed, and their sandbox kept running and billing. Runs whatever browsers.answer_at_restore says:
+ * a create without it can be left the same way. Oldest first, STRANDED.batch a pass. The guest
+ * decides, and nothing is destroyed on a guess:
+ *   - released (exit-released: an early answer's check passed and clients were let through):
+ *     marked ready;
+ *   - held, but the row records the exit its check found (exit_ip): the check passed and only the
+ *     release was lost, so the release is retried, and the browser marked ready once it lands;
+ *   - held with no recorded exit, refused, or never held: never handed out ready (its ready_at is
+ *     NULL in the very UPDATE that fails it), failed and its sandbox deleted, as a failed create is;
+ *   - a running sandbox whose guest does not answer, or a sandbox that is not running: left, and not
+ *     read again for STRANDED.leaveMs.
+ * A browser that became ready or failed after the read is left as it is (each write is guarded).
+ */
 export async function reapStrandedStarts(now = new Date()): Promise<{ ready: string[]; failed: string[]; skipped: string[] }> {
   const cutoff = new Date(now.getTime() - STARTING_STALE_MS);
+  for (const [id, until] of leftUntil) if (until <= now.getTime()) leftUntil.delete(id);
+  const left = [...leftUntil.keys()];
   const rows = await db.select({ row: browsers, state: sandboxes.state, sbxDeleted: sandboxes.deletedAt }).from(browsers)
     .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
-    .where(and(isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.readyAt), lt(browsers.createdAt, cutoff)))
-    .limit(STRANDED_BATCH);
+    .where(and(isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.readyAt), lt(browsers.createdAt, cutoff),
+      left.length ? notInArray(browsers.id, left) : undefined))
+    .orderBy(asc(browsers.createdAt))
+    .limit(STRANDED.batch);
   const out = { ready: [] as string[], failed: [] as string[], skipped: [] as string[] };
+  const leave = (id: string) => { out.skipped.push(id); leftUntil.set(id, now.getTime() + STRANDED.leaveMs); };
   const stillStarting = (id: string) => and(eq(browsers.id, id), isNull(browsers.readyAt), isNull(browsers.failedAt), isNull(browsers.deletedAt));
   const markReady = async (id: string) => {
     const at = new Date();
@@ -1142,19 +1174,20 @@ export async function reapStrandedStarts(now = new Date()): Promise<{ ready: str
   for (const { row: b, state, sbxDeleted } of rows) {
     const gone = !b.sandboxId || !state || !!sbxDeleted || state === 'deleted';
     if (!gone) {
-      if (state !== 'running') { out.skipped.push(b.id); continue; }
+      if (state !== 'running') { leave(b.id); continue; }
       const seen = await exitState(b.sandboxId!);
-      if (seen === null) { out.skipped.push(b.id); continue; }
+      if (seen === null) { leave(b.id); continue; }
       if (seen === 'released') { await markReady(b.id); continue; }
       if (seen === 'held' && (b.proxy as { exit_ip?: unknown } | null)?.exit_ip) {
         const released = await retried(() => releaseExitHold(b.sandboxId!)).then(() => true, () => false);
-        if (released) await markReady(b.id); else out.skipped.push(b.id);
+        if (released) await markReady(b.id); else leave(b.id);
         continue;
       }
     }
     // Held with no recorded exit, refused, never held, or its sandbox already gone.
     const failed = await failNeverReady(b.id, b.lastError ?? INTERRUPTED);
     if (!failed) continue;
+    if (!gone) await markForCleanup(b.sandboxId!, 'stranded_start');
     // DESTROY(browser-stranded-start): only a browser failNeverReady found never ready, in the same UPDATE.
     await deleteSandboxes(ownerOf(b.orgId), failed).catch((e) => console.warn('[browsers] stranded start cleanup', b.id, (e as Error).message));
     void auditRaw({
@@ -1164,8 +1197,56 @@ export async function reapStrandedStarts(now = new Date()): Promise<{ ready: str
     out.failed.push(b.id);
   }
   if (out.ready.length || out.failed.length || out.skipped.length) {
-    console.log(`[browsers] stranded starts: ${out.ready.length} marked ready, ${out.failed.length} failed and cleaned, ${out.skipped.length} left for the next pass`);
+    console.log(`[browsers] stranded starts: ${out.ready.length} marked ready, ${out.failed.length} failed and cleaned, ${out.skipped.length} left for later`);
   }
+  return out;
+}
+
+/** Failed browsers, never made ready, whose sandbox is still there and carries CLEANUP_KEY with
+ *  tries left, oldest failure first: the deletes that did not land. */
+async function failedNeverReady(limit: number) {
+  return db.select({ row: browsers, tries: sql<number>`COALESCE((${sandboxes.metadata} -> ${CLEANUP_KEY} ->> 'tries')::int, 1)` }).from(browsers)
+    .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(isNotNull(browsers.failedAt), isNull(browsers.readyAt), isNull(sandboxes.deletedAt), ne(sandboxes.state, 'deleted'),
+      sql`${sandboxes.metadata} ? ${CLEANUP_KEY}`,
+      sql`COALESCE((${sandboxes.metadata} -> ${CLEANUP_KEY} ->> 'tries')::int, 1) < ${STRANDED.cleanupTries}`))
+    .orderBy(asc(browsers.failedAt))
+    .limit(limit);
+}
+
+/**
+ * The second half of a cleanup: a browser the stranded-start reaper failed, or an early answer whose
+ * check failed, had its sandbox delete refused or lost (failAndClean only logs that). Its sandbox
+ * would run and bill until someone deleted the browser. Each pass tries again, at most
+ * STRANDED.cleanupTries times in all, counted on the sandbox; one audit row when it lands, one
+ * when it gives up.
+ */
+export async function retryStrandedCleanups(): Promise<{ cleaned: string[]; gaveUp: string[] }> {
+  const out = { cleaned: [] as string[], gaveUp: [] as string[] };
+  for (const { row: b, tries } of await failedNeverReady(STRANDED.batch)) {
+    // The try is counted before it is made, and only by the pass that moved the count.
+    const counted = await db.execute(sql`UPDATE sandboxes SET metadata = jsonb_set(metadata, ${`{${CLEANUP_KEY},tries}`}::text[], to_jsonb(${tries + 1}::int))
+      WHERE id = ${b.sandboxId} AND deleted_at IS NULL AND COALESCE((metadata -> ${CLEANUP_KEY} ->> 'tries')::int, 1) = ${tries}
+      RETURNING id`) as unknown as { id: string }[];
+    if (!counted.length) continue;
+    let ok = true;
+    try {
+      // DESTROY(browser-stranded-cleanup-retry): only a browser failedNeverReady found failed and never ready.
+      await deleteSandboxes(ownerOf(b.orgId), b);
+    } catch (e) {
+      ok = false;
+      console.warn('[browsers] cleanup retry', b.id, (e as Error).message);
+    }
+    if (ok) out.cleaned.push(b.id);
+    else if (tries + 1 >= STRANDED.cleanupTries) out.gaveUp.push(b.id);
+    if (ok || tries + 1 >= STRANDED.cleanupTries) {
+      void auditRaw({
+        orgId: b.orgId, action: 'browser.delete', resourceType: 'browser', resourceId: b.id, actorType: 'system',
+        status: ok ? 'ok' : 'error', metadata: { cleanup_retry: true, tries: tries + 1, sandbox_id: b.sandboxId },
+      });
+    }
+  }
+  if (out.cleaned.length || out.gaveUp.length) console.log(`[browsers] cleanup retries: ${out.cleaned.length} sandbox(es) deleted, ${out.gaveUp.length} given up`);
   return out;
 }
 
@@ -1177,6 +1258,9 @@ export function startBrowserOrphanReaper(isLeader: () => boolean): void {
   setInterval(() => {
     if (!isLeader()) return;
     reapOrphanedBrowsers().catch((e: any) => console.warn(`[browsers] orphan reaper failed: ${e?.message ?? e}`));
-    reapStrandedStarts().catch((e: any) => console.warn(`[browsers] stranded-start reaper failed: ${e?.message ?? e}`));
+    reapStrandedStarts()
+      .catch((e: any) => console.warn(`[browsers] stranded-start reaper failed: ${e?.message ?? e}`))
+      .then(() => retryStrandedCleanups())
+      .catch((e: any) => console.warn(`[browsers] cleanup retries failed: ${e?.message ?? e}`));
   }, 5 * 60_000).unref?.();
 }

@@ -48,6 +48,8 @@ type ExitFiles = { hold: boolean; released: boolean; refused: string | null };
 const guestFiles = new Map<string, ExitFiles>();
 const filesOf = (sid: string): ExitFiles => { let f = guestFiles.get(sid); if (!f) { f = { hold: false, released: false, refused: null }; guestFiles.set(sid, f); } return f; };
 let releaseFailures = 0;
+// How many sandbox DELETEs to refuse (500) before one lands.
+let deleteFailures = 0;
 // Guests whose exit-state query does not answer, and a hook run when one is asked (a race to stage).
 const silentGuests = new Set<string>();
 let onExitState: ((sid: string) => Promise<void>) | null = null;
@@ -77,6 +79,7 @@ mock.module('../compat/core/dispatch', () => ({
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
+      if (deleteFailures > 0) { deleteFailures--; return { status: 500, body: { error: 'host unreachable', code: 'internal_error' } }; }
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
     }
@@ -178,7 +181,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
-const { EARLY_CHECK, drainBrowserFinishes, reapStrandedStarts } = await import('../browsers/service');
+const { EARLY_CHECK, STRANDED, drainBrowserFinishes, reapStrandedStarts, resetStrandedLeft, retryStrandedCleanups } = await import('../browsers/service');
 const { flushAudit } = await import('../audit');
 const { GEO_LOOKUP_URL, EXIT_CHECK_URL } = await import('../browsers/proxy');
 const { K, loadConfig, setConfig } = await import('../config');
@@ -476,7 +479,8 @@ async function earlyOn() {
   exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 }
 async function earlyOff() {
-  probeGate = null; releaseFailures = 0; EARLY_CHECK.capMs = 25_000;
+  probeGate = null; releaseFailures = 0; deleteFailures = 0; EARLY_CHECK.capMs = 25_000;
+  STRANDED.batch = 50; STRANDED.cleanupTries = 5; resetStrandedLeft();
   via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
   proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
   exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
@@ -671,6 +675,96 @@ dbTest('stranded starts: released or checked-but-held is made ready, unchecked h
     expect(audited).toEqual([held.body.id, plain.body.id].sort());
   } finally { open(); silentGuests.clear(); onExitState = null; await earlyOff(); }
 }, 40_000);
+
+const sbxState = async (sid: string) => (await pg`SELECT state FROM sandboxes WHERE id = ${sid}`)[0].state;
+const deletesOf = (sid: string) => calls.filter((c) => c.method === 'DELETE' && c.path === `/${sid}`).length;
+const stranded = async (b: { body: any }, minutesAgo: number) =>
+  pg`UPDATE browsers SET ready_at = NULL, created_at = now() - make_interval(mins => ${minutesAgo}) WHERE id = ${b.body.id}`;
+
+dbTest('stranded starts: oldest first, and one left for later does not take the batch from the ones behind it', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    STRANDED.batch = 1;
+    probeGate = new Promise((r) => { open = r; });
+    const older = await managedDe('hard-starve-silent');
+    const newer = await managedDe('hard-starve-held');
+    await stranded(older, 8); await stranded(newer, 6);
+    silentGuests.add(older.body.sandbox_id);
+    const first = await reapStrandedStarts();
+    expect(first).toEqual({ ready: [], failed: [], skipped: [older.body.id] });
+    const second = await reapStrandedStarts();
+    expect(second.failed).toEqual([newer.body.id]);
+    expect(await sbxState(newer.body.sandbox_id)).toBe('deleted');
+    expect(await sbxState(older.body.sandbox_id)).toBe('running');
+  } finally { open(); silentGuests.clear(); await earlyOff(); }
+}, 30_000);
+
+dbTest('a cleanup that did not land is retried on the next pass and audited once', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    // The stranded-start reaper fails a browser; its first delete is refused.
+    probeGate = new Promise((r) => { open = r; });
+    const reaped = await managedDe('hard-retry-reaped');
+    await stranded(reaped, 6);
+    deleteFailures = 1;
+    expect((await reapStrandedStarts()).failed).toEqual([reaped.body.id]);
+    expect(await sbxState(reaped.body.sandbox_id)).toBe('running');
+    // Its own create's check (held open above) finishes before the next case starts.
+    open(); probeGate = null;
+    expect(await drainBrowserFinishes(5000)).toBe(0);
+    // An early answer whose check fails; its delete is refused too.
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    probeGate = new Promise((r) => { open = r; });
+    const late = await managedDe('hard-retry-late');
+    deleteFailures = 1;
+    open(); probeGate = null;
+    expect(await eventually(async () => !!(await failedRow(late.body.id))?.failed_at)).toBe(true);
+    expect(await eventually(() => deleteFailures === 0)).toBe(true);
+    expect(await sbxState(late.body.sandbox_id)).toBe('running');
+    // The next pass deletes both, and says so once each.
+    const r = await retryStrandedCleanups();
+    expect(r.cleaned.sort()).toEqual([reaped.body.id, late.body.id].sort());
+    expect([await sbxState(reaped.body.sandbox_id), await sbxState(late.body.sandbox_id)]).toEqual(['deleted', 'deleted']);
+    expect(await retryStrandedCleanups()).toEqual({ cleaned: [], gaveUp: [] });
+    await flushAudit();
+    const audits = await pg`SELECT resource_id, status FROM audit_events WHERE org_id = ${orgA} AND action = 'browser.delete'
+      AND metadata->>'cleanup_retry' = 'true' AND resource_id = ANY(${[reaped.body.id, late.body.id]})`;
+    expect(audits.map((a: any) => `${a.resource_id}:${a.status}`).sort())
+      .toEqual([reaped.body.id, late.body.id].map((id) => `${id}:ok`).sort());
+  } finally { open(); await earlyOff(); }
+}, 30_000);
+
+dbTest('a cleanup that never lands stops after its tries and audits that it gave up, once', async () => {
+  await earlyOn();
+  let open = () => {};
+  try {
+    STRANDED.cleanupTries = 3;
+    probeGate = new Promise((r) => { open = r; });
+    const never = await managedDe('hard-giveup');
+    await stranded(never, 6);
+    const sid = never.body.sandbox_id;
+    deleteFailures = 1000;
+    expect((await reapStrandedStarts()).failed).toEqual([never.body.id]);
+    expect(deletesOf(sid)).toBe(1);
+    const r1 = await retryStrandedCleanups();
+    const r2 = await retryStrandedCleanups();
+    const r3 = await retryStrandedCleanups();
+    expect([r1.gaveUp, r2.gaveUp, r3.gaveUp]).toEqual([[], [never.body.id], []]);
+    // 1 by the reaper + 2 retries = cleanupTries, then no more.
+    expect(deletesOf(sid)).toBe(3);
+    expect(await sbxState(sid)).toBe('running');
+    await flushAudit();
+    const audits = await pg`SELECT status FROM audit_events WHERE org_id = ${orgA} AND action = 'browser.delete'
+      AND metadata->>'cleanup_retry' = 'true' AND resource_id = ${never.body.id}`;
+    expect(audits.map((a: any) => a.status)).toEqual(['error']);
+  } finally {
+    open(); deleteFailures = 0;
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id IN (SELECT sandbox_id FROM browsers WHERE org_id = ${orgA} AND name = 'hard-giveup')`;
+    await earlyOff();
+  }
+}, 30_000);
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);

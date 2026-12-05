@@ -150,8 +150,10 @@ type Safety =
   | 'not-a-sandbox'
   /**
    * A browser's sandbox whose browser was never made ready: the browser is failed through
-   * browsers/service.ts failNeverReady(), one UPDATE that requires its row's ready_at to be NULL
-   * (exitStep.guard.test.ts holds it to that), and the sandbox is deleted only when it returned the row. No client was ever handed the browser ready, so it
+   * browsers/service.ts failNeverReady(), one UPDATE that requires its row's ready_at to be NULL,
+   * and the sandbox is deleted only when it returned the row; or a later retry of that delete picks
+   * it through failedNeverReady(), which requires failed_at set and ready_at NULL
+   * (exitStep.guard.test.ts holds both to that). No client was ever handed the browser ready, so it
    * holds nothing a caller made in it.
    */
   | 'never-handed-out'
@@ -240,6 +242,13 @@ export const DESTROY_SITES = {
        + 'refused or never-held, or its sandbox is already gone; a guest that says released, or held with a recorded exit, is '
        + 'marked ready instead, and a silent guest or a sandbox not running is left for the next pass. The fail mark is one guarded '
        + 'UPDATE (ready_at, failed_at and deleted_at all NULL) returning the row, and only a returned row is cleaned up and audited.',
+  },
+  'browser-stranded-cleanup-retry': {
+    file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
+    why: 'retryStrandedCleanups (region leader, every 5 min) deletes again the sandbox of a browser that failed and was never '
+       + 'made ready, when the stranded-start reaper or a failed early-answer check marked it for cleanup (sandbox metadata '
+       + 'browser_cleanup) and its first delete did not land. At most 5 tries in all, counted on the sandbox by a guarded UPDATE '
+       + 'before each; one audit row when it lands, one when it gives up.',
   },
   'browser-orphan-row-deleted': {
     file: 'browsers/service.ts', sites: 1, safety: 'not-a-sandbox',

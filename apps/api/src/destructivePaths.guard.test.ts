@@ -195,7 +195,7 @@ test('DESTROY_SITES matches the source exactly — file and line count', () => {
 const PROOFS: Partial<Record<string, { token: string; what: string }>> = {
   'restorable-checked': { token: 'RESTORABLE', what: 'filter on RESTORABLE' },
   'never-held-data': { token: 'neverHeldData(', what: 'call neverHeldData()' },
-  'never-handed-out': { token: 'failNeverReady(', what: 'fail the browser through failNeverReady() (its UPDATE requires ready_at IS NULL)' },
+  'never-handed-out': { token: 'NeverReady(', what: 'fail the browser through failNeverReady() or pick it through failedNeverReady() (both require ready_at IS NULL)' },
 };
 
 test('a safe label is backed by the proof at that site, not merely in that file', () => {

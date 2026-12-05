@@ -69,6 +69,13 @@ test('the check after an early answer ends before the guest stops holding its cl
   expect(cap).toBeLessThan(hold);
 });
 
+test('failedNeverReady picks only failed browsers that were never made ready', () => {
+  const fn = body(service, 'async function failedNeverReady(');
+  expect(fn).toContain('isNull(browsers.readyAt)');
+  expect(fn).toContain('isNotNull(browsers.failedAt)');
+  expect(fn).toContain('isNull(sandboxes.deletedAt)');
+});
+
 test('failNeverReady fails a browser only while it was never made ready', () => {
   const fn = body(service, 'async function failNeverReady(');
   expect(fn).toContain('isNull(browsers.readyAt)');
