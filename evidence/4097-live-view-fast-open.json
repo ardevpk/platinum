@@ -148,7 +148,7 @@
    "kind": "ci",
    "commit": "9d6dd119fa6f8648a6da8f6f6b8913a307908022",
    "result": "pass",
-   "detail": "apps/web: bunx tsc --noEmit exit 0; bun run lint 0 errors (36 warnings in files this PR does not touch); bun test test 712 pass, 0 fail, 115 files; every giga unit module 103 modules, 1091 tests, 0 failures (at 7ecef07be; this commit changes one check module, which giga.py ran on Dev). apps/api src/browsers/liveScope.test.ts (its guard reads the dashboard's live view code) 21 pass under bun 1.4.2 after e33361e26; the whole api-unit set the way CI runs it, 4 at a time: 790 of 791 files ok, 0 failed, src/vol/sweepIncremental.test.ts still running (a known local-load timeout, unrelated).",
+   "detail": "apps/web: tsc exit 0; lint 0 errors (36 warnings, untouched files); bun test test 712 pass, 0 fail. Giga unit modules: 103 modules, 1091 tests, 0 failures. api-unit as CI runs it (bun 1.4.2, 4 at a time): 790 of 791 files ok, 0 failed, src/vol/sweepIncremental.test.ts still running (a known local-load timeout); its live view guard (liveScope.test.ts) 21 pass after e33361e26.",
    "source": "cd apps/web && bunx tsc --noEmit -p . && bun run lint && bun test test"
   }
  ],
