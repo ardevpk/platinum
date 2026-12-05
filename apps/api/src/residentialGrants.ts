@@ -44,9 +44,11 @@ export function profileSessionKeyFor(profile: { orgId: string; profileId: string
  *  (residentialTargeting.ts targetedSessionKey; unchanged without). A profile's is
  *  profileSessionKeyFor. */
 export function grantSessionKey(r: { id: string; orgId: string; metadata: unknown }, target: ResidentialTarget): string {
-  const profile = browserProfileOf(r);
-  if (profile) return profileSessionKeyFor(profile, target);
-  return targetedSessionKey(residentialSessionKey(r.id, { country: target.country }), target, sha256);
+  // The session's own number rides on the key: a managed browser whose exit is outside what it asked
+  // for (its country, ASN, or with strict_target its state or city) is moved to the next exit of the
+  // session (browsers/exitSession.ts), and a profile's browsers start on the number its record has.
+  return targetedSessionKey(
+    residentialSessionKey(r.id, { country: target.country, profile: browserProfileOf(r), session: residentialSessionOf(r) }), target, sha256);
 }
 
 /** residential.targeting_enabled: a NEW request may ask for a state, city, ASN or the mobile pool.
@@ -200,6 +202,8 @@ export function browserProfileOf(r: { orgId: string; metadata: unknown }): { org
 export const RESIDENTIAL_PROVIDER_KEY = 'residentialProvider';
 export const RESIDENTIAL_PROVIDER_MOVED_KEY = 'residentialProviderMovedAt';
 const SESSION_STATE_PREFIX = 'residential.session.';
+/** A profile's exit session in one country (browsers/exitSession.ts), pruned with the session records. */
+export const EXIT_SESSION_STATE_PREFIX = 'residential.exit.';
 /** The provider every sandbox that predates the provider list was on. */
 const LEGACY_PROVIDER = 'iproyal';
 /** A profile session's record is touched this often while in use, and pruned after RECORD_TTL_DAYS idle. */
@@ -211,6 +215,24 @@ export interface ResidentialSessionRecord {
   provider: string;
   /** Epoch ms of the session's last move from one provider to another; null = never moved. */
   movedAt: number | null;
+}
+
+// WHICH EXIT OF THE SESSION. A managed browser checks that its exit is in the
+// country it asked for, and asks for another exit when it is not
+// (browsers/exitSession.ts). The provider keeps one exit per session key, so
+// another exit is another key: sandboxes.metadata.residentialSession is the
+// session's number (residentialProxy.ts residentialSessionKey), absent or 0 for
+// the first. A platform key like residentialProvider: callers cannot set it, a
+// fork or clone does not carry it. A browser started from a profile is created
+// with the number the profile's last accepted exit had, so it keeps that exit.
+export const RESIDENTIAL_SESSION_KEY = 'residentialSession';
+/** The highest session number a row is read with; anything else reads as 0. */
+export const MAX_RESIDENTIAL_SESSION = 1_000_000;
+
+/** A sandbox row's session number (0: the session's first exit). */
+export function residentialSessionOf(r: { metadata: unknown }): number {
+  const v = (r.metadata as Record<string, unknown> | null | undefined)?.[RESIDENTIAL_SESSION_KEY];
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= MAX_RESIDENTIAL_SESSION ? v : 0;
 }
 
 /** The provider recorded on a sandbox row, or null. */
@@ -364,11 +386,13 @@ async function touchSessionRecord(key: string): Promise<void> {
   } catch { /* the next grant touches it again */ }
 }
 
-/** Drops profile-session records no grant has touched for RECORD_TTL_DAYS (region leader, billing.ts). */
+/** Drops profile-session records no grant has touched for RECORD_TTL_DAYS, and profiles' exit
+ *  sessions no browser has used for as long (region leader, billing.ts). */
 export async function pruneResidentialSessions(): Promise<void> {
   await db.execute(sql`
     DELETE FROM region_state
-     WHERE key LIKE ${SESSION_STATE_PREFIX + '%'} AND updated_at < now() - make_interval(days => ${RECORD_TTL_DAYS})`);
+     WHERE (key LIKE ${SESSION_STATE_PREFIX + '%'} OR key LIKE ${EXIT_SESSION_STATE_PREFIX + '%'})
+       AND updated_at < now() - make_interval(days => ${RECORD_TTL_DAYS})`);
 }
 
 /** Records the provider a sandbox's grant now comes from on its row; `movedAt`

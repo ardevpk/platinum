@@ -67,6 +67,7 @@ from . import (
     # org secrets — one definition of the projections, shared with the sync
     # client, so the two can never disagree about what is (never) returned.
     _check_allow,
+    _file_name_segment,
     _port_segment,
     _resource_id_segment,
     _resume_query,
@@ -560,6 +561,29 @@ class _AsyncSecrets:
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
+class _AsyncBrowserRecordings:
+    """Session recordings of a browser created with ``record=True``: each running period as an
+    H.264 MP4 of the tab the agent was on."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def list(self, browser_id: str, limit: Optional[int] = None, before: Optional[str] = None) -> dict[str, Any]:
+        """``{rows, has_more}``, newest first. ``before`` (a ``started_at``) pages back."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings", query={"limit": limit, "before": before}))
+
+    async def get(self, browser_id: str, recording_id: str) -> dict[str, Any]:
+        """One recording, with ``url``: the MP4, playable without a credential until
+        ``url_expires_at`` (byte ranges are served). ``None`` until anything of it is stored."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings/{_resource_id_segment(recording_id, 'recording id')}"))
+
+    async def delete(self, browser_id: str, recording_id: str) -> dict[str, Any]:
+        """Erases it now: its key, then its stored chunks."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings/{_resource_id_segment(recording_id, 'recording id')}"))
+
+
 class _AsyncBrowserHandoff:
     """A person takes the browser for a while (2FA, a CAPTCHA), then hands it back.
     While a handoff is active, connections made with the browser's CDP URL (the agent's) lose
@@ -594,13 +618,75 @@ class _AsyncBrowserHandoff:
             json=_compact({"result": result, "note": note})))
 
 
+class _AsyncBrowserDownloads:
+    """What the browser's pages downloaded. The browser sets this up itself: every file a page
+    downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
+    directory and stays there through pause and resume until deleted. At most 256 MiB a file,
+    and 1 GiB and 1000 files in all, are kept."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def list(self, browser_id: str) -> dict[str, Any]:
+        """``{downloads: [{name, size, mime, created_at, sha256}], running: [{name, received_bytes,
+        total_bytes, started_at}], total_bytes, max_file_bytes, max_total_bytes, max_files, truncated}``,
+        newest first. A running download counts toward the caps; one without progress for 3 minutes is
+        cancelled, and ``delete`` of its name cancels it. Needs a running browser and
+        ``browsers:write`` (a site picks the names). A browser started from a sealed profile with
+        full CDP refuses it (403 ``profile_sealed``)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads"))
+
+    async def read(self, browser_id: str, name: str, timeout: Optional[float] = None) -> bytes:
+        """One download's bytes, whole. Needs ``browsers:write`` (a file's bytes are page content)."""
+        return cast("bytes", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}",
+            raw=True, timeout=timeout))
+
+    async def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        """``{"name", "deleted": True}``; with no file of that name, the running downloads of that name
+        are cancelled: ``{"name", "cancelled": n}``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}"))
+
+
+class _AsyncBrowserUploads:
+    """Files put into the browser for a page to upload. ``create`` answers with ``path``, the
+    file's place in the browser: put it on a file input with ``browsers.set_file_input`` (or
+    CDP ``DOM.setFileInputFiles``, Puppeteer's ``uploadFile(path)``). At most 100 MiB a file
+    and 1 GiB in all."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def create(self, browser_id: str, name: str, body: _Bytes, timeout: Optional[float] = None) -> dict[str, Any]:
+        """``{name, path, size, sha256, mime, created_at}``. A file of the same name is replaced.
+        ``name`` is one file name: no slash, no leading dot."""
+        _file_name_segment(name)  # a name the server refuses is refused here, before the bytes are sent
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads",
+            query={"name": name}, content=body, headers={"content-type": "application/octet-stream"}, timeout=timeout))
+
+    async def list(self, browser_id: str) -> dict[str, Any]:
+        """``{uploads: [{name, path, size, mime, created_at, sha256}], total_bytes, ...}``, newest first."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads"))
+
+    async def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads/{_file_name_segment(name)}"))
+
+
 class _AsyncBrowsers:
     """Headless Chromium with a persistent profile, driven over CDP. Off until
     the operator enables it; every call 404s while it is off."""
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
         self.profiles = _AsyncBrowserProfiles(client)
+        self.recordings = _AsyncBrowserRecordings(client)
         self.signing_keys = _AsyncBrowserSigningKeys(client)
+        self.downloads = _AsyncBrowserDownloads(client)
+        self.uploads = _AsyncBrowserUploads(client)
+        self.extensions = _AsyncBrowserExtensions(client)
+        self.credentials = _AsyncBrowserCredentials(client)
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
@@ -613,7 +699,12 @@ class _AsyncBrowsers:
                metadata: Optional[Dict[str, str]] = None,
                max_duration_minutes: Optional[int] = None,
                on_expire: Optional[str] = None,
-               console_events: Optional[bool] = None) -> dict[str, Any]:
+               record: Optional[bool] = None,
+               viewport: Optional[Dict[str, int]] = None,
+               console_events: Optional[bool] = None,
+               solve_captchas: Optional[bool] = None,
+               extensions: Optional[List[str]] = None,
+               credentials: Optional[List[str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -649,14 +740,36 @@ class _AsyncBrowsers:
         ``list(metadata=...)`` finds the browsers that carry it.
         ``max_duration_minutes`` (1 to 10080) caps how long it runs in one go: at ``expires_at``
         the server pauses it, or deletes it with ``on_expire="delete"``. The clock starts when it
-        is ready and again at each resume. Omitted: no limit."""
+        is ready and again at each resume. Omitted: no limit.
+        ``record=True`` records every running period as an H.264 MP4 of the tab the agent is on,
+        taken outside every page so no page can detect it (``browsers.recordings``).
+        ``viewport`` (``{"width": 1280, "height": 720}``, width 500-1920, height 300-1080) is a headless
+        browser's page viewport (``window.innerWidth`` x ``innerHeight``): the window is sized around
+        it, nothing is emulated, and every tab opens at it. Omitted: the fingerprint's window.
+        ``solve_captchas=True``: the browser clicks the checkbox of a Cloudflare Turnstile widget or
+        challenge page itself, for any client (not reCAPTCHA, hCaptcha or GeeTest); refused with
+        ``web_bot_auth`` or ``fingerprint=False``.
+
+        ``extensions`` (at most 5 ``bex_…`` ids from ``browsers.extensions.upload``) are loaded
+        when Chromium starts. A browser with ``cdp_access="restricted"`` or a sealed profile refuses
+        one whose permissions are not all on its allowlist, or whose content scripts do not all run
+        in the page's own world (``"world": "MAIN"``): 400 ``extension_not_allowed``; an
+        extension's ``restricted_blockers`` say why.
+
+
+        ``credentials`` (names or ``bcr_`` ids, ``browsers.credentials``) are the logins the browser
+        may sign in with (``browsers.login``). They need restricted CDP: left out, ``cdp_access`` is
+        ``"restricted"``."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
-                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire,
-                           "console_events": console_events}),
+                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record,
+                           "viewport": viewport,
+                           "console_events": console_events,
+                           "solve_captchas": solve_captchas,
+                           "extensions": extensions, "credentials": credentials}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -692,6 +805,22 @@ class _AsyncBrowsers:
         """Deletes the profile permanently."""
         return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
 
+    async def events(self, browser_id: str, limit: Optional[int] = None, cursor: Optional[str] = None,
+                     since: Any = None) -> dict[str, Any]:
+        """This browser's lifecycle events of the last 7 days, oldest first:
+        ``{"rows", "has_more", "next_cursor", "retention_days"}``. Pass ``next_cursor`` back as
+        ``cursor``. ``since`` (ISO 8601 string or datetime) starts from that time."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/events",
+            query={"limit": limit, "cursor": cursor, "since": since.isoformat() if hasattr(since, "isoformat") else since}))
+
+    async def all_events(self, limit: Optional[int] = None, cursor: Optional[str] = None,
+                         since: Any = None) -> dict[str, Any]:
+        """Every browser's lifecycle events of the last 7 days, oldest first. Same page shape as ``events``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/events",
+            query={"limit": limit, "cursor": cursor, "since": since.isoformat() if hasattr(since, "isoformat") else since}))
+
     async def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
                 rotate: Optional[bool] = None) -> dict[str, Any]:
         """Mint a CDP URL (a credential). Works while paused; connecting then wakes the browser."""
@@ -699,20 +828,46 @@ class _AsyncBrowsers:
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
             json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
 
-    async def save_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
-        """Overwrite the profile with this running browser's cookies and
-        localStorage. Answers with counts, not values."""
+    async def login(self, browser_id: str, credential: str) -> dict[str, Any]:
+        """Sign the browser in with one of its credentials (by name or id). The browser types the
+        username, the password and a TOTP code in a tab no CDP client can see, starting at the
+        credential's own login_url, on its exact origins only, and the session's cookies become the browser's. Answers
+        ``{status, credential_id, origin, typed, steps, cookies, duration_ms}``; ``status`` is
+        ``logged_in``, ``no_login_form``, ``login_failed``, ``needs_code``, ``other_origin``, ``insecure``,
+        ``unexpected_form`` or ``cross_origin_form``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/login",
+            json={"credential": credential}, timeout=_browser_wait(self._c)))
+
+    async def attach_credentials(self, browser_id: str, credentials: List[str]) -> dict[str, Any]:
+        """Let the browser sign in with more credentials (names or ids)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials", json={"credentials": credentials}))
+
+    async def detach_credential(self, browser_id: str, credential: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials/{_resource_id_segment(credential, 'credential')}"))
+
+    async def save_profile(self, browser_id: str, profile_id: str, format: Optional[str] = None,
+                     service_worker_cache: Optional[bool] = None) -> dict[str, Any]:
+        """Save this running browser into the profile: its cookies and localStorage, or
+        (``format="full"``) a new version of its whole profile directory, which restarts its
+        Chromium (``chromium_restarted``: open tabs close, CDP connections drop). The profile's own
+        format when ``format`` is left out. ``service_worker_cache=True`` keeps the Cache API
+        storage of service workers in a full save. Answers with counts, not values."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
-            json={"profile_id": profile_id}))
+            json=_compact({"profile_id": profile_id, "format": format, "service_worker_cache": service_worker_cache}),
+            timeout=_browser_wait(self._c)))
 
     async def live_url(self, browser_id: str, mode: Optional[str] = None,
                  ttl_seconds: Optional[int] = None) -> dict[str, Any]:
         """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
-        for a viewer of your own. ``mode="view"`` (default) watches; ``"control"`` also sends
-        mouse, keys and text; ``"drive"`` also opens, closes and moves tabs on the public web.
-        None can run script in the browser's existing pages or read cookies: the control
-        plane enforces it.
+        for a viewer of your own, and for a headful browser ``screen_url``, its whole screen as
+        RFB (VNC) in a WebSocket for noVNC or any RFB 3.8 client (``None`` when headless).
+        ``mode="view"`` (default) watches; ``"control"`` also sends mouse, keys and text;
+        ``"drive"`` also opens, closes and moves tabs on the public web. None can run script in
+        the browser's existing pages or read cookies: the control plane enforces it.
         ``cdp_url(rotate=True)`` revokes every link."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
@@ -728,6 +883,19 @@ class _AsyncBrowsers:
         """Hand the browser to a person and back: ``start``, ``get``, ``complete``."""
         return _AsyncBrowserHandoff(self._c)
 
+    async def set_file_input(self, cdp: Any, selector: str, paths: Union[str, List[str]]) -> None:
+        """Put files the browser holds (``uploads.create``'s ``path``) on the file input ``selector``
+        matches, over a CDP session you hold on the page: Playwright's
+        ``page.context.new_cdp_session(page)`` (async API). Sends ``DOM.setFileInputFiles``, which a
+        restricted browser takes for uploaded files only. The page sees the files as if a person
+        had chosen them."""
+        files = [paths] if isinstance(paths, str) else list(paths)
+        doc = await cdp.send("DOM.getDocument", {"depth": 0})
+        found = await cdp.send("DOM.querySelector", {"nodeId": doc["root"]["nodeId"], "selector": selector})
+        if not found.get("nodeId"):
+            raise ValueError(f"no element matches {selector!r}")
+        await cdp.send("DOM.setFileInputFiles", {"nodeId": found["nodeId"], "files": files})
+
 
 class _AsyncBrowserProfiles:
     """Saved browser profiles. A profile holds live session cookies: treat it as a credential."""
@@ -735,12 +903,13 @@ class _AsyncBrowserProfiles:
         self._c = client
 
     async def create(self, name: str, exportable: Optional[bool] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+               metadata: Optional[Dict[str, str]] = None, format: Optional[str] = None) -> dict[str, Any]:
         """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
-        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
-        (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
+        ``format="full"`` keeps the whole Chromium profile directory (``upload_archive``,
+        ``save_profile(..., format="full")``). ``exportable=False`` makes it sealed: it loads and
+        saves, and ``download`` is refused (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
         return cast("dict[str, Any]", await self._c.request(
-            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "exportable": exportable, "metadata": metadata})))
+            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "format": format, "exportable": exportable, "metadata": metadata})))
 
     async def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
              metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
@@ -750,6 +919,28 @@ class _AsyncBrowserProfiles:
 
     async def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    async def upload_archive(self, profile_id: str, archive: bytes) -> dict[str, Any]:
+        """A new version of a full profile from a tar.zst of a Chromium user-data-dir
+        (``tar -C <dir> -cf - . | zstd``). Checked whole before it is kept."""
+        return cast("dict[str, Any]", await self._c.request(
+            "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/archive",
+            content=archive, headers={"content-type": "application/zstd"}, timeout=_browser_wait(self._c)))
+
+    async def download_archive(self, profile_id: str) -> bytes:
+        """The current version's tar.zst (a credential). A sealed profile refuses it (403 ``profile_sealed``)."""
+        return cast(bytes, await self._c.request(
+            "GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/archive",
+            raw=True, timeout=_browser_wait(self._c)))
+
+    async def versions(self, profile_id: str) -> dict[str, Any]:
+        """The kept versions of a full profile, newest first: ``{id, format, current, versions}``."""
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/versions"))
+
+    async def rollback(self, profile_id: str, version: int) -> dict[str, Any]:
+        """Make a kept version the one browsers load."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/rollback", json={"version": version}))
 
     async def update(self, profile_id: str, exportable: Optional[bool] = None,
                metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
@@ -772,6 +963,77 @@ class _AsyncBrowserProfiles:
         """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
         (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
+
+
+class _AsyncBrowserExtensions:
+    """Your organization's Chrome extensions. Load them into a browser:
+    ``browsers.create(extensions=[ext["id"]])``."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def upload(self, data: bytes, name: Optional[str] = None,
+               allow_permissions: Optional[List[str]] = None) -> dict[str, Any]:
+        """A CRX or a zip of an unpacked extension (manifest_version 3), at most 10 MiB.
+        ``allow_permissions`` names the dangerous permissions you allow it (``debugger``,
+        ``nativeMessaging``, ``proxy``, ``privacy``); one asked for and not allowed refuses the
+        upload (400 ``extension_permission_refused``)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", "/v1/browsers/extensions", content=bytes(data),
+            headers={"content-type": "application/octet-stream"},
+            query={"name": name, "allow_permissions": ",".join(allow_permissions) if allow_permissions else None}))
+
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page, newest first: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/extensions", query={"limit": limit, "offset": offset}))
+
+    async def get(self, extension_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/extensions/{_resource_id_segment(extension_id, 'extension id')}"))
+
+    async def delete(self, extension_id: str) -> dict[str, Any]:
+        """Browsers created with it keep their copy."""
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/extensions/{_resource_id_segment(extension_id, 'extension id')}"))
+
+
+class _AsyncBrowserCredentials:
+    """Logins your browsers sign in with (``browsers.login``): a username, a password and an
+    optional TOTP secret for exact https origins. They are write-only: reads show the name,
+    the origins, the login URL and ``has_totp``, never a value."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def create(self, name: str, origins: List[str], username: str, password: str,
+               totp_secret: Union[str, dict[str, Any], None] = None, login_url: Optional[str] = None) -> dict[str, Any]:
+        """``origins`` are exact https origins (``https://host[:port]``, no wildcard). ``totp_secret``
+        is the base32 secret shown beside a QR code, an ``otpauth://totp/`` URI, or
+        ``{"secret", "digits", "period", "algorithm"}``."""
+        return cast("dict[str, Any]", await self._c.request("POST", "/v1/browsers/credentials", json=_compact({
+            "name": name, "origins": origins, "login_url": login_url, "username": username, "password": password, "totp_secret": totp_secret})))
+
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers/credentials", query={"limit": limit, "offset": offset}))
+
+    async def get(self, credential: str) -> dict[str, Any]:
+        """By name or id."""
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}"))
+
+    async def update(self, credential: str, *, name: Optional[str] = None, origins: Optional[List[str]] = None,
+               login_url: Optional[str] = None, username: Optional[str] = None, password: Optional[str] = None,
+               totp_secret: Union[str, dict[str, Any], None] = None, remove_totp: bool = False,
+               remove_login_url: bool = False) -> dict[str, Any]:
+        """Any field. A new password also lifts the stop after refused logins."""
+        body: dict[str, Any] = _compact({"name": name, "origins": origins, "login_url": login_url, "username": username,
+                                          "password": password, "totp_secret": totp_secret})
+        if remove_totp:
+            body["totp_secret"] = None
+        if remove_login_url:
+            body["login_url"] = None
+        return cast("dict[str, Any]", await self._c.request(
+            "PATCH", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}", json=body))
+
+    async def delete(self, credential: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}"))
 
 
 class _AsyncBrowserSigningKeys:
