@@ -32,8 +32,9 @@
 //       challenges (no wait passed them) on one site within HARD_WINDOW_MS, or a clearance it
 //       rejected. The control plane moves a managed browser to an exit in the same country and
 //       timezone (captcha.ts moveCaptchaExit). A token CAPTCHA open now is still solved (nothing
-//       on the page is lost); a challenge page is loaded again from the new exit. Rejected again
-//       after that (or no exit to move to), the site is left alone for REPEAT_HOLD_MS.
+//       on the page is lost); a challenge page is loaded again from the new exit. A clearance
+//       rejected again after that (or with no exit to move to) leaves the site alone for
+//       REPEAT_HOLD_MS; widgets keep being solved within the caps.
 // Anything that fails leaves the page as it was: the agent never blocks a client and never
 // clicks; a solver that is down or out of balance is reported, and the page stays untouched.
 'use strict';
