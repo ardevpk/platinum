@@ -40,7 +40,12 @@ import { join } from 'node:path';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost } from './test/factories';
-import { pendingSpawnCounts, reserveHost, schedule } from './scheduler';
+import { sql } from 'drizzle-orm';
+import { db } from './db/client';
+import {
+  newBurstSpread, ramAllocRatio, reserveHost, reserveHostStatements, schedule, settleBurstSpread, uncommittedSpawns,
+  SPAWN_NOTE_MAX_MS,
+} from './scheduler';
 
 // WHERE the key sits is a decision, and no behavioural test below can see it:
 // on 08-13 every host held the burst's template, so the locality keys never
@@ -287,35 +292,94 @@ describe('in-flight disk-queue depth in placement', () => {
     expect(won[a3] ?? 0).toBeGreaterThan(won[a2] ?? 0);
   }, PLACEMENT_TEST_MS);
 
-  // THE UNCOMMITTED BURST (Dev 2026-12-04: 19 of 20 creates at once on one
-  // host). With placement.reserve_before_spawn_tx each create reserves its host
-  // by an autocommitted UPDATE and inserts its host_commands row only when its
-  // spawn transaction commits, so a burst that arrives within one transaction's
-  // time reads depth 0 everywhere. Here nothing is ever queued: the depth key
-  // has only the placements this process noted.
-  dbTest('THE UNCOMMITTED BURST: creates whose commands are not committed yet still spread evenly', async () => {
+  // THE SIMULTANEOUS BURST (org setting schedBurstSpread). With
+  // placement.reserve_before_spawn_tx each create reserves its host by an
+  // autocommitted UPDATE and its host_commands row appears only when its spawn
+  // transaction commits, so a burst that arrives within one transaction's time
+  // reads depth 0 everywhere (Dev 2026-12-04: 19 of 20 creates at once on one
+  // host). Here nothing is ever queued and the creates are sent together, as
+  // concurrent requests send them: every read leaves before any answer returns.
+  // Only the burst-spread pick's own count of its uncommitted placements can
+  // split them.
+  dbTest('THE SIMULTANEOUS BURST: 30 creates sent at once, none committed, split 10/10/10', async () => {
     freshFleet();
     const [a1, a2, a3] = await fleet();
-    const won: Record<string, number> = {};
-    for (let i = 0; i < 9; i++) {
-      const r = await reserveHost({ ...REQ, minSecretPolicyV: policyV, countPendingSpawn: true });
-      if (r) won[r.id] = (won[r.id] ?? 0) + 1;
+    const spreads = Array.from({ length: 30 }, () => newBurstSpread());
+    try {
+      const picks = await Promise.all(spreads.map((s) => reserveHost({ ...REQ, minSecretPolicyV: policyV, burstSpread: s })));
+      const won: Record<string, number> = {};
+      for (const p of picks) if (p) won[p.id] = (won[p.id] ?? 0) + 1;
+      expect([won[a1] ?? 0, won[a2] ?? 0, won[a3] ?? 0]).toEqual([10, 10, 10]);
+    } finally {
+      for (const s of spreads) settleBurstSpread(s, null);
     }
-    // 3 / 3 / 3: each create takes the shallowest host, the lottery only breaks ties.
-    expect([won[a1] ?? 0, won[a2] ?? 0, won[a3] ?? 0]).toEqual([3, 3, 3]);
   }, PLACEMENT_TEST_MS);
 
-  dbTest('a placement that is not a customer create notes nothing, and a note lapses', async () => {
+  dbTest('THE SIMULTANEOUS BURST: a host that fills up between the read and the reservation loses nothing', async () => {
+    freshFleet();
+    // ams-3 has room for exactly 2 more creates under the RAM ratio. Every read
+    // of the burst sees it open; the picks past its room lose at the atomic
+    // re-check and land on the next best host. All 12 are placed.
+    const [a1, a2, a3] = await fleet();
+    await pg!`UPDATE hosts SET ram_allocated_mb = ${Math.floor(RAM_TOTAL * ramAllocRatio()) - 2 * REQ.ramMb} WHERE id = ${a3}`;
+    const spreads = Array.from({ length: 12 }, () => newBurstSpread());
+    try {
+      const picks = await Promise.all(spreads.map((s) => reserveHost({ ...REQ, minSecretPolicyV: policyV, burstSpread: s })));
+      const won: Record<string, number> = {};
+      for (const p of picks) if (p) won[p.id] = (won[p.id] ?? 0) + 1;
+      expect(picks.every(Boolean)).toBe(true);
+      expect(won[a3] ?? 0).toBe(2);
+      expect((won[a1] ?? 0) + (won[a2] ?? 0)).toBe(10);
+      // Only the placements that happened are counted.
+      expect(uncommittedSpawns(0).get(a3)).toBe(2);
+    } finally {
+      for (const s of spreads) settleBurstSpread(s, null);
+    }
+  }, PLACEMENT_TEST_MS);
+
+  // OFF IS MAIN. A create of an org without the setting takes main's statement,
+  // and with the same seeded random() it makes main's pick. Each draw runs in a
+  // transaction that is rolled back, so every seed sees the identical fleet.
+  dbTest('OFF IS MAIN: with the setting off, seeded draws pick exactly what main\'s statement picks', async () => {
+    freshFleet();
+    const [a1, a2, a3] = await fleet();
+    // Another org's spread placements are outstanding: the off path must not see them.
+    const other = newBurstSpread();
+    await reserveHost({ ...REQ, minSecretPolicyV: policyV, burstSpread: other });
+    class RolledBack { constructor(readonly id: string | null) {} }
+    const draw = async (seed: number, run: (tx: any) => Promise<string | null>) => {
+      try {
+        await db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT setseed(${seed})`);
+          throw new RolledBack(await run(tx));
+        });
+      } catch (e) { if (e instanceof RolledBack) return e.id; throw e; }
+      throw new Error('unreachable');
+    };
+    const req = { ...REQ, minSecretPolicyV: policyV };
+    const off: Array<string | null> = []; const main: Array<string | null> = [];
+    for (let i = 0; i < 40; i++) {
+      const seed = (i + 1) / 41;
+      off.push(await draw(seed, async (tx) => (await reserveHost({ ...req, burstSpread: null }, tx))?.id ?? null));
+      main.push(await draw(seed, async (tx) => {
+        const [r] = await tx.execute(reserveHostStatements(req)[0]!.statement) as any[];
+        return r?.id ?? null;
+      }));
+    }
+    settleBurstSpread(other, null);
+    expect(off).toEqual(main);
+    // A live lottery, not one host every time: the seeds reach every host.
+    expect(new Set(off)).toEqual(new Set([a1, a2, a3]));
+  }, PLACEMENT_TEST_MS);
+
+  dbTest('a note that no create settles lapses', async () => {
     freshFleet();
     const [, , a3] = await fleet();
-    const before = pendingSpawnCounts()[0].length;
-    await reserveHost({ ...REQ, minSecretPolicyV: policyV });
-    expect(pendingSpawnCounts()[0].length).toBe(before);
-    const r = await reserveHost({ ...REQ, minSecretPolicyV: policyV, preferHostIds: [a3], countPendingSpawn: true });
-    expect(r).not.toBeNull();
-    const [ids, counts] = pendingSpawnCounts();
-    expect(counts[ids.indexOf(r!.id)]).toBe('1');
-    expect(pendingSpawnCounts(Date.now() + 2001)[0]).not.toContain(r!.id);
+    const s = newBurstSpread();
+    const r = await reserveHost({ ...REQ, minSecretPolicyV: policyV, preferHostIds: [a3], burstSpread: s });
+    expect(r?.id).toBe(a3);
+    expect(uncommittedSpawns(0).get(a3)).toBe(1);
+    expect(uncommittedSpawns(0, performance.now() + SPAWN_NOTE_MAX_MS).get(a3)).toBeUndefined();
   }, PLACEMENT_TEST_MS);
 
   dbTest('STABLE: with the fleet level the pre-existing lottery is untouched', async () => {
