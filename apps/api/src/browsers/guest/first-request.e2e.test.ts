@@ -63,7 +63,8 @@ async function ports() {
 }
 
 // High-entropy hints the site asks for: the profile keeps them for the origin's later first requests.
-const ACCEPT_CH = 'Sec-CH-UA-Platform-Version, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-WoW64, Sec-CH-UA-Full-Version, Sec-CH-UA-Form-Factors, Sec-CH-Prefers-Color-Scheme, Sec-CH-Viewport-Width, Sec-CH-DPR, Sec-CH-Device-Memory, Sec-CH-Prefers-Reduced-Motion, DPR, Viewport-Width, Device-Memory, ECT, RTT, Downlink';
+// Every hint a document request can carry.
+const ACCEPT_CH = 'Sec-CH-UA-Platform-Version, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-WoW64, Sec-CH-UA-Full-Version, Sec-CH-UA-Form-Factors, Sec-CH-Prefers-Color-Scheme, Sec-CH-Viewport-Width, Sec-CH-Viewport-Height, Sec-CH-DPR, Sec-CH-Device-Memory, Sec-CH-Prefers-Reduced-Motion, Sec-CH-Prefers-Reduced-Transparency, DPR, Viewport-Width, Device-Memory, ECT, RTT, Downlink';
 const PAGE = `<!doctype html><body><script>window.__pt = { platform: navigator.platform, share: 'share' in navigator, hl: history.length };</script>`;
 // A request as the site saw it: its header names in order (pseudo-headers dropped), and its values.
 type Seen = { t: number; names: string[]; h: Record<string, string> };
@@ -77,9 +78,12 @@ function h1Site(seen: Map<string, Seen>) {
       buf = Buffer.concat([buf, d]);
       for (let end; (end = buf.indexOf('\r\n\r\n')) >= 0;) {
         const [first, ...lines] = buf.subarray(0, end).toString('latin1').split('\r\n');
-        buf = buf.subarray(end + 4);
-        const path = first.split(' ')[1], names = lines.map((l) => l.slice(0, l.indexOf(':')));
         const h = Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf(':')).toLowerCase(), l.slice(l.indexOf(':') + 1).trim()]));
+        // A form's POST: its body, past the head, is not the next request.
+        const body = Number(h['content-length'] || 0);
+        if (buf.length < end + 4 + body) break;
+        buf = buf.subarray(end + 4 + body);
+        const path = first.split(' ')[1], names = lines.map((l) => l.slice(0, l.indexOf(':')));
         if (!seen.has(path)) seen.set(path, { t: performance.now(), names, h });
         s.write(`HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccept-CH: ${ACCEPT_CH}\r\nContent-Length: ${Buffer.byteLength(PAGE)}\r\n\r\n${PAGE}`);
       }
@@ -118,7 +122,32 @@ s.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ port: s.address().po
   return { origin: `https://127.0.0.1:${port}`, close: () => p.kill(9) };
 }
 
-const KINDS = ['createTarget url', 'about:blank then navigate', 'createTarget url, new context', 'window.open', 'window.open noopener', 'target=_blank link'] as const;
+const KINDS = ['createTarget url', 'about:blank then navigate', 'createTarget url, new context', 'window.open', 'window.open noopener', 'target=_blank link', 'target=_blank form POST'] as const;
+/** A form that posts to `url` in `target` (Origin and Content-Type then go between User-Agent and Accept). */
+const post = (url: string, target: string) => `(() => { const f = document.createElement('form'); f.method = 'post'; f.action = ${JSON.stringify(url)}; f.target = '${target}'; const i = document.createElement('input'); i.name = 'q'; i.value = '1'; f.append(i); document.body.append(f); f.submit(); })()`;
+/** What Chrome itself sends for a form posted into a new tab (target=_blank), with no proxy and no
+ *  override: its own order differs from a form posted in the same tab (User-Agent, Origin,
+ *  Content-Type there; Content-Type, User-Agent, Origin here). One per site, from a plain Chromium. */
+async function plainPostOrder(origins: string[], seen: Map<string, Seen>, dir: string) {
+  const port = await ports(), profile = mkdtempSync(join(dir, 'plain-'));
+  const p = Bun.spawn([chrome!, '--headless=new', '--no-sandbox', '--ignore-certificate-errors', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, 'about:blank'], { stdout: 'ignore', stderr: 'ignore' });
+  stop.push(() => p.kill(9));
+  const v = await until(() => fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json() as Promise<{ webSocketDebuggerUrl: string }>).catch(() => null), 10_000);
+  expect(v).not.toBeNull();
+  const c = await cdp(v!.webSocketDebuggerUrl);
+  const { targetId } = await c.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+  const out: Record<string, string[]> = {};
+  for (const [i, o] of origins.entries()) {
+    // Twice on the site first, so its Accept-CH is kept.
+    for (const n of [1, 2]) { await c.send('Page.navigate', { url: `${o}/?plain${i}-${n}` }, sessionId); await until(() => seen.get(`/?plain${i}-${n}`), 5000); await Bun.sleep(100); }
+    await c.send('Runtime.evaluate', { expression: `${post(`${o}/?plain${i}-post`, '_blank')}; 1`, userGesture: true }, sessionId);
+    out[o] = order(await until(() => seen.get(`/?plain${i}-post`), 5000));
+  }
+  c.close();
+  p.kill(9);
+  return out;
+}
 const hints = (h: Record<string, string>) => Object.fromEntries(Object.entries(h).filter(([k]) => k.startsWith('sec-ch-ua')).sort());
 // The next navigation is the client's own (no Referer); a tab its opener opened has one.
 const order = (s: Seen | null | undefined) => (s ? s.names.filter((n) => n.toLowerCase() !== 'referer') : []);
@@ -152,6 +181,7 @@ for (const persona of ['windows', 'linux'] as const) {
     stop.push(() => c!.close());
     const read = (sessionId: string) => until(async () => (await c!.send('Runtime.evaluate', { expression: 'window.__pt', returnByValue: true }, sessionId)).result?.value, 5000);
 
+    const plain = await plainPostOrder(sites.map((s) => s.origin), seen, dir);
     // The opener, on each site in turn (whose Accept-CH the profile keeps), then on the first.
     const { targetId: opener } = await c!.send('Target.createTarget', { url: 'about:blank' });
     const { sessionId: os } = await c!.send('Target.attachToTarget', { targetId: opener, flatten: true });
@@ -175,6 +205,7 @@ for (const persona of ['windows', 'linux'] as const) {
         } else {
           const open = kind === 'window.open' ? `window.open(${JSON.stringify(url)})`
             : kind === 'window.open noopener' ? `window.open(${JSON.stringify(url)}, '_blank', 'noopener')`
+            : kind === 'target=_blank form POST' ? post(url, '_blank')
             : `(() => { const a = document.createElement('a'); a.href = ${JSON.stringify(url)}; a.target = '_blank'; document.body.append(a); a.click(); })()`;
           await c!.send('Runtime.evaluate', { expression: `${open}; 1`, userGesture: true }, os);
           targetId = (await until(async () => (await c!.send('Target.getTargets')).targetInfos.find((t: any) => t.type === 'page' && !before.has(t.targetId))?.targetId, 3000)) ?? '';
@@ -183,19 +214,22 @@ for (const persona of ['windows', 'linux'] as const) {
         if (kind === 'about:blank then navigate') await c!.send('Page.navigate', { url }, sessionId);
         const first = await until(() => seen.get(`/${tag}`), 5000);
         const doc = await read(sessionId);
-        // The tab's next request has the override: the persona's hints as Chromium writes them, in its order.
-        await c!.send('Page.navigate', { url: `${url}-next` }, sessionId);
+        // The tab's next request has the override: the persona's hints as Chromium writes them, in its
+        // order (a form's, the same form posted in the tab itself).
+        if (kind === 'target=_blank form POST') await c!.send('Runtime.evaluate', { expression: `${post(`${url}-next`, '_self')}; 1`, userGesture: true }, sessionId);
+        else await c!.send('Page.navigate', { url: `${url}-next` }, sessionId);
         const next = await until(() => seen.get(`/${tag}-next`), 5000);
         const firstHints = hints(first?.h ?? {}), nextHints = hints(next?.h ?? {});
         got[key] = {
           order: order(first), hints: firstHints, low: ['sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform'].every((k) => k in firstHints),
           doc: doc && { platform: doc.platform, share: doc.share, hl: kind === 'about:blank then navigate' ? 1 : doc.hl },
-          fast: kind.includes('noopener') || kind.includes('link') ? first != null && first.t - t0 < 500 : true,
+          fast: kind.includes('noopener') || kind.includes('_blank') ? first != null && first.t - t0 < 500 : true,
         };
         // A new context keeps no Accept-CH yet: its first request has the low-entropy hints only.
         const fresh = kind.endsWith('new context');
         want[key] = {
-          order: fresh ? order(next).filter((n) => !/^(sec-ch-|device-memory|dpr|viewport-width|rtt|downlink|ect)/i.test(n) || /^sec-ch-ua(-mobile|-platform)?$/i.test(n)) : order(next),
+          order: fresh ? order(next).filter((n) => !/^(sec-ch-|device-memory|dpr|viewport-width|rtt|downlink|ect)/i.test(n) || /^sec-ch-ua(-mobile|-platform)?$/i.test(n))
+            : kind === 'target=_blank form POST' ? plain[site.origin] : order(next),
           hints: Object.fromEntries(Object.entries(nextHints).filter(([k]) => k in firstHints)), low: true,
           doc: { platform: fp.navigatorPlatform, share: persona === 'windows', hl: 1 }, fast: true,
         };

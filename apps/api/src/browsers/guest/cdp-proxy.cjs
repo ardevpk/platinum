@@ -268,16 +268,19 @@ const HINTS = {
   'sec-ch-ua-wow64': (m) => sfBool(m.wow64),
   'sec-ch-ua-form-factors': (m) => m.formFactors.map(sfString).join(', '),
 };
-// The order Chrome 159 sends a navigation's headers in (those a paused request carries; the
-// network stack adds the rest around them), on the wire, HTTP/1.1 and HTTP/2. Fetch.requestPaused
-// gives them sorted by name and Fetch.continueRequest sends them in the order it is given: a
-// request sent as it came would reach the site in an order no Chrome sends. Others go after.
+// The order Chrome 159 sends a new tab's navigation headers in (those a paused request carries;
+// the network stack adds the rest around them, and puts Referer in its own place wherever it is
+// given), on the wire, HTTP/1.1 and HTTP/2, a form posted into a new tab too (Upgrade-Insecure-
+// Requests, User-Agent, Origin, Content-Type, Accept, as a plain Chromium sends it). Fetch.
+// requestPaused gives them sorted by name and Fetch.continueRequest sends them in the order it is
+// given: a request sent as it came would reach the site in an order no Chrome sends. One with a
+// header this does not rank goes in the order it came, only its hints' values replaced.
 const CHROME_ORDER = ['device-memory', 'sec-ch-device-memory', 'dpr', 'sec-ch-dpr', 'viewport-width', 'sec-ch-viewport-width',
-  'rtt', 'downlink', 'ect', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-full-version', 'sec-ch-ua-arch', 'sec-ch-ua-platform',
-  'sec-ch-ua-platform-version', 'sec-ch-ua-model', 'sec-ch-ua-bitness', 'sec-ch-ua-wow64', 'sec-ch-ua-full-version-list',
-  'sec-ch-ua-form-factors', 'sec-ch-prefers-color-scheme', 'sec-ch-prefers-reduced-motion', 'upgrade-insecure-requests',
-  'user-agent', 'accept'];
-const rank = (name) => { const i = CHROME_ORDER.indexOf(name.toLowerCase()); return i < 0 ? CHROME_ORDER.length : i; };
+  'sec-ch-viewport-height', 'rtt', 'downlink', 'ect', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-full-version', 'sec-ch-ua-arch',
+  'sec-ch-ua-platform', 'sec-ch-ua-platform-version', 'sec-ch-ua-model', 'sec-ch-ua-bitness', 'sec-ch-ua-wow64',
+  'sec-ch-ua-full-version-list', 'sec-ch-ua-form-factors', 'sec-ch-prefers-color-scheme', 'sec-ch-prefers-reduced-motion',
+  'sec-ch-prefers-reduced-transparency', 'upgrade-insecure-requests', 'user-agent', 'origin', 'content-type', 'accept', 'referer'];
+const rank = (name) => CHROME_ORDER.indexOf(name.toLowerCase());
 function hinted(headers, m) {
   let changed = false;
   const out = Object.entries(headers || {}).map(([name, value]) => {
@@ -286,7 +289,8 @@ function hinted(headers, m) {
     if (v !== value) changed = true;
     return { name, value: v };
   });
-  return changed ? out.sort((a, b) => rank(a.name) - rank(b.name)) : null;
+  if (!changed) return null;
+  return out.every((h) => rank(h.name) >= 0) ? out.sort((a, b) => rank(a.name) - rank(b.name)) : out;
 }
 /** The pages a client created with a URL whose first request is still to come (part 2, the
  *  relay's createTarget answer): only that request, and a tab apart's first, is hinted. */

@@ -27,13 +27,13 @@ const FP_HINTS = {
 const CHROME_ORDER = ['sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform', 'sec-ch-ua-platform-version', 'Upgrade-Insecure-Requests', 'User-Agent', 'Accept'];
 const headersOf = (m: Msg | undefined) => Object.fromEntries((m?.params.headers ?? []).map((h: { name: string; value: string }) => [h.name, h.value]));
 
-type Opts = { scriptMs?: (sessionId: string) => number | null; startPage?: boolean; refuse?: number; fetchEnable?: boolean; apartAsks?: boolean };
+type Opts = { scriptMs?: (sessionId: string) => number | null; startPage?: boolean; refuse?: number; fetchEnable?: boolean; apartAsks?: boolean; apartHeaders?: Record<string, string> };
 
 /** A Chromium whose injector session's init script for a session is answered scriptMs(session) late
  *  (never, when null). With `startPage`, it has a page (P0) the injector attaches with its
  *  auto-attach; it refuses the first `refuse` handshakes; with `fetchEnable` false it never answers
  *  Fetch.enable. Each injector session it sees has a number (`n`). */
-function chromium({ scriptMs = () => 400, startPage = false, refuse = 0, fetchEnable = true, apartAsks = true }: Opts = {}) {
+function chromium({ scriptMs = () => 400, startPage = false, refuse = 0, fetchEnable = true, apartAsks = true, apartHeaders = REQUEST_HEADERS }: Opts = {}) {
   let injector: Sock | null = null, sessions = 0, upgrades = 0, made = 0;
   const got: { t: number; from: string; n: number; m: Msg }[] = [];
   const at: Record<string, number> = {};
@@ -102,7 +102,7 @@ function chromium({ scriptMs = () => 400, startPage = false, refuse = 0, fetchEn
         // A tab apart from its opener navigates once it is let go: its first request, then.
         if (m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 'I-A1') {
           at.navigated = performance.now();
-          if (apartAsks) send({ method: 'Fetch.requestPaused', params: { requestId: 'RA', frameId: 'A1', resourceType: 'Document', request: { url: 'https://example.com/a', method: 'GET', headers: REQUEST_HEADERS } } });
+          if (apartAsks) send({ method: 'Fetch.requestPaused', params: { requestId: 'RA', frameId: 'A1', resourceType: 'Document', request: { url: 'https://example.com/a', method: 'GET', headers: apartHeaders } } });
           // A first document with no request of its own (data:, a service worker's): it commits.
           else send({ method: 'Page.frameNavigated', sessionId: 'I-A1', params: { frame: { id: 'A1', loaderId: 'L1', url: 'data:text/html,a', securityOrigin: '://', mimeType: 'text/html' }, type: 'Navigation' } });
         }
@@ -152,6 +152,8 @@ async function proxied(c: ReturnType<typeof chromium>) {
       w = await new Promise<WebSocket | null>((r) => { const s = new WebSocket(`ws://127.0.0.1:${port}/`); s.onopen = () => r(s); s.onerror = () => r(null); });
       if (!w) await Bun.sleep(50);
     }
+    // Let in by ours (its session is on this Chromium), not by another process on that port.
+    if (w && !(await until(() => c.ready() || p.exitCode !== null, 15_000) && c.ready())) { w.close(); w = null; }
   }
   expect(c.ready()).toBe(true);
   expect(w).not.toBeNull();
@@ -208,6 +210,17 @@ test('a tab apart from its opener (noopener, a target=_blank link) is let go at 
   expect(headersOf(go.m)).toEqual({ ...REQUEST_HEADERS, ...FP_HINTS });
   expect(go.m.params.headers.map((h: { name: string }) => h.name)).toEqual(CHROME_ORDER);
   expect(c.when((m) => m.method === 'Fetch.disable')!).toBeGreaterThanOrEqual(go.t);
+}, 40_000);
+
+test('a first request with a header Chrome\'s order does not rank goes in the order it came, only its hints\' values replaced', async () => {
+  const headers = { Accept: 'text/html', 'Purpose': 'prefetch', 'Upgrade-Insecure-Requests': '1', 'User-Agent': fp.userAgent, ...CHROMIUM_HINTS };
+  const c = chromium({ apartHeaders: headers });
+  fakes.push(c);
+  await proxied(c);
+  c.apartTab();
+  expect(await until(() => c.find((m) => m.method === 'Fetch.continueRequest' && m.params.requestId === 'RA') !== undefined, 8000)).toBe(true);
+  const go = c.find((m) => m.method === 'Fetch.continueRequest' && m.params.requestId === 'RA')!;
+  expect(go.m.params.headers).toEqual(Object.entries({ ...headers, ...FP_HINTS }).map(([name, value]) => ({ name, value })));
 }, 40_000);
 
 test('a tab apart whose first document has no request (data:, a service worker\'s) ends the pause when it commits, not 4 s later', async () => {
