@@ -1696,6 +1696,15 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       },
       proxy: ref('BrowserProxy'),
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
+      start_url: {
+        type: 'string', maxLength: 4096,
+        description: 'An http(s) URL the browser\'s start tab opens before the create answers, so the browser is handed out (a CDP URL, a live link) already on that page. '
+          + 'The create answers once the navigation COMMITTED: the site\'s response headers arrived and the tab holds its document; the page may still be loading (DOMContentLoaded and load can come later). '
+          + 'It opens last, after the proxy, the profile\'s cookies and the request signer are in, so its first request goes out as every later one does. An HTTP error page (404, 500) commits like any page. '
+          + 'With cdp_access "restricted": the public web only (no loopback, private, link-local or local address, nor Chromium\'s DevTools port on any host), 400 otherwise. '
+          + 'A navigation Chromium ends with an error (a name that does not resolve, a refused connection, a TLS error, a download, a 204) or that does not commit within 30 s fails the create with 422 start_url_failed and Chromium\'s reason (net::ERR_...), and the browser is cleaned up. '
+          + 'Omitted: the browser starts on about:blank.',
+      },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
     },
@@ -1720,7 +1729,20 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
   'POST /v1/browsers/{id}/save-profile': {
     type: 'object',
-    properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
+    properties: {
+      profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' },
+      require_origins: {
+        type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', maxLength: 2048 },
+        description: 'A guarded save: http(s) origins (scheme, host and optional port, such as https://github.com) the browser\'s cookie jar must hold cookies for. '
+          + 'A cookie counts for an origin when the browser would send it there: its domain is the origin\'s host (or a parent domain, for a domain cookie), it is not Secure on an http origin, and it has not expired. '
+          + 'A jar short of any origin is refused with 409 profile_save_refused and the profile is left exactly as it was, so a browser that was signed out (or never signed in) cannot replace a good profile.',
+      },
+      min_cookies: {
+        type: 'integer', minimum: 1, maximum: 10000,
+        description: 'With require_origins: the cookies each origin needs (default 1); a site that keeps a preference cookie after sign-out needs its signed-in count here. '
+          + 'Alone: the cookies the whole jar needs. Short of it, 409 profile_save_refused and the profile is left as it was.',
+      },
+    },
     required: ['profile_id'],
   },
   'POST /v1/browsers/{id}/live-url': {
@@ -2161,7 +2183,10 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
-  'POST /v1/browsers': { '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl') },
+  'POST /v1/browsers': {
+    '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl'),
+    '422': { ...ref('ApiError'), description: 'start_url_failed: the start tab could not open start_url (Chromium\'s net::ERR_ reason, or no commit within 30 s); the browser was cleaned up.' } as JSON,
+  },
   'GET /v1/browsers': {
     '200': {
       type: 'object',
@@ -2207,7 +2232,18 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers/{id}/handoff/complete': {
     '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
   },
-  'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
+  'POST /v1/browsers/{id}/save-profile': {
+    '200': ref('BrowserProfile'),
+    '409': {
+      type: 'object', required: ['error', 'code'],
+      description: 'code browser_not_running: save from a running browser. code profile_save_refused: the cookie jar is short of require_origins or min_cookies; the profile was not written.',
+      properties: {
+        error: { type: 'string' }, code: { type: 'string' },
+        missing_origins: { type: 'array', items: { type: 'string' }, description: 'profile_save_refused: the origins of require_origins the jar is short of; empty when min_cookies alone counted the whole jar. Never a cookie\'s name or value.' },
+        cookie_count: { type: 'integer', description: 'profile_save_refused: the cookies the jar held.' },
+      },
+    },
+  },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
   'GET /v1/browsers/profiles': {
     '200': {

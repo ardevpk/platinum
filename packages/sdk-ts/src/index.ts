@@ -1187,6 +1187,14 @@ export interface BrowserCreateOptions {
   /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
    *  set and WebGL, instead of headless. Default false. */
   headful?: boolean;
+  /** An http(s) URL the start tab opens before `create` resolves (at most 4096 characters): the
+   *  browser comes back already on that page, with no `connectOverCDP` + `goto` of your own. It
+   *  resolves once the navigation committed (the response headers arrived and the tab holds the
+   *  document); the page may still be loading. It opens after the proxy, the profile's cookies and
+   *  the request signer are in. With `cdp_access: 'restricted'`, public web addresses only (400
+   *  otherwise). A navigation that fails (net::ERR_...) or does not commit within 30 s fails the
+   *  create with 422 `start_url_failed`. */
+  start_url?: string;
   /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421), so sites that verify
    *  signed agents recognise it. `true`: under the platform's key. `{ key_id }`: under one of your
    *  organization's own keys (`browsers.signingKeys`). Off by default. */
@@ -1201,6 +1209,16 @@ export interface BrowserCreateOptions {
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
+}
+
+/** A guarded save: what the browser's cookie jar must hold before it may replace the profile. */
+export interface BrowserSaveProfileOptions {
+  /** http(s) origins (`https://github.com`) the jar must hold cookies for: cookies the browser
+   *  would send there (domain, Secure only over https, not expired). 1-20 origins. */
+  requireOrigins?: string[];
+  /** With `requireOrigins`: the cookies each origin needs (default 1). Alone: the cookies the
+   *  whole jar needs. A site that keeps a preference cookie after sign-out needs its signed-in count. */
+  minCookies?: number;
 }
 
 export interface BrowserListOptions {
@@ -1752,6 +1770,7 @@ export class Platinum {
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
+      if (opts?.start_url !== undefined) body.start_url = opts.start_url;
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
       if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
@@ -1823,9 +1842,16 @@ export class Platinum {
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
     },
     /** POST /v1/browsers/:id/save-profile — overwrite the profile with this
-     *  running browser's cookies and localStorage. Answers with counts, not values. */
-    saveProfile: async (id: string, profileId: string): Promise<BrowserProfile> =>
-      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
+     *  running browser's cookies and localStorage. Answers with counts, not values.
+     *  A guarded save (`requireOrigins`, `minCookies`) is refused with a `ConflictError`, code
+     *  `profile_save_refused` (`missing_origins`, `cookie_count` on its `body`), when the jar is short of it, and the
+     *  profile is left as it was: a signed-out browser cannot replace a good profile. */
+    saveProfile: async (id: string, profileId: string, opts?: BrowserSaveProfileOptions): Promise<BrowserProfile> => {
+      const body: Record<string, unknown> = { profile_id: profileId };
+      if (opts?.requireOrigins !== undefined) body.require_origins = opts.requireOrigins;
+      if (opts?.minCookies !== undefined) body.min_cookies = opts.minCookies;
+      return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, body);
+    },
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {
       /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`.

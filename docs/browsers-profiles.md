@@ -44,6 +44,42 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorizatio
 
 Saving needs a `running` browser. It replaces what the profile held. The answer shows the cookie count and the origins, never the values.
 
+## Guard a save
+
+Guard a save so a signed-out browser cannot replace a good profile. Name the sites the profile signs in to in `require_origins`. When the browser holds no cookie for one of them, the save is refused with `profile_save_refused` and the profile keeps what it had.
+
+```ts
+const saved = await client.browsers.saveProfile(browser.id, profile.id, {
+  requireOrigins: ["https://accounts.example.com"],
+  minCookies: 2,
+});
+```
+```python
+saved = client.browsers.save_profile(browser["id"], profile["id"],
+                                     require_origins=["https://accounts.example.com"], min_cookies=2)
+```
+```bash
+pt browser save-profile brw_01... bpf_01... --require-origins https://accounts.example.com --min-cookies 2
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "'$PROFILE_ID'", "require_origins": ["https://accounts.example.com"], "min_cookies": 2}'
+```
+
+| Field | Meaning |
+| --- | --- |
+| `require_origins` | 1 to 20 origins, such as `https://accounts.example.com` (scheme, host and port only). Each needs at least `min_cookies` cookies. |
+| `min_cookies` | With `require_origins`, the cookies each origin needs, default 1. Alone, the cookies the whole browser needs. |
+
+A cookie counts for an origin when the browser would send it there: its domain is the origin's host or a parent domain, it is not `Secure` on an `http` origin, and it has not expired.
+
+Many sites keep a preference cookie after you sign out. Set `min_cookies` to the count a signed-in browser has, so a signed-out one falls short.
+
+A refusal answers 409 with `missing_origins`, the origins that fell short, and `cookie_count`, the cookies the browser held. It never shows a cookie's name or value. Sign in again in the browser, then save.
+
+The Python SDK's [browser-use adapter](frameworks/browser-use.md) guards the save it makes on exit with `save_require_origins` and `save_min_cookies`.
+
 ## Start a browser from a profile
 
 Start a signed-in browser by passing `profile_id` to `create`. The state is loaded before `create` returns, so the first page you open is signed in.
@@ -166,6 +202,7 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
 | `browser_not_running` | 409 | `save-profile` needs a `running` browser. |
+| `profile_save_refused` | 409 | A [guarded save](#guard-a-save) found too few cookies for `require_origins` or `min_cookies`. The profile is unchanged. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
 | `profile_sealed` | 409 | A sealed profile cannot be made exportable again. |
 | `payload_too_large` | 413 | The state is over 4 MiB. |

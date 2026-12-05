@@ -71,10 +71,15 @@ const create = defineCommand({
     'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
     'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
+    'start-url': { type: 'string', description: 'An http(s) URL the browser opens before it is returned (committed; it may still be loading)' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    if (args['start-url'] !== undefined) {
+      if (!/^https?:\/\//i.test(args['start-url'])) throw new CliError('--start-url must be an http or https URL');
+      body.start_url = args['start-url'];
+    }
     if (args['web-bot-auth-key']) body.web_bot_auth = { key_id: resourceIdSegment(args['web-bot-auth-key'], 'signing key id') };
     else if (args['web-bot-auth']) body.web_bot_auth = true;
     if (args.headful) body.headful = true;
@@ -334,10 +339,21 @@ const profile = defineCommand({
 });
 const saveProfile = defineCommand({
   meta: { name: 'save-profile', description: 'Save a browser\'s cookies + localStorage into a profile.' },
-  args: { ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID },
+  args: {
+    ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID,
+    'require-origins': { type: 'string', description: 'Comma-separated origins (https://example.com) the jar must hold cookies for, or the save is refused and the profile kept' },
+    'min-cookies': { type: 'string', description: 'Cookies each --require-origins origin needs (default 1); alone, the whole jar' },
+  },
   run: handler(async (ctx, args) => {
     const profileId = resourceIdSegment(args['profile-id'], 'profile id');
-    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/save-profile`, { profile_id: profileId }));
+    const body: Record<string, unknown> = { profile_id: profileId };
+    if (args['require-origins'] !== undefined) body.require_origins = String(args['require-origins']).split(',').map((o) => o.trim()).filter(Boolean);
+    if (args['min-cookies'] !== undefined) {
+      const n = Number(args['min-cookies']);
+      if (!Number.isInteger(n) || n < 1) throw new CliError('--min-cookies must be a whole number from 1');
+      body.min_cookies = n;
+    }
+    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/save-profile`, body));
   }),
 });
 

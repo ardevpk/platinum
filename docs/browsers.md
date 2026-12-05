@@ -127,6 +127,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `name` | none | A label, 1 to 64 characters. |
 | `idle_timeout_minutes` | `0` (never) | Pause after this many idle minutes, at most 43200. See [Manage browsers](browsers-manage.md#set-an-idle-timeout). |
 | `headful` | `false` | Run a real Chromium window instead of headless. |
+| `start_url` | none | An http(s) URL the start tab opens before `create` returns. See [Open a page at create](#open-a-page-at-create). |
 | `region` | the platform's choice | The [region](regions.md) to run in. |
 | `profile_id` | none | A [saved profile](browsers-profiles.md) to start from, already signed in. |
 | `fingerprint` | on | The desktop the browser presents. See [Fingerprint and proxies](browsers-identity.md). |
@@ -169,6 +170,34 @@ Plan for that page in your client:
 - `context.pages()` can list the blank page beside your own pages.
 - After you close the last page, `context.waitForEvent('page')` can return the blank page.
 - To work in a fresh page, call `context.newPage()` instead of closing every page first.
+
+### Open a page at create
+
+Pass `start_url` to `create` to get the browser back already on a page. You skip the `connectOverCDP` and `goto` you would run before handing the browser to an agent or a person, for example a sign-in page behind a [live link](browsers-manage.md#share-a-live-view).
+
+```ts
+const browser = await client.browsers.create({
+  profile_id: "bpf_01...",
+  start_url: "https://accounts.example.com/login",
+});
+```
+```python
+browser = client.browsers.create(profile_id="bpf_01...", start_url="https://accounts.example.com/login")
+```
+```bash
+pt browser create --browser-profile bpf_01... --start-url https://accounts.example.com/login
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "bpf_01...", "start_url": "https://accounts.example.com/login"}'
+```
+
+- `create` returns once the navigation has **committed**: the site's response headers arrived and the start tab holds its document. The page can still be loading. Wait for `load` in your client if you need it.
+- The URL opens last, after the proxy, the profile's cookies and request signing are set up. Its first request goes out like every later one.
+- The start tab is the browser's first page, the one that was `about:blank`. A 404 or 500 page commits like any page.
+- `start_url` takes `http` and `https` URLs of up to 4096 characters. With `cdp_access: "restricted"` it takes public web addresses only: not a loopback, private, link-local or `localhost` address, and not Chromium's DevTools port. Anything else is a 400 before any browser is made.
+- A navigation that fails (a name that does not resolve, a refused connection, a TLS error, a download) or does not commit within 30 seconds fails the create with `start_url_failed` and Chromium's reason, such as `net::ERR_NAME_NOT_RESOLVED`. No browser is left behind.
 
 ### Console events
 
@@ -278,6 +307,7 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Idle timeout | 0 (never) to 43200 minutes |
 | Name | 1 to 64 characters |
 | Saved profile state | 4 MiB of JSON |
+| `start_url` | 4096 characters, committed within 30 seconds |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Signing keys per organization | 20, retired keys included |
@@ -291,6 +321,7 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `bad_request` | 400 | Fix the field the message names. |
 | `idempotency_key_invalid` | 400 | Use a key of 8 to 255 characters. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
+| `start_url_failed` | 422 | The start tab could not open `start_url`. The message names Chromium's reason. No browser is left behind. |
 | `browser_init_failed` | 502 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. |

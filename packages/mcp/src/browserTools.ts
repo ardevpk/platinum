@@ -633,15 +633,19 @@ export function registerBrowserTools(
         + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
       console_events: z.boolean().optional().describe('true: CDP clients get the page\'s console calls and uncaught errors, and pages can '
         + 'tell a client is attached (sites flag "developer tools open"). Off by default, so sites cannot tell. Fixed at create.'),
+      start_url: z.string().min(1).max(4096).regex(/^https?:\/\//i, 'an http or https URL').optional()
+        .describe('An http(s) URL the browser opens before it is returned, so no browser_navigate is needed first. The create returns '
+          + 'once the page committed (its response arrived); it may still be loading. A page that fails to open fails the create (start_url_failed).'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, start_url }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
         name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, ...(country ? { fingerprint: { country } } : {}),
+        ...(start_url ? { start_url } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
@@ -650,7 +654,8 @@ export function registerBrowserTools(
       const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
       const via = r.proxy ? `, via ${r.proxy.type === 'managed' ? 'the residential proxy' : r.proxy.server}`
         + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}` : '';
-      return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`,
+      return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`
+        + (start_url ? `, on ${start_url}` : ''),
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
     } catch (e) {
       return fail(e);

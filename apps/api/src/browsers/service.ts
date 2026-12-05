@@ -38,6 +38,7 @@ import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInput
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { openStartUrl, startUrlProblem } from './startUrl';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -463,6 +464,8 @@ type CreateInput = {
   console_events?: boolean;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
+  /** The start tab opens it before the create answers, committed (startUrl.ts). */
+  start_url?: string;
   /** With web_bot_auth: sign under this org key (signingKeys.ts keyForCreate) instead of the platform's. */
   web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
@@ -491,6 +494,11 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   if (input.fingerprint) {
     try { checkFingerprintInput(input.fingerprint); }
     catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
+  }
+  // An address restricted CDP would refuse to navigate to is refused before anything is made.
+  if (input.start_url !== undefined) {
+    const problem = startUrlProblem(input.start_url, input.cdp_access);
+    if (problem) throw new BrowserError(400, 'bad_request', problem);
   }
   if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
@@ -672,6 +680,9 @@ async function initialize(
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
     }
+    // Last, so the start tab's first request goes out as every later one will: through the proxy,
+    // signed, with the profile's cookies, through a restricted browser's filter.
+    if (input.start_url) await openStart(auth, id, sandboxId, input.start_url);
     // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
@@ -690,6 +701,16 @@ async function initialize(
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
   return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
+}
+
+// start_url (startUrl.ts): the start tab commits it, or the create fails and the browser is cleaned
+// up, like any other step a create asked for. 422: the caller's URL did not open, nothing of ours broke.
+async function openStart(auth: AuthCtx, id: string, sandboxId: string, url: string): Promise<void> {
+  const r = await openStartUrl(sandboxId, url);
+  if (r.ok) return;
+  const why = `the start tab could not open start_url: ${r.error}`;
+  await failAndClean(auth, id, why);
+  throw new BrowserError(422, 'start_url_failed', `${why}. The browser was cleaned up; create it again, or without start_url and navigate yourself.`);
 }
 
 // console_events in the guest as a file too (image.ts CONSOLE_EVENTS_FILE), written before the

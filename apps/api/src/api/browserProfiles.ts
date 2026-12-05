@@ -25,7 +25,16 @@ const CreateBody = z.object({
 // Seal (exportable: false; true is refused on a sealed profile) or replace the metadata.
 const PatchBody = z.object({ exportable: z.boolean().optional(), metadata: MetadataBody.optional() }).strict()
   .refine((b) => b.exportable !== undefined || b.metadata !== undefined, { message: 'give exportable or metadata' });
-const SaveBody = z.object({ profile_id: z.string().min(1).max(64) }).strict();
+// A guarded save (browsers/profiles.ts SaveGuard): refused unless the browser's cookie jar holds
+// cookies for each origin named, so a signed-out browser cannot replace a good profile.
+const GuardOrigin = z.string().max(2048).refine((o) => {
+  try { const u = new URL(o); return /^https?:$/.test(u.protocol) && u.origin === o; } catch { return false; }
+}, { message: 'must be an http(s) origin such as https://example.com (scheme, host and port only)' });
+const SaveBody = z.object({
+  profile_id: z.string().min(1).max(64),
+  require_origins: z.array(GuardOrigin).min(1).max(20).optional(),
+  min_cookies: z.number().int().min(1).max(10_000).optional(),
+}).strict();
 
 const bad = (c: any, e: z.ZodError) =>
   c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
@@ -33,9 +42,17 @@ const bad = (c: any, e: z.ZodError) =>
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
   catch (e) {
-    if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
+    if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code, ...refusalFields(e) }, e.status as any);
     throw e;
   }
+}
+
+// A refused guarded save (profiles.ts ProfileSaveRefused) also says which origins fell short and how
+// many cookies the jar held: never a cookie's name or value. Read by shape, not class: route tests
+// mock the profiles module with only the functions they use.
+function refusalFields(e: BrowserError): Record<string, unknown> {
+  const r = e as BrowserError & { missing?: unknown; cookieCount?: unknown };
+  return Array.isArray(r.missing) ? { missing_origins: r.missing, cookie_count: r.cookieCount } : {};
 }
 
 const on = (id: string | null, ok: boolean) =>
@@ -126,7 +143,13 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const parsed = SaveBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const res = await answer(c, () => profiles.saveProfile(c.get('auth'), id, parsed.data.profile_id));
-    await audit(c, 'browser.save_profile', { ...on(parsed.data.profile_id, res.status < 400), metadata: { browser_id: id } });
+    const { profile_id, require_origins, min_cookies } = parsed.data;
+    const guard = { ...(require_origins ? { require_origins } : {}), ...(min_cookies !== undefined ? { min_cookies } : {}) };
+    const res = await answer(c, () => profiles.saveProfile(c.get('auth'), id, profile_id, guard));
+    // A guarded save says so, and a refusal its code: a refused guard is a signed-out browser someone tried to save.
+    const meta: Record<string, unknown> = { browser_id: id };
+    if (require_origins || min_cookies !== undefined) meta.guarded = true;
+    if (res.status >= 400) meta.code = (await res.clone().json().catch(() => null))?.code ?? null;
+    await audit(c, 'browser.save_profile', { ...on(profile_id, res.status < 400), metadata: meta });
     return res;
   });

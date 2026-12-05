@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+- `browsers.create(start_url=...)`: the start tab opens an http(s) URL before `create` returns, which it does once the
+  navigation committed. A navigation that fails fails the create (422 `start_url_failed`).
+- `browsers.save_profile(browser_id, profile_id, require_origins=[...], min_cookies=n)`: a guarded save. A browser whose
+  cookie jar is short of them is refused with `ConflictError` (`profile_save_refused`) and the profile keeps what it had.
+- `platinum.browser_use.PlatinumBrowser(save_profile=True, save_require_origins=[...], save_min_cookies=n)` guards the
+  save it makes on exit the same way. The async client takes all of these too.
+
 ## 0.9.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.

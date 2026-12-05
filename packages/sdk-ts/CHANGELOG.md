@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- `browsers.create({ start_url })`: the start tab opens an http(s) URL before `create` resolves, which it does once the
+  navigation committed. A navigation that fails fails the create (422 `start_url_failed`).
+- `browsers.saveProfile(id, profileId, { requireOrigins, minCookies })`: a guarded save. A browser whose cookie jar is
+  short of them is refused with a `ConflictError` (`profile_save_refused`, `missing_origins` on its body) and the
+  profile keeps what it had.
+
 ## 0.11.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.

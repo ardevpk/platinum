@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+- `pt browser create --start-url <url>` opens the URL in the browser's start tab before it prints the CDP URL.
+- `pt browser save-profile <id> <profile> --require-origins o1,o2 [--min-cookies n]`: a guarded save, refused (and the
+  profile kept) when the browser holds too few cookies for those origins.
+
 ## 0.9.0
 
 The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.2 lacked everything below.

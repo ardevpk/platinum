@@ -613,7 +613,8 @@ class _AsyncBrowsers:
                metadata: Optional[Dict[str, str]] = None,
                max_duration_minutes: Optional[int] = None,
                on_expire: Optional[str] = None,
-               console_events: Optional[bool] = None) -> dict[str, Any]:
+               console_events: Optional[bool] = None,
+               start_url: Optional[str] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -643,14 +644,21 @@ class _AsyncBrowsers:
         ``list(metadata=...)`` finds the browsers that carry it.
         ``max_duration_minutes`` (1 to 10080) caps how long it runs in one go: at ``expires_at``
         the server pauses it, or deletes it with ``on_expire="delete"``. The clock starts when it
-        is ready and again at each resume. Omitted: no limit."""
+        is ready and again at each resume. Omitted: no limit.
+        ``start_url`` (http or https, at most 4096 characters): the start tab opens it before the
+        create returns, so the browser comes back already on that page. It returns once the
+        navigation committed (the response headers arrived and the tab holds the document); the page
+        may still be loading. It opens after the proxy, the profile's cookies and the request signer
+        are in. With ``cdp_access="restricted"``, public web addresses only. A navigation that fails
+        (``net::ERR_...``) or does not commit within 30 s fails the create: a
+        :class:`ValidationError` with code ``start_url_failed`` (422)."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
                            "max_duration_minutes": max_duration_minutes, "on_expire": on_expire,
-                           "console_events": console_events}),
+                           "console_events": console_events, "start_url": start_url}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -693,12 +701,20 @@ class _AsyncBrowsers:
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
             json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
 
-    async def save_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
+    async def save_profile(self, browser_id: str, profile_id: str,
+                     require_origins: Optional[List[str]] = None,
+                     min_cookies: Optional[int] = None) -> dict[str, Any]:
         """Overwrite the profile with this running browser's cookies and
-        localStorage. Answers with counts, not values."""
+        localStorage. Answers with counts, not values.
+
+        A guarded save: ``require_origins`` (http(s) origins such as ``"https://github.com"``) the
+        browser's cookie jar must hold cookies for, ``min_cookies`` of them each (default 1; alone,
+        for the whole jar). A jar short of it is refused with :class:`ConflictError`, code
+        ``profile_save_refused`` (its body names ``missing_origins`` and ``cookie_count``), and the
+        profile is left as it was: a signed-out browser cannot replace a good profile."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
-            json={"profile_id": profile_id}))
+            json=_compact({"profile_id": profile_id, "require_origins": require_origins, "min_cookies": min_cookies})))
 
     async def live_url(self, browser_id: str, mode: Optional[str] = None,
                  ttl_seconds: Optional[int] = None) -> dict[str, Any]:

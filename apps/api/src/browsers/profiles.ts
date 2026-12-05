@@ -226,8 +226,64 @@ function guestAnswer(r: { ok?: boolean; exit_code?: number; stdout?: string; err
   return { ok: false, error: r.error ? `the browser could not run the step (${r.error})` : `the step exited ${r.exit_code ?? 'without a status'}` };
 }
 
-/** Capture the running browser's cookies and localStorage into the profile. */
-export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string): Promise<ProfileView> {
+// ── guarded save ────────────────────────────────────────────────────────────
+
+/** The code a guarded save answers when the browser's cookie jar does not meet its guard. */
+export const PROFILE_SAVE_REFUSED = 'profile_save_refused';
+
+/**
+ * What a save must find in the browser's cookie jar before it may replace the profile, so a
+ * browser that was signed out (or never signed in) cannot overwrite a good profile.
+ *   require_origins: each origin needs at least `min_cookies` (default 1) cookies the browser
+ *     would send to it.
+ *   min_cookies alone: the whole jar needs at least that many cookies.
+ */
+export type SaveGuard = { require_origins?: string[]; min_cookies?: number };
+
+/** A refused guarded save: the profile was not written. `missing` names each origin short of the
+ *  guard (empty when the guard was min_cookies over the whole jar), never a cookie's name or value. */
+export class ProfileSaveRefused extends BrowserError {
+  constructor(message: string, public missing: string[], public cookieCount: number) { super(409, PROFILE_SAVE_REFUSED, message); }
+}
+
+const hostOf = (origin: string) => new URL(origin).hostname.toLowerCase().replace(/\.+$/, '');
+
+/** A cookie the browser would send to this origin, by the cookie rules that do not depend on the
+ *  request: its domain (host-only, or the domain and its subdomains), Secure only over https, not
+ *  expired. Its path is not asked: a cookie of /app is still the origin's. */
+export function cookieFor(c: StorageState['cookies'][number], origin: string, nowS = Date.now() / 1000): boolean {
+  if (c.expires !== -1 && c.expires > 0 && c.expires <= nowS) return false;
+  const u = new URL(origin);
+  if (c.secure && u.protocol !== 'https:') return false;
+  const host = hostOf(origin);
+  const domain = c.domain.toLowerCase().replace(/\.+$/, '');
+  if (!domain.startsWith('.')) return host === domain;
+  const bare = domain.slice(1);
+  return host === bare || host.endsWith(domain);
+}
+
+/** Whether the state meets the guard, and the origins of the guard it falls short of. An empty
+ *  guard always passes. */
+export function checkSaveGuard(state: StorageState, guard: SaveGuard, nowS = Date.now() / 1000): { ok: boolean; missing: string[] } {
+  const min = guard.min_cookies ?? 1;
+  const origins = guard.require_origins ?? [];
+  if (!origins.length) return { ok: guard.min_cookies === undefined || state.cookies.length >= min, missing: [] };
+  const missing = origins.filter((o) => state.cookies.filter((c) => cookieFor(c, o, nowS)).length < min);
+  return { ok: !missing.length, missing };
+}
+
+function refuseSave(state: StorageState, guard: SaveGuard, missing: string[]): ProfileSaveRefused {
+  const min = guard.min_cookies ?? 1;
+  const what = missing.length
+    ? `holds ${min === 1 ? 'no cookie' : `fewer than ${min} cookies`} for ${missing.join(', ')} (require_origins${guard.min_cookies !== undefined ? ', min_cookies' : ''})`
+    : `holds ${state.cookies.length} cookies, fewer than min_cookies ${min}`;
+  return new ProfileSaveRefused(`save refused: the browser's cookie jar ${what}, so the profile was left as it was. `
+    + 'Sign in again in this browser, then save.', missing, state.cookies.length);
+}
+
+/** Capture the running browser's cookies and localStorage into the profile. With a guard, a
+ *  capture that does not meet it is refused (409 profile_save_refused) and the profile is left as it was. */
+export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string, guard: SaveGuard = {}): Promise<ProfileView> {
   const row = await load(auth, profileId);
   const b = await getBrowser(auth, browserId);
   if (b.status !== 'running' || !b.sandbox_id) {
@@ -242,6 +298,8 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   }
   if (!answer.ok) throw new BrowserError(502, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
+  const verdict = checkSaveGuard(state, guard);
+  if (!verdict.ok) throw refuseSave(state, guard, verdict.missing);
   return store(row, state, json);
 }
 
