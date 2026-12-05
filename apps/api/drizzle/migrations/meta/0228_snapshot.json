@@ -1,6 +1,6 @@
 {
-  "id": "31b254ef-cc96-40fd-8781-5cd8903db746",
-  "prevId": "430e4a9b-1894-4852-b607-e2fb41a2f15b",
+  "id": "430e4a9b-1894-4852-b607-e2fb41a2f15b",
+  "prevId": "2a9a9652-ad9e-44bc-88de-573303ca203c",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4257,12 +4257,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "fingerprint": {
-          "name": "fingerprint",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -4603,11 +4597,12 @@
           "primaryKey": false,
           "notNull": false
         },
-        "fingerprint": {
-          "name": "fingerprint",
-          "type": "jsonb",
+        "solve_captchas": {
+          "name": "solve_captchas",
+          "type": "boolean",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": false
         }
       },
       "indexes": {
@@ -19521,6 +19516,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -19793,6 +19794,22 @@
           ],
           "isUnique": false,
           "where": "\"sandboxes\".\"deleted_at\" is null and \"sandboxes\".\"state\" = 'running' and \"sandboxes\".\"runtime\" = 'cell'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sandboxes_expires_at_idx": {
+          "name": "sandboxes_expires_at_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"sandboxes\".\"expires_at\" is not null and \"sandboxes\".\"deleted_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}

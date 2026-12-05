@@ -204,7 +204,7 @@ dbTest('migration 0228: a profile from before pinning is pinned to linux and sta
   await pg`UPDATE browser_profiles SET fingerprint = NULL WHERE id = ${old}`;
   await pg`UPDATE browser_profiles SET fingerprint = ${pg.json({ platform: 'windows', seed: 'brw_x' })} WHERE id = ${alreadyPinned}`;
   // The migration's own backfill statement, narrowed to this org: int files share one database.
-  const file = await Bun.file(new URL('../../drizzle/migrations/0228_browser_pinned_machine.sql', import.meta.url)).text();
+  const file = await Bun.file(new URL('../../drizzle/migrations/0229_browser_pinned_machine.sql', import.meta.url)).text();
   const backfill = file.split('--> statement-breakpoint').map((s) => s.replace(/^--.*$/gm, '').trim()).find((s) => /^UPDATE\b/.test(s))!;
   expect(backfill).toMatch(/WHERE "fingerprint" IS NULL;$/);
   await pg.unsafe(`${backfill.slice(0, -1)} AND org_id = $1`, [org]);
