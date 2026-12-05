@@ -33,7 +33,10 @@ type fakeS3 struct {
 	// beforeDelete, when set, runs (unlocked) before a DELETE is applied
 	beforeDelete func(key string)
 	now          time.Time // mtime of new objects (zero: the real clock)
-	url          string
+	// putDelay: each object PUT takes this long first (a remote store's
+	// latency), outside the lock so PUTs overlap
+	putDelay time.Duration
+	url      string
 }
 
 func (f *fakeS3) setNow(t time.Time) {
@@ -70,6 +73,9 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 			return
 		}
 		key := r.URL.Path
+		if r.Method == http.MethodPut && f.putDelay > 0 && strings.Count(key, "/") > 1 {
+			time.Sleep(f.putDelay)
+		}
 		if r.Method == http.MethodDelete && f.beforeDelete != nil {
 			f.beforeDelete(key)
 		}
