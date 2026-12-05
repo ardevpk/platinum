@@ -109,6 +109,8 @@ export function spawnAdmissionCap(): number {
 }
 
 let inFlight = 0;
+/** Slots held by burst-class spawns (a subset of inFlight). */
+let burstHeld = 0;
 let peak = 0;
 let shed = 0;
 let waited = 0;
@@ -141,6 +143,19 @@ interface Waiter { resolve: () => void; reject: (e: Error) => void; timer: Retur
 const waiters: Waiter[] = [];
 const burstWaiters: Waiter[] = [];
 
+/**
+ * ONE SLOT IS NEVER THE BURST CLASS'S. A burst waiter outlives main's 750 ms
+ * and takes a slot freed while no default-class spawn waits; a default spawn
+ * arriving just after then queued behind that slot's transaction where main
+ * (which had shed the burst spawn at 750 ms) would have admitted it at once.
+ * Holding the burst class to cap - 1 slots keeps one slot that a burst spawn
+ * can never occupy. With a cap below 2 there is no slot to spare, so the
+ * setting does nothing and a burst caller is a default-class caller.
+ */
+export function burstSlotCap(cap: number): number {
+  return cap >= 2 ? cap - 1 : 0;
+}
+
 function handOff(q: Waiter[]): boolean {
   while (q.length) {
     const w = q.shift()!;
@@ -153,15 +168,21 @@ function handOff(q: Waiter[]): boolean {
   return false;
 }
 
-function release(): void {
+function release(cap: number, wasBurst: boolean): void {
+  if (wasBurst) burstHeld = Math.max(0, burstHeld - 1);
   // Hand the slot straight to the next live waiter rather than decrementing and
   // letting it re-race — otherwise a waiter can time out with a slot sitting free.
-  if (handOff(waiters) || handOff(burstWaiters)) return;
+  if (handOff(waiters)) return;
+  if (burstHeld < burstSlotCap(cap) && handOff(burstWaiters)) { burstHeld += 1; return; }
   inFlight = Math.max(0, inFlight - 1);
 }
 
 function acquire(cap: number, burst: boolean): Promise<void> | null {
-  if (inFlight < cap) { inFlight += 1; if (inFlight > peak) peak = inFlight; return null; }
+  if (inFlight < cap && (!burst || burstHeld < burstSlotCap(cap))) {
+    inFlight += 1; if (burst) burstHeld += 1;
+    if (inFlight > peak) peak = inFlight;
+    return null;
+  }
   const q = burst ? burstWaiters : waiters;
   if (q.length >= spawnWaiterCap(burst)) { shed += 1; throw new SpawnBusyError(cap); }
   waited += 1;
@@ -191,14 +212,15 @@ function acquire(cap: number, burst: boolean): Promise<void> | null {
 export async function withSpawnSlot<T>(fn: () => Promise<T>, opts: { burst?: boolean } = {}): Promise<T> {
   const cap = spawnAdmissionCap();
   if (cap === 0) return fn();                   // disabled
-  const wait = acquire(cap, !!opts.burst);      // may throw SpawnBusyError
+  const burst = !!opts.burst && burstSlotCap(cap) > 0;
+  const wait = acquire(cap, burst);             // may throw SpawnBusyError
   // A queued waiter is handed an ALREADY-COUNTED slot by release(), so inFlight
   // is not incremented again here.
   if (wait) await wait;                         // may reject with SpawnBusyError
   try {
     return await fn();
   } finally {
-    release();
+    release(cap, burst);
   }
 }
 
@@ -213,5 +235,5 @@ export function __resetSpawnAdmissionForTest(): void {
   for (const w of [...waiters, ...burstWaiters]) { clearTimeout(w.timer); w.done = true; }
   waiters.length = 0;
   burstWaiters.length = 0;
-  inFlight = 0; peak = 0; shed = 0; waited = 0;
+  inFlight = 0; burstHeld = 0; peak = 0; shed = 0; waited = 0;
 }

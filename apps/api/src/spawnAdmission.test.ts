@@ -172,8 +172,8 @@ const holdSlot = () => {
 test('a burst org parking 100 waiters leaves the default class its own 64 room', async () => {
   delete process.env.PT_SPAWN_TX_WAITERS;
   delete process.env.PT_SPAWN_TX_GRACE_MS;
-  process.env.PT_SPAWN_TX_MAX = '1';
-  const slot = holdSlot();
+  process.env.PT_SPAWN_TX_MAX = '2';
+  const slot = holdSlot(), slot2 = holdSlot();
   await Bun.sleep(5);
   const burst = Array.from({ length: 100 }, () => withSpawnSlot(async () => 'admitted', { burst: true }).catch((e) => e));
   const settled: unknown[] = [];
@@ -186,8 +186,8 @@ test('a burst org parking 100 waiters leaves the default class its own 64 room',
   expect(sixtyFifth).toBeInstanceOf(SpawnBusyError); // main's 64 room, counted over the default class only
   expect(Date.now() - t0).toBeLessThan(100);
   expect(spawnAdmissionCounters().waiting).toBe(164);
-  slot.release();
-  await slot.inside;
+  slot.release(); slot2.release();
+  await slot.inside; await slot2.inside;
   expect((await Promise.all(queued)).every((o) => o === 'admitted')).toBe(true);
   expect((await Promise.all(burst)).every((o) => o === 'admitted')).toBe(true);
   expect(spawnAdmissionCounters().inFlight).toBe(0);
@@ -196,9 +196,9 @@ test('a burst org parking 100 waiters leaves the default class its own 64 room',
 test('a default-class waiter is served before burst waiters queued ahead of it; the burst class still drains', async () => {
   delete process.env.PT_SPAWN_TX_WAITERS;
   delete process.env.PT_SPAWN_TX_GRACE_MS;
-  process.env.PT_SPAWN_TX_MAX = '1';
+  process.env.PT_SPAWN_TX_MAX = '2';
   const order: string[] = [];
-  const slot = holdSlot();
+  const slot = holdSlot(), slot2 = holdSlot();
   await Bun.sleep(5);
   // 50 burst waiters (inside main's 64 room, so the default waiter is queued,
   // not shed) of 20 ms each: ~1 s of work, past the default 750 ms grace and
@@ -216,16 +216,17 @@ test('a default-class waiter is served before burst waiters queued ahead of it; 
   const outcomes = await Promise.all(burst);
   expect(outcomes.every((o) => o === 'admitted')).toBe(true);
   expect(order.slice(1)).toEqual(Array.from({ length: 50 }, (_, i) => `burst${i}`));
-  expect(spawnAdmissionCounters().peak).toBeLessThanOrEqual(1);   // total in flight still capped
+  expect(spawnAdmissionCounters().peak).toBeLessThanOrEqual(2);   // total in flight still capped
+  slot2.release();
+  await slot.inside; await slot2.inside;
   expect(spawnAdmissionCounters().inFlight).toBe(0);
-  await slot.inside;
 }, 10_000);
 
 test("a burst waiter's timeout frees its room at once", async () => {
-  process.env.PT_SPAWN_TX_MAX = '1';
+  process.env.PT_SPAWN_TX_MAX = '2';
   process.env.PT_SPAWN_TX_WAITERS = '2';
   process.env.PT_SPAWN_TX_GRACE_MS = '30';
-  const slot = holdSlot();
+  const slot = holdSlot(), slot2 = holdSlot();
   await Bun.sleep(5);
   const first = await Promise.all([0, 1].map(() => withSpawnSlot(async () => 'admitted', { burst: true }).catch((e) => e)));
   expect(first.every((o) => o instanceof SpawnBusyError)).toBe(true);
@@ -233,7 +234,47 @@ test("a burst waiter's timeout frees its room at once", async () => {
   const again = withSpawnSlot(async () => 'admitted', { burst: true }).catch((e) => e);
   slot.release();
   expect(await again).toBe('admitted');
-  await slot.inside;
+  slot2.release();
+  await slot.inside; await slot2.inside;
   delete process.env.PT_SPAWN_TX_WAITERS;
   delete process.env.PT_SPAWN_TX_GRACE_MS;
+});
+
+// One slot is never the burst class's. Without that reserve, burst spawns that
+// arrived first filled every slot, and a default-class spawn arriving next queued
+// behind their transactions where main (which sheds them at 750 ms) admitted it.
+test('burst spawns hold at most cap - 1 slots, so a default spawn arriving after them is admitted at once', async () => {
+  process.env.PT_SPAWN_TX_MAX = '2';
+  const gates: Array<() => void> = [];
+  const held = () => new Promise<void>((r) => gates.push(r));
+  const b1 = withSpawnSlot(held, { burst: true });
+  const b2 = withSpawnSlot(held, { burst: true });          // must wait: the second slot is not the burst class's
+  await Promise.resolve();
+  expect(spawnAdmissionCounters().inFlight).toBe(1);
+  let defaultRan = false;
+  const d = withSpawnSlot(async () => { defaultRan = true; });
+  await d;
+  expect(defaultRan).toBe(true);                             // admitted at once, not queued behind b2
+  gates.shift()!();                                          // b1 finishes: its burst slot goes to b2
+  await b1;
+  await new Promise((r) => setTimeout(r, 0));
+  expect(gates.length).toBe(1);                              // b2 now runs
+  gates.shift()!();
+  await b2;
+  expect(spawnAdmissionCounters().inFlight).toBe(0);
+});
+
+test('with a cap below 2 the burst setting does nothing: a burst caller waits like the default class', async () => {
+  delete process.env.PT_SPAWN_TX_WAITERS;
+  delete process.env.PT_SPAWN_TX_GRACE_MS;
+  process.env.PT_SPAWN_TX_MAX = '1';
+  let release!: () => void;
+  const first = withSpawnSlot(() => new Promise<void>((r) => { release = r; }));
+  const t0 = Date.now();
+  await expect(withSpawnSlot(async () => {}, { burst: true })).rejects.toBeInstanceOf(SpawnBusyError);
+  const waitedMs = Date.now() - t0;
+  expect(waitedMs).toBeGreaterThanOrEqual(spawnWaitGraceMs(false) - 20);  // the default grace...
+  expect(waitedMs).toBeLessThan(spawnWaitGraceMs(true));                  // ...not the burst one
+  release(); await first;
+  expect(spawnAdmissionCounters().inFlight).toBe(0);
 });
