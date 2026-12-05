@@ -13,7 +13,8 @@ const g = require('./origin-guard.cjs') as {
   opens(r: unknown[], url: unknown): boolean;
   rulesOf(path: string): unknown[] | null | undefined;
   createGuard(o: { browserPath: () => Promise<string | null>; port: number }): {
-    command(text: string, guarded: { rules: unknown[] } | undefined, sessions: Map<string, { target: string }> | undefined, reply: (o: any) => void): boolean;
+    command(text: string, guarded: { rules: unknown[] } | undefined, sessions: Map<string, { target: string }> | undefined, reply: (o: any) => void,
+      answer?: (id: number, sessionId: string | undefined, f: (r: any) => void) => void): boolean;
     active(): boolean;
   };
   MAX_RULES: number;
@@ -85,4 +86,21 @@ test('a guarded connection\'s own navigation off its rules is answered, never se
   expect(on(say({ id: 8, method: 'Target.createTarget', params: { url: 'https://evil.example/' } }), false)).toBe(false);
   expect(replies).toHaveLength(3);
   expect(guard.active()).toBe(false);
+});
+
+test('an agent\'s new tab with a URL asks for the answer that names the tab; nothing else does', () => {
+  const guard = g.createGuard({ browserPath: async () => null, port: 1 });
+  const rules = g.parseRules(['https://www.linkedin.com'])!;
+  const asked: [number, string | undefined][] = [];
+  const on = (m: object, guarded = false) => guard.command(JSON.stringify(m), guarded ? { rules } : undefined, new Map([['S', { target: 'T' }]]), () => {},
+    (id, sessionId, f) => { asked.push([id, sessionId]); f({ targetId: 'NEW' }); });
+  expect(on({ id: 1, method: 'Target.createTarget', params: { url: 'https://evil.example/' } })).toBe(false);
+  expect(on({ id: 2, method: 'Target.createTarget', params: { url: 'https://evil.example/' }, sessionId: 'S' })).toBe(false);
+  expect(asked).toEqual([[1, undefined], [2, 'S']]);
+  // A blank new tab, a navigate, a reload and a guarded connection's own new tab leave no such question.
+  on({ id: 3, method: 'Target.createTarget', params: { url: '' } });
+  on({ id: 4, method: 'Page.navigate', params: { url: 'https://evil.example/' }, sessionId: 'S' });
+  on({ id: 5, method: 'Page.reload', params: {}, sessionId: 'S' });
+  on({ id: 6, method: 'Target.createTarget', params: { url: 'https://www.linkedin.com/' } }, true);
+  expect(asked).toHaveLength(2);
 });

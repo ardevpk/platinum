@@ -30,12 +30,14 @@
 //
 // The agent is not limited by default: a Page.navigate, Target.createTarget with a URL, history
 // step or reload sent through any other connection (the agent's CDP URL, an unlimited link) leaves
-// a ticket here for one URL in one tab (a new tab's for its URL): a navigate's or a new tab's URL,
-// the tab's own URL for a reload, the entry's URL for a history step (read from Chromium, which
-// that step's request waits for). A tab's ticket replaces the one before it, a history step's is
-// gone once the tab's URL changes, and none outlives TICKET_MS. The request that matches it goes,
-// with every hop of its redirects, and its document is the one commit there that is the agent's:
-// it is not judged when it commits, and every other commit of that tab is. Navigations a page
+// a ticket here for one URL in one tab: a navigate's or a new tab's URL, the tab's own URL for a
+// reload, the entry's URL for a history step (read from Chromium, which that step's request waits
+// for). A new tab's ticket is for the tab Target.createTarget answers it made; until that answer,
+// only for a tab made after the ticket, by no page, with no document yet. A tab's ticket replaces
+// the one before it, a history step's is gone once the tab's URL changes, and none outlives
+// TICKET_MS. The request that matches it goes, with every hop of its redirects, and its document is
+// the one commit there that is the agent's: it is not judged when it commits, and every other
+// commit of that tab is. Navigations a page
 // starts are judged whoever caused them, the agent's clicks and scripts included, while a limited
 // link is connected: Chromium does not say which connection's input or script it was. A connection
 // relayed byte for byte (a browser created with console_events, cdp-proxy.cjs part 4) leaves no
@@ -151,8 +153,9 @@ function createGuard({ browserPath, port, log = () => {} }) {
    *  whose document is not judged when it commits. Its first commit there ends it, as does any other
    *  document taking the tab to another origin, or a request of the tab's that no ticket let go. */
   const agentTo = new Map();
-  /** A ticket: the tab's (`target`; null for a new tab) next request for `url` goes. A history step's
-   *  learns its URL from Chromium (`ready`) and is gone when the tab's URL changes (`step`). */
+  /** A ticket: the tab's (`target`) next request for `url` goes. A new tab's has no tab until
+   *  Target.createTarget answers (`target` null, `at` when it was asked). A history step's learns its
+   *  URL from Chromium (`ready`) and is gone when the tab's URL changes (`step`). */
   const add = (t) => {
     tickets = tickets.filter((k) => t.target === null || k.target !== t.target).concat(t);
     if (tickets.length > KEEP) tickets = tickets.slice(-KEEP);
@@ -222,12 +225,19 @@ function createGuard({ browserPath, port, log = () => {} }) {
     return !!(r && r.targetInfo && r.targetInfo.type === 'page');
   }
 
+  /** Whether a tab may be the one a new tab's ticket asked for, before Target.createTarget has said
+   *  which: made after the ticket, by no page (no opener), and with no document yet (no title). */
+  function unborn(t, id) {
+    const pg = pages.get(id);
+    return !!pg && pg.at >= t.at && !pg.opener && !pg.title && (!pg.url || pg.url === 'about:blank' || norm(pg.url) === t.url);
+  }
+
   /** A request a ticket lets go, or a hop of a redirect from one. */
   function ticketed(requestId, from, frameId, url) {
     if (exempt.has(requestId) || (from && exempt.has(from))) { remember(exempt, requestId); return true; }
     const now = Date.now(), want = norm(url);
     tickets = tickets.filter((t) => t.until > now);
-    const i = want ? tickets.findIndex((t) => (t.target === null || t.target === frameId) && t.url === want) : -1;
+    const i = want ? tickets.findIndex((t) => t.url === want && (t.target === frameId || (t.target === null && unborn(t, frameId)))) : -1;
     if (i < 0) return false;
     tickets.splice(i, 1);
     remember(exempt, requestId);
@@ -349,9 +359,10 @@ function createGuard({ browserPath, port, log = () => {} }) {
   /**
    * One client message on any connection the proxy relays, before it goes on. A guarded one's
    * Page.navigate or Target.createTarget to a URL its rules do not allow is answered here (reply)
-   * and never sent: true. Any other connection's navigation leaves a ticket (above): false.
+   * and never sent: true. Any other connection's navigation leaves a ticket (above): false. `answer(id,
+   * sessionId, f)` has the proxy call f with Chromium's result for that command.
    */
-  function command(text, guarded, sessions, reply) {
+  function command(text, guarded, sessions, reply, answer) {
     if (!guarded && !NAV.test(text)) return false;
     let m;
     try { m = JSON.parse(text); } catch { return false; }
@@ -368,7 +379,16 @@ function createGuard({ browserPath, port, log = () => {} }) {
     const s = typeof m.sessionId === 'string' && sessions ? sessions.get(m.sessionId) : undefined;
     const target = s && typeof s.target === 'string' ? s.target : null;
     const until = Date.now() + TICKET_MS;
-    if (m.method === 'Target.createTarget') { if (typeof p.url === 'string' && norm(p.url)) add({ target: null, url: norm(p.url), until }); }
+    if (m.method === 'Target.createTarget') {
+      if (typeof p.url === 'string' && norm(p.url)) {
+        // The new tab's ticket is that tab's once the command answers which it is; gone if it made none.
+        const t = { target: null, url: norm(p.url), until, at: Date.now() };
+        add(t);
+        if (answer && m.id !== undefined) {
+          answer(m.id, m.sessionId, (r) => { if (r && typeof r.targetId === 'string') t.target = r.targetId; else tickets = tickets.filter((k) => k !== t); });
+        }
+      }
+    }
     else if (p.frameId !== undefined && p.frameId !== target) return false;
     else if (m.method === 'Page.navigate') { if (target && norm(p.url)) add({ target, url: norm(p.url), until }); }
     // A reload asks again for the page the tab is on: its ticket is for that URL only.

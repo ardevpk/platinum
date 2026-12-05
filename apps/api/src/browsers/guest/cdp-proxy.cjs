@@ -163,7 +163,8 @@
 //    navigation to such a URL is answered with an error. It hears its rules first, after the
 //    handshake, and the control plane waits for exactly them; a guard that cannot start refuses
 //    the connection (503), and one that stops closes it. Other connections' navigations leave
-//    tickets, so the agent is not limited. The pause ends with the last limited connection.
+//    tickets, so the agent is not limited; a new tab's is bound to the tab its Target.createTarget
+//    answer names, which the proxy hands the guard. The pause ends with the last limited connection.
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -1076,6 +1077,10 @@ function hide(c, u, first, guarded) {
   // document requests; `creating`, by the command's id, ends that pause once the page is prepared.
   let gates = 0, gated = [];
   const creating = new Map();
+  // The origin guard's interest in a client command's answer, by its id (part 8: the tab an agent's
+  // Target.createTarget made, which that command's ticket is then bound to).
+  const answers = new Map();
+  const awaitAnswer = (id, sessionId, f) => answers.set(id, { sessionId, f });
   const up = (...bufs) => (gates ? void gated.push(bufs) : write(u, c, ...bufs));
   const gate = (p) => {
     gates++;
@@ -1174,7 +1179,7 @@ function hide(c, u, first, guarded) {
   const fromClient = frames(true, (p, raw, op) => {
     if (!p) return up(raw);
     const text = p.toString();
-    if (originGuard && originGuard.command(text, guarded, sessions, toClient)) return;
+    if (originGuard && originGuard.command(text, guarded, sessions, toClient, awaitAnswer)) return;
     if (AGENT_COMPAT) {
       front(text);
       if (text.includes('"DOM.setFileInputFiles"')) {
@@ -1241,8 +1246,10 @@ function hide(c, u, first, guarded) {
     if (!p) return write(c, u, raw);
     const h = /^\{"(?:id":(\d+)|method":"(Target\.attachedToTarget|Target\.detachedFromTarget|Page\.frameNavigated|Page\.frameDetached)")/.exec(p.toString('latin1', 0, 64));
     const id = h && Number(h[1]);
-    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id) && !creating.has(id))) return pass();
+    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id) && !creating.has(id) && !answers.has(id))) return pass();
     const m = JSON.parse(p.toString()), q = m.params || {}, s = sessions.get(m.sessionId);
+    const said = h[1] && answers.get(id);
+    if (said && said.sessionId === m.sessionId) { answers.delete(id); said.f(m.result || null); }
     const made = h[1] && creating.get(id);
     if (made && made.sessionId === m.sessionId) {
       creating.delete(id);

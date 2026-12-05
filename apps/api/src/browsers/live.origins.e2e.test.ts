@@ -71,6 +71,7 @@ const site: { port: number | undefined; stop: (force?: boolean) => unknown } = B
       '/back': big(`<button onclick="history.back()">go</button>`),
       // Speculation rules: the page asks Chromium to prefetch (or prerender) another origin's page, then links to it.
       '/pf': `<title>pf</title><script type=speculationrules>{"prefetch":[{"source":"list","urls":["${at(OTHER, `/prefetched${u.search}`)}"]}]}</script>${big(`<a href="${at(OTHER, `/prefetched${u.search}`)}">go</a>`)}`,
+      '/link-to-agent': big(`<a href="${at(OTHER, `/agent-u${u.search}`)}">go</a>`),
       '/prerender': `<title>prerender</title><script type=speculationrules>{"prerender":[{"source":"list","urls":["${at(OTHER, `/prerendered${u.search}`)}"]}]}</script>${big(`<a href="${at(OTHER, `/prerendered${u.search}`)}">go</a>`)}`,
     };
     // The other site: a service worker that answers its navigations itself, with no request of theirs.
@@ -78,6 +79,16 @@ const site: { port: number | undefined; stop: (force?: boolean) => unknown } = B
       return new Response(`self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>e.waitUntil(clients.claim()));`
         + `self.addEventListener('fetch',(e)=>{if(e.request.mode==='navigate')e.respondWith(new Response('<title>from the worker</title>${big('<a href=/x>x</a>')}',{headers:{'content-type':'text/html'}}))});`,
       { headers: { 'content-type': 'text/javascript' } });
+    }
+    // A worker that answers only a navigation nobody referred (a tab the agent opens), with no request.
+    if (host === OTHER && u.pathname === '/sw2.js') {
+      return new Response(`self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>e.waitUntil(clients.claim()));`
+        + `self.addEventListener('fetch',(e)=>{if(e.request.mode==='navigate'&&!e.request.referrer)e.respondWith(new Response('<title>from sw2</title><h1>sw2</h1>',{headers:{'content-type':'text/html'}}))});`,
+      { headers: { 'content-type': 'text/javascript' } });
+    }
+    if (host === OTHER && u.pathname === '/sw2-install') {
+      return new Response(`<title>installing</title><script>navigator.serviceWorker.register('/sw2.js').then(()=>navigator.serviceWorker.ready).then(()=>{document.title='installed'},(e)=>{document.title='failed '+e})</script>`,
+        { headers: { 'content-type': 'text/html' } });
     }
     if (host === OTHER && u.pathname === '/sw-install') {
       return new Response(`<title>installing</title><script>navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{document.title='installed'},(e)=>{document.title='failed '+e})</script>`,
@@ -651,4 +662,48 @@ test.skipIf(!chrome)('adversarial: a service worker of another origin, history e
     ? 'answered by the worker (installed earlier by the agent) with no request to pause; the guest saw the commit and sent the tab back; the relay showed it nothing meanwhile. The worker\'s own update check (GET /sw.js) did reach the other origin'
     : 'the navigation request was paused and refused by the guest before the worker answered; tab stayed';
   drive.close(); agent.close();
+}, 60_000);
+
+/** No service worker left on the other origin (the adversarial pass installs one): unregistered by a page of that origin. */
+async function noWorkers(agent: Client) {
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: at(OTHER, '/plain') });
+  const a = await attach(agent, targetId);
+  await until(async () => (await agent.call('Runtime.evaluate', { expression: 'document.readyState' }, a)).result?.result?.value === 'complete', 10000);
+  const gone = await agent.call('Runtime.evaluate', { expression: 'navigator.serviceWorker.getRegistrations().then((rs) => Promise.all(rs.map((r) => r.unregister()))).then((x) => x.length)', awaitPromise: true, returnByValue: true }, a);
+  expect(gone.error).toBeUndefined();
+  await agent.call('Target.closeTarget', { targetId });
+}
+
+test.skipIf(!chrome)('a tab the agent opens with a URL: its ticket is that tab\'s, never another tab\'s, even while a service worker answers it with no request (review r2, A4/A5)', async () => {
+  const agent = await cdp('agent');
+  // The other origin's worker answers a navigation nobody referred (the agent's new tab) itself; a click, referred, goes to the network.
+  await noWorkers(agent);
+  const { result: { targetId: inst } } = await agent.call('Target.createTarget', { url: at(OTHER, '/sw2-install') });
+  expect(await until(async () => (await agent.call('Target.getTargetInfo', { targetId: inst })).result?.targetInfo?.title === 'installed', 10000)).toBe(true);
+  await agent.call('Target.closeTarget', { targetId: inst });
+  const drive = await cdp('drive', { origins: GOOD_ONLY() });
+  // The person's tab, on the allowed page, links to the URL the agent is about to open.
+  const linkPage = at(GOOD, '/link-to-agent?k=1');
+  const { result: { targetId: personTab } } = await drive.call('Target.createTarget', { url: linkPage });
+  expect(await until(async () => (await urlOf(agent, personTab)) === linkPage, 15000)).toBe(true);
+  const ps = await attach(drive, personTab);
+  await Bun.sleep(300);
+  // The agent's own new tab there: the worker answers it, so no request takes its ticket. It goes and stays.
+  const u = at(OTHER, '/agent-u?k=1');
+  const n = otherHits().length;
+  drive.events.length = 0;
+  const { result: { targetId: agentTab } } = await agent.call('Target.createTarget', { url: u });
+  expect(await until(async () => (await agent.call('Target.getTargetInfo', { targetId: agentTab })).result?.targetInfo?.title === 'from sw2', 8000)).toBe(true);
+  expect(blockedUrls(drive)).toEqual([]);
+  // The person's click to the same URL, within that ticket's life: refused, and the other origin is never asked.
+  await click(drive, ps);
+  expect(await until(() => blockedUrls(drive).includes(at(OTHER, '/agent-u')), 8000)).toBe(true);
+  await Bun.sleep(500);
+  expect(otherHits().slice(n)).toEqual([]);
+  expect(await urlOf(agent, personTab)).toBe(linkPage);
+  expect(await urlOf(agent, agentTab)).toBe(u);
+  for (const t of [personTab, agentTab]) await agent.call('Target.closeTarget', { targetId: t });
+  drive.close();
+  await noWorkers(agent);
+  agent.close();
 }, 60_000);
