@@ -7,19 +7,26 @@
 // and a navigation the browser refused (the guest's Platinum.navigationBlocked, or the link's own
 // refusal of an address) is said in words; the refusal itself is the guest's and the relay's.
 //
+// A headful browser (Platinum.getLiveInfo's `screen`) is drawn from its display stream instead
+// (app/dashboard/screen-view.tsx), the same link on SCREEN_PATH, once that connects; the CDP socket
+// stays for the tabs, the handoff and its Done button. Anything else, or a stream that does not
+// connect, is the CDP screencast.
+//
 // The parent window gets `{ type: 'platinum.live', event }` messages: connected, disconnected,
 // handoff_ended (with status). They carry no link and no page content.
 
 import { useEffect, useRef, useState } from 'react';
 import { useLiveView } from '../dashboard/use-live';
 import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
+import { ScreenInput, ScreenView } from '../dashboard/screen-view';
+import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
 
 /** Hosts a link's socket may be on: NEXT_PUBLIC_LIVE_WS_HOSTS (comma-separated suffixes), else platinum.dev. */
 const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',').map((s) => s.trim()).filter(Boolean);
 
 type Info = {
-  mode: 'view' | 'control' | 'drive'; expires_at: string; own_handoff: boolean;
+  mode: 'view' | 'control' | 'drive'; expires_at: string; own_handoff: boolean; screen?: boolean;
   handoff: { id: string; instructions: string | null; expires_at: string } | null;
   /** The link's allowed origins as enforced (https://*.example.com: the site and its subdomains), or null. */
   origin_rules?: string[] | null;
@@ -101,6 +108,13 @@ function Viewer({ url }: { url: string }) {
     return () => clearTimeout(t);
   }, [blocked]);
   const isLive = live.state === 'live';
+  // The display stream, for a headful browser: shown once live; the screencast until then, and for good once it fails.
+  const screenUrl = info?.screen ? screenUrlFrom(url) : null;
+  const [screenState, setScreenState] = useState<ScreenState>('off');
+  const screenBox = useRef<HTMLDivElement | null>(null);
+  const screenOn = showScreen(screenUrl, screenState) && !ended;
+  const screenLive = screenOn && screenState === 'live';
+  useEffect(() => { live.setScreenShown(screenLive); }, [screenLive]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (live.state === 'live') tell('connected');
@@ -207,8 +221,13 @@ function Viewer({ url }: { url: string }) {
         )}
       </div>
       <div className={'lv-screen' + (interact ? ' driving' : '')}>
+        {screenOn && screenUrl && (
+          <ScreenView url={screenUrl} onState={setScreenState} boxRef={screenBox}
+            style={{ position: 'absolute', inset: 0, opacity: screenLive ? 1 : 0 }} />
+        )}
+        {screenLive && control && interact && <ScreenInput live={live} boxRef={screenBox} onEscape={() => setInteract(false)} />}
         <canvas ref={cvRef} className="lv-canvas" tabIndex={control ? 0 : -1} aria-label="the browser's screen"
-          style={{ cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4 }}
+          style={{ cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4, ...(screenLive ? { display: 'none' } : {}) }}
           onMouseDown={mouse('mousePressed')} onMouseUp={mouse('mouseReleased')} onMouseMove={mouse('mouseMoved')}
           onContextMenu={(e) => { if (interactRef.current) e.preventDefault(); }}
           onKeyDown={key('keyDown')} onKeyUp={key('keyUp')} onPaste={paste} />

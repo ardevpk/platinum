@@ -31,7 +31,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 
 // ───────────────────────── types ─────────────────────────
 
-import { portSegment, resourceIdSegment } from './resource-id.js';
+import { fileNameSegment, portSegment, resourceIdSegment } from './resource-id.js';
 import { pinnableOrigin } from './origin.js';
 
 /** The hosted control plane: what a client talks to when neither the options
@@ -1013,8 +1013,12 @@ export interface Browser {
   usage?: BrowserUsage | null;
   /** Whether the browser signs its requests (Web Bot Auth). */
   web_bot_auth: boolean;
+  /** Whether the browser clicks Cloudflare Turnstile checkboxes itself (`solve_captchas` at create). Never changes. */
+  solve_captchas?: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
+  /** The login credentials (`bcr_…`) it may sign in with (`browsers.login`). Ids only, never a value. */
+  credential_ids?: string[];
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   /** The browser's proxy, or null. Never carries its username or password. */
@@ -1026,6 +1030,19 @@ export interface Browser {
   started_in_ms?: number | null;
   /** The tags the create gave (`{}` for none). List one end user's browsers with `list({ metadata })`. */
   metadata: Record<string, string>;
+  /** The Chrome extensions it was created with; absent when none. */
+  extensions?: Array<{ id: string; name: string; version: string; chrome_id: string }>;
+  /** Created with `record: true`: its running periods are recorded (`browsers.recordings`). */
+  record?: boolean;
+  /** The page viewport the create asked for; null: the window its fingerprint drew. */
+  viewport?: BrowserViewport | null;
+}
+
+/** A headless browser's page viewport (`window.innerWidth` x `innerHeight`), in CSS pixels:
+ *  width 500-1920, height 300-1080. */
+export interface BrowserViewport {
+  width: number;
+  height: number;
 }
 
 /** An estimate of a browser's usage and cost since it was created (`browsers.get`). Running time
@@ -1046,14 +1063,17 @@ export interface BrowserUsage {
 /** `browsers.limits()`: the organization's running browsers against how many its pool fits, in this region. */
 export interface BrowserLimits {
   running: number;
-  /** Browsers the pool fits with nothing else running. */
+  /** Browsers the pool fits with nothing else running: the organization's ceiling, not a promise of room. */
   max_running: number;
-  /** Browsers that fit now, beside everything else the organization runs. */
+  /** Browsers a create would start now: the pool's room beside everything else the organization runs,
+   *  and no more than the region's machines can take, each browser whole on one machine. */
   available: number;
   browser_size: { cpu: number; ram_mb: number; disk_gb: number };
   pool: Record<'cpu' | 'ram_mb' | 'disk_gb', { used: number; cap: number }>;
   /** What a create that names no `idle_timeout_minutes` gets (0 = never). */
   default_idle_timeout_minutes: number;
+  /** The platform a create's fingerprint presents when neither it nor its profile names one. */
+  default_platform: 'linux' | 'windows' | 'mac';
   max_duration_minutes_max: number;
   /** Dollars per GiB, as billed now: through the managed (residential) proxy, both directions, on
    *  top of egress for bytes sent. */
@@ -1109,6 +1129,10 @@ export interface BrowserLiveUrl {
   url: string;
   /** The same link as a CDP WebSocket URL, for a viewer of your own. */
   cdp_url: string;
+  /** A headful browser's whole screen for the same link: RFB (VNC) in a WebSocket, subprotocol
+   *  `binary`, for noVNC or any RFB 3.8 client, filtered to the link's mode by the control plane.
+   *  null for a headless browser, whose view is the CDP screencast. */
+  screen_url: string | null;
   /** New connections are refused after this; an open one stays until closed, revoked or rotated. */
   expires_at: string;
   /** Only on a link limited to origins: the origins as named, each written as its origin. */
@@ -1189,12 +1213,16 @@ export interface BrowserCreateOptions {
   profile_id?: string;
   /** The desktop the browser presents, drawn from the profile (else the browser): the same
    *  machine every time for one profile. `country` picks languages and timezone (give your
-   *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
+   *  proxy's exit country). `platform` defaults to the profile's pinned one, else
+   *  `limits().default_platform`; given, it wins for this browser only. `false`: Chromium as it
+   *  is, for a client that brings its own. */
   fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
   /** Route the browser through a proxy. Its timezone and languages follow the proxy's `country`,
    *  else the exit's country, and WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
    *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`; a managed
-   *  proxy whose exit answers nothing, 502 `proxy_exit_unreachable`. */
+   *  proxy whose exit answers nothing, 502 `proxy_exit_unreachable`. A managed proxy with a `country`
+   *  serves only from an exit in it: one elsewhere is replaced, up to three, else 502
+   *  `proxy_exit_country_mismatch`; one no lookup can place, 503 `proxy_exit_unverified` (temporary). */
   proxy?: BrowserProxy;
   /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
    *  set and WebGL, instead of headless. Default false. */
@@ -1206,13 +1234,58 @@ export interface BrowserCreateOptions {
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
+  /** Record every running period as an H.264 MP4: the pixels of the tab the agent is on, taken
+   *  outside every page, so no page can detect it (`browsers.recordings`). Default false. */
+  record?: boolean;
+  /** The page viewport of a headless browser (`window.innerWidth` x `innerHeight`). The window is
+   *  sized around it, nothing is emulated, and every tab opens at it. Default: the fingerprint's. */
+  viewport?: BrowserViewport;
   /** `true`: CDP clients (Playwright, Puppeteer) get the page's console calls and uncaught errors,
    *  and pages can tell a client is attached. Off by default: pages cannot tell, `page.on('pageerror')`
    *  never fires and `page.on('console')` hears only Chrome's own log entries. Fixed at create. */
   console_events?: boolean;
+  /** The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, for
+   *  any client. Not reCAPTCHA, hCaptcha or GeeTest. 400 with `web_bot_auth` or `fingerprint: false`;
+   *  429 `solve_captchas_rate_limited` past the organization's hourly limit of such browsers. Default false. */
+  solve_captchas?: boolean;
+  /** Chrome extensions from your store (`browsers.extensions.upload`), at most 5, loaded when
+   *  Chromium starts. A restricted or sealed-profile browser takes only extensions whose
+   *  permissions are all on its allowlist and whose content scripts all run in the page's own world
+   *  (`"world": "MAIN"`): 400 `extension_not_allowed`; `restricted_blockers` says why. */
+  extensions?: string[];
+  /** Login credentials (names or `bcr_` ids, `browsers.credentials.create`) the browser may sign in
+   *  with (`browsers.login`). Needs restricted CDP: left out, `cdp_access` is `restricted`. */
+  credentials?: string[];
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
+}
+
+/** One running period of a browser created with `record: true`, as an MP4. */
+export interface BrowserRecording {
+  id: string;
+  browser_id: string;
+  /** `recording` while its browser runs (the MP4 holds what is stored so far); `ready` once it ended. */
+  status: 'recording' | 'ready';
+  started_at: string;
+  ended_at: string | null;
+  /** Why it ended: a pause, the browser's delete, a handoff with block "all", its maximum length
+   *  or size (the next one starts at once), or a recorder failure. null while recording. */
+  end_reason: 'paused' | 'deleted' | 'handoff' | 'limit' | 'error' | null;
+  duration_ms: number;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  content_type: 'video/mp4';
+  /** When it is erased (its retention after it ended); null while recording. */
+  expires_at: string | null;
+}
+
+export interface BrowserRecordingWithUrl extends BrowserRecording {
+  /** The MP4, playable without a credential until `url_expires_at` (a `<video>` src, a download);
+   *  byte ranges are served. null until anything of it is stored. */
+  url: string | null;
+  url_expires_at: string | null;
 }
 
 export interface BrowserListOptions {
@@ -1223,6 +1296,10 @@ export interface BrowserListOptions {
 }
 
 export interface BrowserProfileCreateOptions {
+  /** `'full'` keeps the whole Chromium profile directory (IndexedDB, service workers, saved
+   *  passwords): fill it with `saveProfile(id, profileId, { format: 'full' })` or `uploadArchive`.
+   *  Default `'state'`: cookies and localStorage. */
+  format?: 'state' | 'full';
   /** `false` makes a sealed profile: it loads into browsers and takes saves and uploads, but
    *  `download` is refused (403 `profile_sealed`) for every key. A sealed profile stays sealed. */
   exportable?: boolean;
@@ -1245,11 +1322,15 @@ const metadataQuery = (m?: Record<string, string>): Record<string, string> =>
     return [`metadata[${k}]`, v];
   }));
 
-/** A saved profile: a browser's cookies and localStorage under a name. Reads
- *  carry counts and origins, never the values. */
+/** A saved profile: a browser's cookies and localStorage (format `state`), or its whole
+ *  Chromium profile directory (format `full`), under a name. Reads carry counts, origins and
+ *  sizes, never the values. */
 export interface BrowserProfile {
   id: string;
   name: string;
+  format: 'state' | 'full';
+  /** A full profile's current version; null for a state profile or before the first save. */
+  archive: BrowserProfileArchive | null;
   cookie_count: number;
   /** Origins whose localStorage the profile holds. */
   origins: string[];
@@ -1263,6 +1344,75 @@ export interface BrowserProfile {
   exportable: boolean;
   /** The profile's tags (`{}` for none). */
   metadata: Record<string, string>;
+  /** The machine the profile is pinned to: the first browser saved into it sets it, and browsers
+   *  started from it present it. `null` until then. */
+  fingerprint: { platform: 'linux' | 'windows' | 'mac' } | null;
+}
+
+/** One kept version of a full profile. */
+export interface BrowserProfileArchive {
+  version: number;
+  /** The tar.zst, as `downloadArchive` returns it. */
+  bytes: number;
+  unpacked_bytes: number;
+  files: number;
+  /** The Chromium that wrote it. It never loads into an older one (409 `profile_chromium_newer`). */
+  chromium_version: string;
+  sha256: string;
+  source: 'capture' | 'upload';
+  browser_id: string | null;
+  saved_at: string;
+}
+
+export interface BrowserSaveProfileOptions {
+  /** The profile's own format when left out. `'full'` closes and restarts the browser's Chromium
+   *  to copy its profile directory consistently: open tabs close and CDP connections drop. */
+  format?: 'state' | 'full';
+  /** Full only: keep the Cache API storage of service workers (left out by default). */
+  serviceWorkerCache?: boolean;
+}
+
+/** One file of a browser: a page's download, or an upload. */
+export interface BrowserFile {
+  name: string;
+  size: number;
+  /** The type the name's extension says; application/octet-stream when none. */
+  mime: string;
+  created_at: string;
+  /** Of the bytes, hex. */
+  sha256: string;
+}
+/** An upload, with its place in the browser: give `path` to `browsers.setFileInput` or DOM.setFileInputFiles. */
+export interface BrowserUpload extends BrowserFile {
+  path: string;
+}
+export interface BrowserDownloads {
+  /** Newest first. */
+  downloads: BrowserFile[];
+  /** Still running: they count toward the caps, one without progress for 3 minutes is cancelled, and
+   *  `downloads.delete` of one's name cancels it. */
+  running: Array<{ name: string; received_bytes: number; total_bytes: number; started_at: string | null }>;
+  total_bytes: number;
+  /** A download over it is cancelled and not kept. */
+  max_file_bytes: number;
+  /** A download that would take the total over it, running ones counted, is cancelled and not kept. */
+  max_total_bytes: number;
+  /** Files kept in all; one more is cancelled and not kept. */
+  max_files: number;
+  /** More than 1000 files: the newest 1000 are listed. */
+  truncated: boolean;
+}
+export interface BrowserUploads {
+  uploads: BrowserUpload[];
+  total_bytes: number;
+  max_file_bytes: number;
+  max_total_bytes: number;
+  truncated: boolean;
+}
+/** A CDP session on a page that you hold: Playwright's `page.context().newCDPSession(page)`,
+ *  Puppeteer's `page.createCDPSession()`. */
+export interface CdpSessionLike {
+  send(method: any, params?: any): Promise<any>;
 }
 
 /** Playwright's storageState JSON: what `context.storageState()` writes and
@@ -1285,6 +1435,99 @@ export interface BrowserCdpUrlOptions {
 }
 
 /** An organization's own Web Bot Auth signing key. Reads show the public key only. */
+/** A Chrome extension in your organization's store. */
+export interface BrowserExtension {
+  /** `bex_…`: what `browsers.create({ extensions })` takes. */
+  id: string;
+  name: string;
+  version: string;
+  description: string | null;
+  /** The ID Chromium gives it (`chrome-extension://<chrome_id>/`): its manifest key's (a CRX's key
+   *  is kept, so a Web Store extension keeps its store ID), else one fixed per stored extension. */
+  chrome_id: string;
+  /** API permissions, optional ones included. */
+  permissions: string[];
+  /** Host patterns, optional ones and content script matches included. */
+  host_permissions: string[];
+  /** The dangerous permissions you allowed it at upload. */
+  allowed_permissions: string[];
+  /** Why a restricted or sealed-profile browser refuses it; empty: every browser takes it. */
+  restricted_blockers: string[];
+  size_bytes: number;
+  unpacked_bytes: number;
+  files: number;
+  sha256: string;
+  created_at: string;
+}
+
+export interface BrowserExtensionUploadOptions {
+  /** A name of your own; default: the manifest's. */
+  name?: string;
+  /** Dangerous permissions you allow it: `debugger`, `nativeMessaging`, `proxy`, `privacy`.
+   *  Asked for and not allowed, the upload is refused (400 `extension_permission_refused`). */
+  allow_permissions?: string[];
+  signal?: AbortSignal;
+}
+
+/** A login your browsers sign in with. Reads never show the username, the password or the TOTP secret. */
+export interface BrowserCredential {
+  id: string;
+  name: string;
+  /** Exact https origins the password may be typed on. */
+  origins: string[];
+  login_url: string | null;
+  has_totp: boolean;
+  last_used_at: string | null;
+  /** The last login's status, or `error:<code>`. */
+  last_outcome: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A TOTP secret: base32 (as shown beside the QR code), an `otpauth://totp/` URI, or an object. */
+export type BrowserCredentialTotp = string | { secret: string; digits?: number; period?: number; algorithm?: 'SHA1' | 'SHA256' | 'SHA512' };
+
+export interface BrowserCredentialCreateOptions {
+  /** Unique in the organization. */
+  name: string;
+  /** Exact https origins (`https://host[:port]`): no wildcard, no path. */
+  origins: string[];
+  /** Where a login starts by default; on one of the origins. */
+  login_url?: string;
+  /** Write-only. */
+  username: string;
+  /** Write-only. */
+  password: string;
+  /** Write-only. The browser is sent only the codes of the windows around a login. */
+  totp_secret?: BrowserCredentialTotp;
+}
+
+export interface BrowserCredentialUpdateOptions {
+  name?: string;
+  origins?: string[];
+  /** null removes it. */
+  login_url?: string | null;
+  username?: string;
+  password?: string;
+  /** null removes it. */
+  totp_secret?: BrowserCredentialTotp | null;
+}
+
+export interface BrowserLoginResult {
+  /** `logged_in`, `no_login_form` (already signed in, or the form needs a click), `login_failed` (the
+   *  same form came back; never retried), `needs_code` (no TOTP secret: hand off), `other_origin`
+   *  (an origin the login does not name, before or after a step: not signed in; nothing typed there), `insecure` (the page or one of its responses is not secure https),
+   *  `unexpected_form` (a form out of order: nothing more typed), `cross_origin_form`. */
+  status: 'logged_in' | 'no_login_form' | 'login_failed' | 'needs_code' | 'other_origin' | 'insecure' | 'unexpected_form' | 'cross_origin_form';
+  credential_id: string;
+  credential: string;
+  origin: string | null;
+  typed: { username: boolean; password: boolean; totp: boolean };
+  steps: number;
+  cookies: number;
+  duration_ms: number;
+}
+
 export interface BrowserSigningKey {
   /** The key's JWK thumbprint: the `keyid` sites see, and the `key_id` for `browsers.create`. */
   id: string;
@@ -1326,6 +1569,44 @@ export interface RegionInfo {
   label?: string;
   /** True if the region has GPU capacity. Host/DC counts are not exposed. */
   gpuAvailable?: boolean;
+}
+
+/** A browser lifecycle event name; also the webhook event name. */
+export type BrowserEventType = 'browser.created' | 'browser.ready' | 'browser.failed' | 'browser.paused' | 'browser.resumed' | 'browser.deleted';
+
+/** One browser lifecycle event. A `browser.*` webhook delivery carries the same object as its `data`. */
+export interface BrowserEvent {
+  /** bev_… The same id in the list and in the webhook delivery: dedupe on it. */
+  id: string;
+  type: BrowserEventType;
+  browser_id: string;
+  org_id: string;
+  /** The browser's status when the event was recorded. */
+  status: BrowserStatus;
+  sandbox_id: string | null;
+  region: string | null;
+  /** 1, 2, 3… per browser. Deliveries can arrive out of order: sort by seq. A gap means a missed event. */
+  seq: number;
+  occurred_at: string;
+  /** Why the browser failed (`browser.failed` only). */
+  reason?: string;
+}
+
+/** One page of events, oldest first. */
+export interface BrowserEventPage { rows: BrowserEvent[]; has_more: boolean; next_cursor: string | null; retention_days: number }
+
+export interface BrowserEventListOptions {
+  /** 1..200, default 50. */
+  limit?: number;
+  /** `next_cursor` from the previous page. */
+  cursor?: string;
+  /** Only events at or after this time (never older than 7 days). */
+  since?: string | Date;
+}
+
+function browserEventQuery(opts?: BrowserEventListOptions): Record<string, string | number | undefined> {
+  const since = opts?.since instanceof Date ? opts.since.toISOString() : opts?.since;
+  return { limit: opts?.limit, cursor: opts?.cursor, since };
 }
 
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
@@ -1767,7 +2048,12 @@ export class Platinum {
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
       if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
+      if (opts?.solve_captchas !== undefined) body.solve_captchas = opts.solve_captchas;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+      if (opts?.record !== undefined) body.record = opts.record;
+      if (opts?.viewport !== undefined) body.viewport = opts.viewport;
+      if (opts?.extensions !== undefined) body.extensions = opts.extensions;
+      if (opts?.credentials !== undefined) body.credentials = opts.credentials;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
@@ -1779,6 +2065,12 @@ export class Platinum {
       this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
     get: async (id: string): Promise<Browser> =>
       this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** GET /v1/browsers/:id/events — this browser's lifecycle events of the last 7 days, oldest first. */
+    events: async (id: string, opts?: BrowserEventListOptions): Promise<BrowserEventPage> =>
+      this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/events`, undefined, { query: browserEventQuery(opts) }),
+    /** GET /v1/browsers/events — every browser's lifecycle events of the last 7 days, oldest first. */
+    allEvents: async (opts?: BrowserEventListOptions): Promise<BrowserEventPage> =>
+      this.request('GET', '/v1/browsers/events', undefined, { query: browserEventQuery(opts) }),
     /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
     pause: async (id: string): Promise<Browser> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
@@ -1836,16 +2128,106 @@ export class Platinum {
       if (opts?.rotate !== undefined) body.rotate = opts.rotate;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
     },
-    /** POST /v1/browsers/:id/save-profile — overwrite the profile with this
-     *  running browser's cookies and localStorage. Answers with counts, not values. */
-    saveProfile: async (id: string, profileId: string): Promise<BrowserProfile> =>
-      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
+    /** Session recordings of a browser created with `record: true`. */
+    recordings: {
+      /** GET /v1/browsers/:id/recordings — newest first; `before` (a `started_at`) pages back. */
+      list: async (id: string, opts?: { limit?: number; before?: string }): Promise<{ rows: BrowserRecording[]; has_more: boolean }> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings`, undefined, { query: { limit: opts?.limit, before: opts?.before } }),
+      /** GET /v1/browsers/:id/recordings/:rid — with a `url` to the MP4 that plays without a credential until `url_expires_at`. */
+      get: async (id: string, recordingId: string): Promise<BrowserRecordingWithUrl> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings/${resourceIdSegment(recordingId, 'recording id')}`),
+      /** DELETE /v1/browsers/:id/recordings/:rid — erases it now: its key, then its stored chunks. */
+      delete: async (id: string, recordingId: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings/${resourceIdSegment(recordingId, 'recording id')}`),
+    },
+    /** POST /v1/browsers/:id/save-profile — save this running browser into the profile: its
+     *  cookies and localStorage, or (format `full`) a new version of its whole profile directory,
+     *  which restarts its Chromium (`chromium_restarted: true`). Answers with counts, not values. */
+    saveProfile: async (id: string, profileId: string, opts?: BrowserSaveProfileOptions): Promise<BrowserProfile & { chromium_restarted?: boolean }> => {
+      const body: Record<string, unknown> = { profile_id: profileId };
+      if (opts?.format !== undefined) body.format = opts.format;
+      if (opts?.serviceWorkerCache !== undefined) body.service_worker_cache = opts.serviceWorkerCache;
+      return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, body,
+        { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
+    },
+    /** What the browser's pages downloaded. The browser sets this up itself: every file a page
+     *  downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
+     *  directory and stays there through pause and resume until deleted. At most 256 MiB a file,
+     *  and 1 GiB and 1000 files in all, are kept. Each call needs a running browser. */
+    downloads: {
+      /** GET /v1/browsers/:id/downloads — names, sizes, types, times and sha256, newest first. Needs browsers:write
+       *  (a site picks the names). A browser started from a sealed profile with full CDP refuses it (403 profile_sealed). */
+      list: async (id: string): Promise<BrowserDownloads> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/downloads`),
+      /** GET /v1/browsers/:id/downloads/:name — the file's bytes, whole. Needs browsers:write. */
+      read: async (id: string, name: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Uint8Array> => {
+        const path = `/v1/browsers/${resourceIdSegment(id, 'browser id')}/downloads/${fileNameSegment(name)}`;
+        // Own the timeout so it spans the body read too (as files.read does).
+        const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
+        const ctl = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
+        const sig = opts?.signal;
+        const onAbort = () => ctl.abort();
+        if (sig) { if (sig.aborted) ctl.abort(); else sig.addEventListener('abort', onAbort); }
+        try {
+          const res = await this.request<Response>('GET', path, undefined, { rawResponse: true, signal: ctl.signal });
+          if (!res.ok) {
+            const text = await res.text();
+            throw errorFromResponse('GET', path, res.status, safeParse(text) ?? text);
+          }
+          return new Uint8Array(await res.arrayBuffer());
+        } catch (e) {
+          if (timedOut) throw new PlatinumTimeoutError(undefined, `GET ${path} timed out after ${timeoutMs}ms while reading the response body`);
+          if (e instanceof PlatinumError) throw e;
+          throw new PlatinumConnectionError(undefined, `GET ${path} failed: ${e instanceof Error ? e.message : String(e)}`, e);
+        } finally {
+          clearTimeout(timer);
+          if (sig) sig.removeEventListener('abort', onAbort);
+        }
+      },
+      /** DELETE /v1/browsers/:id/downloads/:name — `{ deleted: true }`; with no file of that name, the running
+       *  downloads of that name are cancelled: `{ cancelled: n }`. */
+      delete: async (id: string, name: string): Promise<{ name: string; deleted?: true; cancelled?: number }> =>
+        this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/downloads/${fileNameSegment(name)}`),
+    },
+    /** Files put into the browser for a page to upload. `create` answers with `path`, the file's
+     *  place in the browser: put it on a file input with `browsers.setFileInput` (or CDP
+     *  DOM.setFileInputFiles, Puppeteer's `uploadFile(path)`). At most 100 MiB a file and 1 GiB in all. */
+    uploads: {
+      /** POST /v1/browsers/:id/uploads?name= — a file of the same name is replaced. */
+      create: async (id: string, name: string, data: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<BrowserUpload> => {
+        fileNameSegment(name); // a name the server refuses is refused here, before the bytes are sent
+        return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/uploads`, undefined, {
+          query: { name }, rawBody: data, headers: { 'content-type': 'application/octet-stream' },
+          timeoutMs: opts?.timeoutMs, signal: opts?.signal,
+        });
+      },
+      /** GET /v1/browsers/:id/uploads — newest first, each with its `path`. */
+      list: async (id: string): Promise<BrowserUploads> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/uploads`),
+      /** DELETE /v1/browsers/:id/uploads/:name */
+      delete: async (id: string, name: string): Promise<{ name: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/uploads/${fileNameSegment(name)}`),
+    },
+    /** Put files the browser holds (`uploads.create`'s `path`) on the file input `selector` matches,
+     *  over a CDP session you hold on the page: Playwright's `page.context().newCDPSession(page)`,
+     *  Puppeteer's `page.createCDPSession()`. Sends DOM.setFileInputFiles, which a restricted
+     *  browser takes for uploaded files only. The page sees them as if a person had chosen them. */
+    setFileInput: async (cdp: CdpSessionLike, selector: string, paths: string | string[]): Promise<void> => {
+      const files = Array.isArray(paths) ? paths : [paths];
+      const doc = await cdp.send('DOM.getDocument', { depth: 0 });
+      const found = await cdp.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector });
+      if (!found?.nodeId) throw new ValidationError(0, { field: 'selector' }, `no element matches ${selector}`, 'no_such_element');
+      await cdp.send('DOM.setFileInputFiles', { nodeId: found.nodeId, files });
+    },
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {
       /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`.
        *  `{ exportable: false }` makes it sealed: never downloaded. */
       create: async (name: string, opts?: BrowserProfileCreateOptions): Promise<BrowserProfile> => {
         const body: Record<string, unknown> = { name };
+        if (opts?.format !== undefined) body.format = opts.format;
         if (opts?.exportable !== undefined) body.exportable = opts.exportable;
         if (opts?.metadata !== undefined) body.metadata = opts.metadata;
         return this.request('POST', '/v1/browsers/profiles', body);
@@ -1855,6 +2237,24 @@ export class Platinum {
         this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
       get: async (id: string): Promise<BrowserProfile> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** PUT /v1/browsers/profiles/:id/archive — a new version of a full profile from a tar.zst of
+       *  a Chromium user-data-dir (`tar -C <dir> -cf - . | zstd`). Checked whole before it is kept. */
+      uploadArchive: async (id: string, archive: Uint8Array | ArrayBuffer | Blob | ReadableStream<Uint8Array>): Promise<BrowserProfile> =>
+        this.request('PUT', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/archive`, undefined,
+          { rawBody: archive, headers: { 'content-type': 'application/zstd' }, timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+      /** GET /v1/browsers/profiles/:id/archive — the current version's tar.zst (a credential).
+       *  A sealed profile refuses it (403 `profile_sealed`). */
+      downloadArchive: async (id: string): Promise<Uint8Array> => {
+        const res = await this.request<Response>('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/archive`, undefined,
+          { rawResponse: true, timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
+        return new Uint8Array(await res.arrayBuffer());
+      },
+      /** GET /v1/browsers/profiles/:id/versions — the kept versions of a full profile, newest first. */
+      versions: async (id: string): Promise<{ id: string; format: 'state' | 'full'; current: number | null; versions: BrowserProfileArchive[] }> =>
+        this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/versions`),
+      /** POST /v1/browsers/profiles/:id/rollback — make a kept version the one browsers load. */
+      rollback: async (id: string, version: number): Promise<BrowserProfile> =>
+        this.request('POST', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/rollback`, { version }),
       /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good) or replace its metadata. */
       update: async (id: string, patch: BrowserProfileUpdate): Promise<BrowserProfile> =>
         this.request('PATCH', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`, patch),
@@ -1868,6 +2268,56 @@ export class Platinum {
        *  A sealed profile refuses it (403 `profile_sealed`). */
       download: async (id: string): Promise<BrowserStorageState> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`),
+    },
+    /** Your organization's Chrome extensions. Load them into a browser: `create({ extensions: [id] })`. */
+    extensions: {
+      /** POST /v1/browsers/extensions — a CRX or a zip of an unpacked extension (manifest_version 3),
+       *  at most 10 MiB. */
+      upload: async (data: Uint8Array | ArrayBuffer | Blob, opts?: BrowserExtensionUploadOptions): Promise<BrowserExtension> =>
+        this.request('POST', '/v1/browsers/extensions', undefined, {
+          rawBody: data,
+          headers: { 'content-type': 'application/octet-stream' },
+          query: { name: opts?.name, allow_permissions: opts?.allow_permissions?.length ? opts.allow_permissions.join(',') : undefined },
+          signal: opts?.signal,
+        }),
+      /** GET /v1/browsers/extensions — one page, newest first. */
+      list: async (opts?: { limit?: number; offset?: number }): Promise<{ rows: BrowserExtension[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/extensions', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      get: async (id: string): Promise<BrowserExtension> =>
+        this.request('GET', `/v1/browsers/extensions/${resourceIdSegment(id, 'extension id')}`),
+      /** DELETE /v1/browsers/extensions/:id — browsers created with it keep their copy. */
+      delete: async (id: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/extensions/${resourceIdSegment(id, 'extension id')}`),
+    },
+    /** POST /v1/browsers/:id/login — sign the browser in with one of its credentials. The browser
+     *  types the username, the password and a TOTP code in a tab no CDP client can see (restricted
+     *  CDP), starting at the credential's own login_url, on its exact origins only, and its cookies
+     *  become the browser's. */
+    login: async (id: string, opts: { credential: string }): Promise<BrowserLoginResult> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/login`, opts, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+    /** POST /v1/browsers/:id/credentials — let a browser sign in with more credentials (names or ids). */
+    attachCredentials: async (id: string, credentials: string[]): Promise<{ id: string; credential_ids: string[] }> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/credentials`, { credentials }),
+    /** DELETE /v1/browsers/:id/credentials/:credential */
+    detachCredential: async (id: string, credential: string): Promise<{ id: string; credential_ids: string[] }> =>
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/credentials/${resourceIdSegment(credential, 'credential')}`),
+    /** Logins your browsers sign in with: write-only usernames, passwords and TOTP secrets. */
+    credentials: {
+      /** POST /v1/browsers/credentials */
+      create: async (opts: BrowserCredentialCreateOptions): Promise<BrowserCredential> =>
+        this.request('POST', '/v1/browsers/credentials', opts),
+      /** GET /v1/browsers/credentials — one page. */
+      list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserCredential[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/credentials', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      /** GET /v1/browsers/credentials/:id — by id or name. */
+      get: async (id: string): Promise<BrowserCredential> =>
+        this.request('GET', `/v1/browsers/credentials/${resourceIdSegment(id, 'credential')}`),
+      /** PATCH /v1/browsers/credentials/:id — any field; a new password also lifts the stop after refused logins. */
+      update: async (id: string, opts: BrowserCredentialUpdateOptions): Promise<BrowserCredential> =>
+        this.request('PATCH', `/v1/browsers/credentials/${resourceIdSegment(id, 'credential')}`, opts),
+      /** DELETE /v1/browsers/credentials/:id */
+      delete: async (id: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/credentials/${resourceIdSegment(id, 'credential')}`),
     },
     /** Your organization's own Web Bot Auth keys. Sign with one: `create({ web_bot_auth: { key_id } })`. */
     signingKeys: {

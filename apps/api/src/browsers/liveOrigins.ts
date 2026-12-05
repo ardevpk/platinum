@@ -9,7 +9,7 @@
 //                                    them) and every host under it, same scheme and port.
 // Each rule is enforced in two places: by the control plane on the link's own commands and on which
 // tabs it shows (liveScope.ts policyFor), and in the guest on every top-level navigation while the
-// link is connected (guest/origin-guard.cjs, the CDP proxy's part 6).
+// link is connected (guest/origin-guard.cjs, the CDP proxy's part 8).
 
 import { getDomain } from 'tldts';
 import { BrowserError } from './service';

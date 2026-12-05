@@ -39,12 +39,12 @@ const dirs: string[] = [];
 /** Every request the site got: host and path. */
 const hits: string[] = [];
 const big = (inner: string) => `<style>body{margin:0}a,button{display:block;position:absolute;left:0;top:0;width:400px;height:240px;font-size:30px}</style>${inner}`;
-const site = Bun.serve({
+const site: { port: number | undefined; stop: (force?: boolean) => unknown } = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch(req) {
+  fetch(req): Response {
     const u = new URL(req.url), host = (req.headers.get('host') ?? '').split(':')[0]!;
     hits.push(`${host}${u.pathname}`);
-    const at = (h: string, path: string) => `http://${h}:${site.port}${path}`;
+    const at = (h: string, path: string): string => `http://${h}:${site.port}${path}`;
     if (u.pathname === '/to-other') return new Response(null, { status: 302, headers: { location: at(OTHER, '/landed') } });
     if (u.pathname === '/to-sso') return new Response(null, { status: 302, headers: { location: at(SSO, '/sso') } });
     if (u.pathname === '/to-good-to-other') return new Response(null, { status: 302, headers: { location: at(GOOD, '/to-other') } });

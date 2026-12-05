@@ -268,7 +268,7 @@ await client.browsers.delete(browser.id);
 
 | `client.browsers` | Returns |
 | --- | --- |
-| `create({ name?, idle_timeout_minutes?, region?, profile_id?, fingerprint?, proxy?, headful?, cdp_access?, web_bot_auth?, max_duration_minutes?, on_expire?, metadata?, idempotencyKey? })` | The browser with `cdp_url` and `cdp_url_expires_at`. See [Browsers](../browsers.md#create-a-browser) for each option |
+| `create({ name?, idle_timeout_minutes?, region?, profile_id?, fingerprint?, proxy?, headful?, viewport?, record?, cdp_access?, web_bot_auth?, max_duration_minutes?, on_expire?, metadata?, idempotencyKey? })` | The browser with `cdp_url` and `cdp_url_expires_at`. See [Browsers](../browsers.md#create-a-browser) for each option |
 | `list({ limit?, offset?, metadata? })` | `{ rows, total, has_more }`. Rows carry no CDP URL. `metadata` keeps the browsers [tagged](../browsers-manage.md#tag-browsers-and-profiles) with every pair |
 | `get(id)` | The browser |
 | `pause(id)` | The browser. Every CDP connection closes |
@@ -276,6 +276,7 @@ await client.browsers.delete(browser.id);
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | `{ cdp_url, expires_at }`. `rotate` stops every earlier URL and live link |
 | `liveUrl(id, { mode?, ttlSeconds?, allowedOrigins?, allowSubdomains? })` / `revokeLiveUrl(id, linkId)` | A [live link](../browsers-manage.md#share-a-live-view) `{ id, url, cdp_url, expires_at }`, [limited to origins](../browsers-manage.md#limit-a-link-to-origins) with `allowedOrigins` / `{ id, revoked: true }` |
 | `handoff.start(id, { instructions?, timeoutSeconds?, block? })` / `handoff.get(id)` / `handoff.complete(id, { result?, note? })` | A control link with its `handoff` / `{ handoff }`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
+| `recordings.list(id, { limit?, before? })` / `recordings.get(id, recordingId)` / `recordings.delete(id, recordingId)` | `{ rows, has_more }`, newest first / the recording with its MP4 `url` / `{ id, deleted }`. See [Record sessions](../browsers-recordings.md) |
 | `delete(id)` | `{ id, status: "deleted" }`. The profile goes too |
 | `saveProfile(id, profileId)` | The saved profile. It holds the browser's cookies and localStorage |
 | `profiles.create(name, { exportable?, metadata? })` / `profiles.list({ limit?, offset?, metadata? })` / `profiles.get(id)` / `profiles.delete(id)` | [Saved profiles](../browsers-profiles.md). Reads carry counts and origins, never values. `exportable: false` [seals](../browsers-profiles.md#seal-a-profile) a profile |
