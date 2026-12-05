@@ -67,7 +67,7 @@
       "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/live.origins.e2e.test.ts (14 pass, 0 fail, real Chromium 159.0.8154.6); DATABASE_URL=<private Postgres 18, migrated> bun test src/api/browserLive.int.test.ts (10 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With origin-guard.cjs, live.ts and liveRelay.ts before the review fixes: -t review 0 pass, 2 fail (R1: the person's click after the agent's same-URL history step reached the other origin; R4: an agent-navigated tab took the prefetched other-origin page with no revert); the display stream int test fails at a limited control link's screen_url (a stream URL, expected null). With origin-guard.cjs and cdp-proxy.cjs before 260e5addb: -t 'review r2' 0 pass, 1 fail (A5: the person's click to the URL of the agent's worker-served new tab is not refused)."
+      "without_change": "Before the fixes: -t review 0 pass, 2 fail (R1: a click after the agent's same-URL history step reached the other origin; R4: an agent-navigated tab kept a prefetched other-origin page); the int test failed (a limited control link had a screen_url); before 260e5addb, -t 'review r2' 0 pass, 1 fail (A5: the click was not refused)."
     },
     {
       "id": "apps/api/src/browsers/guest/origin-guard.test.ts and liveOrigins.test.ts and liveScope.test.ts",
