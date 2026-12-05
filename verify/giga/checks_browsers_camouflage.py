@@ -27,7 +27,7 @@ window.__pt = (async () => {
   r.proxyFrame = line(() => Object.create(new Proxy(Math.max, {})).toString());
   // CreepJS's "failed object toString error" over the APIs it probes first: none may lie.
   const fns = [Function.prototype.toString, Math.max, Date.prototype.getTime, HTMLCanvasElement.prototype.toDataURL,
-    WebGLRenderingContext.prototype.getParameter, ...['platform', 'deviceMemory', 'hardwareConcurrency', 'userAgent']
+    WebGLRenderingContext.prototype.getParameter, ...['platform', 'hardwareConcurrency', 'userAgent', 'languages']
       .map((k) => Object.getOwnPropertyDescriptor(Navigator.prototype, k).get)];
   r.lies = fns.filter((f) => !/^at Function\\.toString /.test(line(() => Object.create(f).toString()))).length;
   const d = document.createElement('div'); d.style.cssText = 'width:100px;height:100px;overflow:scroll'; document.body.append(d);
@@ -45,6 +45,51 @@ window.__pt = (async () => {
 </script>""")
 # The guest of a template from before this change still carries the switches.
 _OLD_GUEST = "grep -c -- --disable-popup-blocking /run/pt-browser/chromium.flags 2>/dev/null; true"
+# What Chrome answers: native toString frames, no lie, a blocked popup and autoplay, a 15 px headless
+# scrollbar, no WebMCP globals, a real GPU's limit and precision, the drawn 4 cores (Linux default).
+WANT = {"toStringFrame": "at Function.toString (<anonymous>)", "proxyFrame": "at Object.toString (<anonymous>)", "lies": 0,
+        "scrollbar": 15, "popup": "blocked", "audio": "NotAllowedError", "webmcp": [], "maxTexture": 16384, "mediumpBits": 23,
+        "cores": 4}
+
+
+def probe(url):
+    """PAGE's own reads in a new tab of the browser at this CDP URL, then window.open from an evaluate
+    with userGesture (Playwright's): (reads, what that window.open gave)."""
+    cdp = _Cdp(url)
+    try:
+        tid = (cdp.call("Target.createTarget", {"url": PAGE}) or {}).get("targetId")
+        ses = tid and (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
+        if not ses:
+            raise Fail("could not open and attach a tab")
+        r = None
+        for _ in range(20):
+            ans = cdp.call("Runtime.evaluate", {"expression": "window.__pt", "awaitPromise": True, "returnByValue": True},
+                           session=ses, timeout=20) or {}
+            if ans.get("exceptionDetails"):
+                raise Fail(f"the page's probe threw: {str(ans['exceptionDetails'].get('exception', {}).get('description'))[:200]}")
+            r = (ans.get("result") or {}).get("value")
+            if isinstance(r, dict):
+                break
+        if not isinstance(r, dict):
+            raise Fail("the page's probe gave no answer")
+        ans = cdp.call("Runtime.evaluate", {"expression": "window.open('about:blank', 'giga-popup') ? 'opened' : 'blocked'",
+                                            "returnByValue": True, "userGesture": True}, session=ses) or {}
+        return r, (ans.get("result") or {}).get("value")
+    finally:
+        cdp.close()
+
+
+def problems(r, gesture_popup):
+    """What the page read that Chrome would not answer, or None."""
+    # A frame of the page's own names the whole data: URL: cut, so the message stays readable.
+    bad = {k: (r.get(k)[:60] if isinstance(r.get(k), str) else r.get(k)) for k, v in WANT.items() if r.get(k) != v}
+    if bad:
+        return f"the page read {bad}, want {({k: WANT[k] for k in bad})}"
+    if "SwiftShader" in str(r.get("renderer")):
+        return f"WebGL names its renderer {r.get('renderer')!r}"
+    if gesture_popup != "opened":
+        return f"window.open from an evaluate with userGesture -> {gesture_popup!r}, want opened"
+    return None
 
 
 @check("browsers.camouflage_page", "browsers", kind="correctness", cost="heavy", serial=True)
@@ -70,35 +115,11 @@ def browsers_camouflage_page(ctx):
                 raise Fail(f"create returned cdp_url={url[:24]!r}")
             if not _resolves(url):
                 raise Skip("the browser's preview host does not resolve from this runner")
-            cdp = _Cdp(url)
-            tid = (cdp.call("Target.createTarget", {"url": PAGE}) or {}).get("targetId")
-            ses = tid and (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
-            if not ses:
-                raise Fail("could not open and attach a tab")
-            r = None
-            for _ in range(20):
-                ans = cdp.call("Runtime.evaluate", {"expression": "window.__pt", "awaitPromise": True, "returnByValue": True},
-                               session=ses, timeout=20) or {}
-                r = (ans.get("result") or {}).get("value")
-                if isinstance(r, dict):
-                    break
-            if not isinstance(r, dict):
-                raise Fail("the page's probe gave no answer")
+            r, gesture_popup = probe(url)
             ctx.metric("toString_lies", r.get("lies"))
-            want = {"toStringFrame": "at Function.toString (<anonymous>)", "proxyFrame": "at Object.toString (<anonymous>)", "lies": 0,
-                    "scrollbar": 15, "popup": "blocked", "audio": "NotAllowedError", "webmcp": [], "maxTexture": 16384, "mediumpBits": 23,
-                    "cores": 4}
-            bad = {k: r.get(k) for k, v in want.items() if r.get(k) != v}
-            if bad:
-                raise Fail(f"the page read {bad}, want {({k: want[k] for k in bad})}")
-            if "SwiftShader" in str(r.get("renderer")):
-                raise Fail(f"WebGL names its renderer {r.get('renderer')!r}")
-            # Playwright's and Puppeteer's evaluate carries a gesture: its window.open opens.
-            ans = cdp.call("Runtime.evaluate", {"expression": "window.open('about:blank', 'giga-popup') ? 'opened' : 'blocked'",
-                                                "returnByValue": True, "userGesture": True}, session=ses) or {}
-            if (ans.get("result") or {}).get("value") != "opened":
-                raise Fail(f"window.open from an evaluate with userGesture -> {str(ans)[:120]}, want opened")
-            cdp.close()
+            why = problems(r, gesture_popup)
+            if why:
+                raise Fail(why)
         finally:
             if isinstance(made, dict) and made.get("id"):
                 code, b, _ = ctx.req("DELETE", f"/v1/browsers/{made['id']}", timeout=120)
