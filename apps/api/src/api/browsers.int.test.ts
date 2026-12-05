@@ -31,6 +31,8 @@ let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 let lastSandbox = '';
 // A template the faked create answers 404 template_not_found for (it went between a lookup and the create).
 let goneTemplate: string | null = null;
+// While set, the faked create answers what a region still copying the template answers (sandboxes.ts residency).
+let notResident = false;
 // A create that lands its sandbox without the port-3000 exposure, so the create's last step
 // (minting the CDP URL) fails after Chromium answered.
 let unexposed = false;
@@ -73,6 +75,10 @@ mock.module('../compat/core/dispatch', () => ({
   // the real create adds after it strips the caller's (sandboxes.ts serviceMetadataOf).
   internalRequest: async (auth: any, method: string, path: string, body?: any, _query?: any, service?: any) => {
     calls.push({ orgId: auth.orgId, method, path, body, service });
+    if (method === 'POST' && path === '/' && notResident) {
+      return { status: 409, body: { error: `template ${body.template} is being copied to region 'us-east' — retry shortly`, code: 'template_not_resident',
+        template: body.template, region: 'us-east', state: 'replicating', retry_after_s: 15, hint: 'retry the same request; the copy runs on its own' } };
+    }
     if (method === 'POST' && path === '/' && goneTemplate && body.template === goneTemplate) {
       return { status: 404, body: { error: 'template not found', code: 'template_not_found', template: body.template } };
     }
@@ -2820,6 +2826,27 @@ dbTest('live images: a live template gone between the lookup and the create (404
     via = 'cold-boot';
     await pg`DELETE FROM hosts WHERE id = ${host}`;
   }
+}, 30_000);
+
+dbTest('a template still being copied to the region: 409 with its state and Retry-After, no browser left, and the same create with the same key succeeds once it lands', async () => {
+  const key = `replicating-${Date.now()}`;
+  const create = () => appAs(orgA).request('/v1/browsers', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': key }, body: JSON.stringify({ name: 'replicating' }),
+  });
+  notResident = true;
+  try {
+    const r = await create();
+    const body = await r.json() as any;
+    expect([r.status, body.code, body.state, body.retry_after_s]).toEqual([409, 'template_not_resident', 'replicating', 15]);
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThanOrEqual(15);
+    expect(await pg`SELECT id FROM browsers WHERE org_id = ${orgA} AND idempotency_key = ${key}`).toHaveLength(0);
+  } finally {
+    notResident = false;
+  }
+  const again = await create();
+  const made = await again.json() as any;
+  expect(again.status).toBe(201);
+  await call(orgA, 'DELETE', `/v1/browsers/${made.id}`);
 }, 30_000);
 
 const profileRecord = async (profileId: string, country: string) =>
