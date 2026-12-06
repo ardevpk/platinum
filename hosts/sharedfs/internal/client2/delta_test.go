@@ -8,14 +8,26 @@ import (
 )
 
 // fsyncs of small writes under a lease PUT only the written ranges of a
-// chunk (a delta on the chunk the previous fsync stored), and every byte
-// reads back on another mount: appends, overwrites inside a chunk, and
-// writes after a truncate (whose delta is refused and the whole chunk sent).
+// chunk (a delta on the chunk the previous fsync stored); in shared mode they
+// go as merge publishes (merge.go). Either way every byte reads back on
+// another mount: appends, overwrites inside a chunk, and writes after a
+// truncate (whose delta is refused and the whole chunk sent).
 func TestFsyncSendsDeltas(t *testing.T) {
+	for _, leased := range []bool{true, false} {
+		name := map[bool]string{true: "leased", false: "shared"}[leased]
+		t.Run(name, func(t *testing.T) { fsyncDeltas(t, leased) })
+	}
+}
+
+func fsyncDeltas(t *testing.T, leased bool) {
 	a, b, _ := realPair(t, nil)
 	d := sharedMkdir(t, b, 1, "d")
-	b.requestLease(d, "test")
-	waitLease(t, b, d)
+	if leased {
+		b.requestLease(d, "test")
+		waitLease(t, b, d)
+	} else {
+		b.cfg.NoLeases = true
+	}
 	f, _, errno := b.Create(d, "db", 0o644, false, true)
 	if errno != 0 {
 		t.Fatal(errno)
@@ -49,7 +61,7 @@ func TestFsyncSendsDeltas(t *testing.T) {
 	}
 	write(cs-2048, 4096) // across a chunk boundary
 	sent := b.stats.deltaPuts.Load()
-	if sent < 25 {
+	if leased && sent < 25 {
 		t.Fatalf("%d chunks went as deltas, want most of the 32 small fsyncs", sent)
 	}
 	// shrink inside the tail chunk, then grow past the old end: the base's
@@ -72,6 +84,9 @@ func TestFsyncSendsDeltas(t *testing.T) {
 			n++
 		}
 		t.Fatalf("read back %d bytes, want %d; first difference at %d", len(got), len(want), n)
+	}
+	if !leased && b.LeaseCount() != 0 {
+		t.Fatal("the shared-mode mount took a lease")
 	}
 	t.Logf("delta puts %d, refused %d", b.stats.deltaPuts.Load(), b.st.deltaRefused.Load())
 }

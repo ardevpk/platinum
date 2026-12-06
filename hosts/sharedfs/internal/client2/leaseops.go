@@ -455,16 +455,7 @@ func (c *Client) uploadSnap(snap map[string][]byte, deltas map[string]chunkDelta
 					cctx, cancel := context.WithTimeout(pctx, putMax(c))
 					tp := track("c:up_put")
 					var e error
-					sent := false
-					if d, ok := deltas[s]; ok {
-						var old bool
-						if sent, old = c.st.putDelta(cctx, s, d, snap[s]); sent {
-							c.stats.deltaPuts.Add(1)
-						} else if old {
-							c.noDelta.Store(true) // whole chunks from now on
-						}
-					}
-					if !sent {
+					if !c.putDeltaOr(cctx, s, deltas, snap[s]) {
 						e = c.st.putChunk(cctx, s, snap[s])
 					}
 					tp.done()
@@ -480,6 +471,22 @@ func (c *Client) uploadSnap(snap map[string][]byte, deltas map[string]chunkDelta
 		}
 		return err
 	}
+}
+
+// putDeltaOr PUTs chunk sha (raw) as its delta when deltas has one;
+// false: not stored that way, the caller PUTs the whole chunk.
+func (c *Client) putDeltaOr(ctx context.Context, sha string, deltas map[string]chunkDelta, raw []byte) bool {
+	d, ok := deltas[sha]
+	if !ok || c.noDelta.Load() {
+		return false
+	}
+	sent, old := c.st.putDelta(ctx, sha, d, raw)
+	if sent {
+		c.stats.deltaPuts.Add(1)
+	} else if old {
+		c.noDelta.Store(true) // the metad predates deltas: whole chunks from now on
+	}
+	return sent
 }
 
 // leasedPublish queues a data publish and returns the predicted inode. With
