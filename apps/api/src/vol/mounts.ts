@@ -7,7 +7,7 @@ import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, notInAr
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from './bootImageOpening';
-import { inOrder } from '../db/pipeline';
+import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
@@ -1643,6 +1643,81 @@ export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string
   };
 }
 
+/**
+ * The images a new full-volume mount's host is given (`prepared` read them
+ * before the transaction that inserts the row). A redaction (vol/redact.ts)
+ * may have given one of those versions a scrubbed image since: the host
+ * would then serve the old image, residue included, and commit on it. The
+ * rows are read again FOR SHARE in the inserting transaction, by every path
+ * that writes a mount row with a version: insertMountRows (its plain path),
+ * a create's assertSingleWriter (rootVolume.ts), a terminal create
+ * (terminalCreateMounts.ts), an attach (api/volumes.ts), a held mount's
+ * retry (optionalMounts.ts) and a drive conversion's block reattach
+ * (driveToShared.ts attachTx). The redaction's final transaction locks them FOR
+ * UPDATE before it reads the mounts, so a mount row is either seen there (a
+ * blocker) or inserted after the redaction committed, where this check
+ * refuses a stale image with 409 base_changed (retryable). Each path reads
+ * them after any volume row lock of its own that conflicts with the
+ * redaction's NO KEY UPDATE, never before, or the two deadlock. A folder
+ * (sub_path) mount serves a derived image and commits folder versions, whose
+ * merge copies files, never free units.
+ */
+export function mountedImages(prepared: Array<Pick<PreparedMount, 'commit' | 'subPath' | 'sharedfs'>>): Array<{ commitId: string; imageSha: string }> {
+  return prepared.filter((p) => !p.sharedfs && !p.subPath && p.commit?.commitId).map((p) => ({ commitId: p.commit.commitId, imageSha: p.commit.imageSha }));
+}
+
+/** The FOR SHARE read of mountedImagesCheck, to pipeline with the inserts; null when there is none. */
+export function mountedImagesSql(refs: Array<{ commitId: string }>): SQL | null {
+  if (!refs.length) return null;
+  const ids = [...new Set(refs.map((r) => r.commitId))].sort();
+  return sql`SELECT id, image_sha FROM volume_commits WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`, `)}) ORDER BY id FOR SHARE`;
+}
+
+/** Refuse a mount whose version got another image since it was prepared. */
+export function mountedImagesCheck(refs: Array<{ commitId: string; imageSha: string }>, rows: Array<{ id: string; image_sha: string }>): void {
+  const now = new Map(rows.map((r) => [r.id, r.image_sha]));
+  const stale = refs.find((r) => now.has(r.commitId) && now.get(r.commitId) !== r.imageSha);
+  if (stale) {
+    throw new VolConflict(409, 'base_changed', `version ${stale.commitId} got a new image while this mount was prepared (a redaction scrubbed it); retry`, { commit_id: stale.commitId, retryable: true, retry_after: 1 });
+  }
+}
+
+/**
+ * mountedImagesCheck's read, for a transaction that sends it in one batch
+ * with its writes and COMMIT behind it (db/pipeline.ts): `queries` (none when
+ * there is nothing to read), then `check` with their answers in the same
+ * order, which throws what assertMountedImagesCurrent would. refuseInSql: the
+ * read also fails its statement on a stale image (refuseWhen), so the COMMIT
+ * behind it rolls back.
+ */
+export function mountedImagesChecks(refs: Array<{ commitId: string; imageSha: string }>, opts: { refuseInSql?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
+  const plain = mountedImagesSql(refs);
+  if (!plain) return { queries: [], check() {} };
+  if (!opts.refuseInSql) return { queries: [plain], check: (rows) => mountedImagesCheck(refs, (rows[0] ?? []) as Array<{ id: string; image_sha: string }>) };
+  const want = new Map(refs.map((r) => [r.commitId, r.imageSha]));
+  const pairs = sql.join([...want].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, sha]) => sql`(${id}::text, ${sha ?? null}::text)`), sql`, `);
+  return {
+    queries: [sql`
+      SELECT c.id, c.image_sha, ${refuseWhen(sql`c.image_sha IS DISTINCT FROM w.sha`, sql`c.id`)} AS refused
+        FROM volume_commits c JOIN (VALUES ${pairs}) AS w(id, sha) ON w.id = c.id
+       ORDER BY c.id FOR SHARE OF c`],
+    check(rows, failed) {
+      if (rows.length < 1) {
+        // The read refused by failing (refuseInSql); any other failure is not judged.
+        const id = refusalDetail(failed);
+        if (id !== null && want.has(id)) mountedImagesCheck(refs, [{ id, image_sha: `${want.get(id)}\u0000stale` }]);
+        return;
+      }
+      mountedImagesCheck(refs, rows[0] as Array<{ id: string; image_sha: string }>);
+    },
+  };
+}
+
+export async function assertMountedImagesCurrent(tx: Tx, refs: Array<{ commitId: string; imageSha: string }>): Promise<void> {
+  const q = mountedImagesSql(refs);
+  if (q) mountedImagesCheck(refs, await tx.execute(q) as Array<{ id: string; image_sha: string }>);
+}
+
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
   // Create only: called once after all INSERTs are queued, even for empty input.
@@ -1685,6 +1760,10 @@ export async function insertMountRows(
     // reach postgres.js through different microtasks and can overtake each
     // other. Queue the INSERTs synchronously before invoking the checks, so
     // they see this pass's rows and the original FK/lock order is preserved.
+    // The create's checks (createMounts.ts: rootVolume.ts assertSingleWriter)
+    // read the mounted images again behind the volume row locks they take;
+    // read here, ahead of them, a version held FOR SHARE while the create
+    // waits for its volume row deadlocks with a redaction (mountedImages).
     const inserts = inOrder(tx, [
       ...(values.length ? [tx.insert(volumeMounts).values(values).returning()] : []),
       ...(withRow.length ? [tx.insert(volumeMounts).values(withRow.map((h) => heldRowValues(h, sandboxId, orgId, hostId))).returning()] : []),
@@ -1701,6 +1780,9 @@ export async function insertMountRows(
     if (check[0]!.status === 'rejected') throw check[0]!.reason;
     return results.flatMap((r) => (r as PromiseFulfilledResult<MountRow[]>).value);
   }
+  // No volume row lock of its own here (the rows' foreign key takes KEY
+  // SHARE, which a redaction's NO KEY UPDATE lets through): the images first.
+  await assertMountedImagesCurrent(tx, mountedImages(prepared));
   const rows: MountRow[] = values.length ? await tx.insert(volumeMounts).values(values).returning() : [];
   if (withRow.length) rows.push(...await tx.insert(volumeMounts).values(withRow.map((h) => heldRowValues(h, sandboxId, orgId, hostId))).returning());
   return rows;

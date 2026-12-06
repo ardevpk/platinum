@@ -365,7 +365,7 @@ export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: T
  * volumes made for this sandbox to it.
  */
 export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sandboxId?: string, afterQueued?: () => Promise<void>): Promise<void> {
-  const { assertNothingMovesHead } = await import('./mounts');
+  const { assertNothingMovesHead, mountedImages, mountedImagesCheck, mountedImagesSql } = await import('./mounts');
   // ONE ROUND TRIP, not one per statement. Everything below is sent before any
   // answer is read: a transaction's one connection runs statements in the order
   // they are sent, so the locks are still taken first and in the same order and
@@ -438,9 +438,18 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     } else if ((p.vol as { deleteWithSandbox?: boolean }).deleteWithSandbox !== false) {
       // Only a volume some sandbox owned (or one read before the column):
       // every other create pays no extra statement.
-      send(releaseOwnership(tx, p.vol.id));
+      send(releaseOwnershipQuery(tx, p.vol.id) as unknown as Promise<unknown>);
     }
   }
+  // The images the mounts were prepared with, read again FOR SHARE behind
+  // every volume row lock above (the single writer's NO KEY UPDATE, the
+  // ownership UPDATEs): a redaction's final transaction takes the volume row,
+  // then the versions (vol/redact.ts). Read ahead of those locks, a version
+  // held FOR SHARE while the create waits for its volume row deadlocked with
+  // it. Judged last: a stale one is 409 base_changed (mounts.ts mountedImages).
+  const images = mountedImages(prepared);
+  const imagesQ = mountedImagesSql(images);
+  const imagesRead = imagesQ ? send(tx.execute(imagesQ) as Promise<Array<{ id: string; image_sha: string }>>) : null;
   // A lock that failed (a timeout, a deadlock) fails every statement after it;
   // its own error is the one to report.
   // A create may send its locking mount snapshot behind these checks, on
@@ -468,6 +477,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     }
     if (heads[i]) await heads[i];
   }
+  if (imagesRead) mountedImagesCheck(images, await imagesRead);
   await Promise.all(sent);
   if (tail) await tail;
   } finally {
@@ -481,7 +491,8 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
  * owned it, A was deleted, and before the reaper ran the user mounted it in
  * B. The reaper must not then delete what B mounts. Under the volume's
  * rootvol lock, which the reaper takes too (service.ts deleteVolume).
- * Root volumes (mount_path '/') keep their own rules.
+ * Root volumes (mount_path '/') keep their own rules. The statement, unsent:
+ * assertSingleWriter sends it in line with the statements around it.
  */
 async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
   await releaseOwnershipQuery(tx, volumeId);
