@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Added
+- `pt browser create --browser-profile <id> --persist` makes the browser save itself into the profile at every stop,
+  holding the profile until it is deleted. `pt browser load-profile <id> <profile-id>` loads a profile into a running browser, replacing
+  what it stores.
 - `pt browser create --start-url <url>` opens the URL in the browser's start tab before it prints the CDP URL.
 - `pt browser save-profile <id> <profile> --require-origins o1,o2 [--min-cookies n]`: a guarded save, refused (and the
   profile kept) when the browser holds too few cookies for those origins.
