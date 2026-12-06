@@ -7,22 +7,25 @@ package client2
 // an unlock makes and the revalidation a grant makes: an SQLite commit
 // takes and drops five to seven locks, each a round trip or more.
 //
-// A metad that says LockDeleg (HelloOK) recalls a client's lease before
-// any other client's lock or lock test on a file under it (metad locks.go;
-// an open by another client recalls it too, ctoread). So while this mount
-// holds the lease of a file's directory, and no lock entry of anyone was
-// live on the file when it started serving them, no other mount can hold,
-// take or see a lock on the file: this mount serves them itself, between
-// its own owners, with the semantics metad has (POSIX/OFD ranges and flock
-// in their two spaces, owners never conflicting with themselves).
+// A metad that says LockDeleg (HelloOK) marks a file whose locks a lease
+// holder starts serving, and recalls that lease before any other client's
+// lock or lock test on the file (metad locks.go delegFence; an open by
+// another client recalls it too, ctoread). So while this mount holds the
+// lease of a file's directory, and no lock entry of anyone was live on the
+// file when it started serving them, no other mount can hold, take or see
+// a lock on the file: this mount serves them itself, between its own
+// owners, with the semantics metad has (POSIX/OFD ranges and flock in
+// their two spaces, owners never conflicting with themselves). Locks on
+// files it does not serve cost metad nothing extra (no lease lookup).
 //
 //   - Start (first lock on the file under the lease): metad confirms the
 //     lease is this mount's, live, and covers the file, and that no lock
-//     entry is live on it (ReqL.LockDeleg), with the inode's lease ops
-//     committed first (flushFor) and the files of the lock's scope
-//     revalidated (lockBarrier), as a metad grant would. A file with
-//     locks this mount holds at metad, or a metad lock op of its own in
-//     flight, is not delegated (one place holds a file's locks).
+//     entry is live on it (ReqL.LockDeleg, which marks the file), with
+//     the inode's lease ops committed first (flushFor) and the files of
+//     the lock's scope revalidated (lockBarrier), as a metad grant would.
+//     A file with locks this mount holds at metad, or a metad lock op of
+//     its own in flight, is not delegated (one place holds a file's
+//     locks).
 //   - Served: a grant revalidates nothing and an unlock publishes nothing:
 //     under the lease nobody else changes the directory, and the next
 //     holder on another mount must recall the lease first.
@@ -57,7 +60,21 @@ type dlockTable struct {
 	// metad: lock ops of a file in flight at metad (a file is not
 	// delegated while one is)
 	metad map[uint64]int
+	// cool: files whose delegation ended with a recall of its lease
+	// (another mount wanted the directory or the file): not served again
+	// until then, so a file two mounts lock goes to metad instead of
+	// costing the holder its lease at every renewed delegation. coolN:
+	// how many times in a row (the wait doubles, dlockCoolMin..Max). The
+	// least is longer than a directory's own wait after a recall (30 s),
+	// or the next lease would serve the file and be recalled again.
+	cool  map[uint64]time.Time
+	coolN map[uint64]int
 }
+
+const (
+	dlockCoolMin = 2 * time.Minute
+	dlockCoolMax = 10 * time.Minute
+)
 
 type dlockFile struct {
 	l       *lease
@@ -79,6 +96,7 @@ func (c *Client) dlk() *dlockTable {
 	t.mu.Lock()
 	if t.files == nil {
 		t.files, t.metad = map[uint64]*dlockFile{}, map[uint64]int{}
+		t.cool, t.coolN = map[uint64]time.Time{}, map[uint64]int{}
 		t.cond = sync.NewCond(&t.mu)
 	}
 	t.mu.Unlock()
@@ -125,7 +143,7 @@ func (f *dlockFile) carve(space string, owner uint64, start, end int64) {
 
 // dlockStart: the file may start being delegated (t.mu held).
 func (t *dlockTable) mayStart(ino uint64, c *Client) bool {
-	if t.metad[ino] > 0 {
+	if t.metad[ino] > 0 || time.Now().Before(t.cool[ino]) {
 		return false
 	}
 	c.locks.mu.Lock()
@@ -340,8 +358,9 @@ func (c *Client) ddrop(ino, owner uint64, spaces ...string) bool {
 
 // endDeleg ends the delegations riding on l. lost false (a release): what
 // was written under them is published and the locks still held are taken
-// at metad, before the lease goes. lost true: they are lost.
-func (c *Client) endDeleg(l *lease, lost bool) {
+// at metad, before the lease goes. lost true: they are lost. recalled: the
+// lease was recalled, so its files cool before they are served again.
+func (c *Client) endDeleg(l *lease, lost, recalled bool) {
 	t := c.dlk()
 	t.mu.Lock()
 	if l.dlEnded {
@@ -354,10 +373,14 @@ func (c *Client) endDeleg(l *lease, lost bool) {
 		f   *dlockFile
 	}
 	var fs []fe
+	now := time.Now()
 	for ino, f := range t.files {
 		if f.l == l {
 			f.ending = true
 			fs = append(fs, fe{ino, f})
+			if recalled {
+				t.coolFile(ino, now)
+			}
 		}
 	}
 	t.mu.Unlock()
@@ -383,6 +406,24 @@ func (c *Client) endDeleg(l *lease, lost bool) {
 	if len(fs) > 0 {
 		c.logf("lease dir=%d gen=%d: %d delegated lock files moved to metad (lost=%v)", l.dir, l.gen, len(fs), lost)
 	}
+}
+
+// coolFile: ino's delegation ended with a recall (t.mu held).
+func (t *dlockTable) coolFile(ino uint64, now time.Time) {
+	if len(t.cool) > 4096 {
+		for k, until := range t.cool {
+			if now.After(until.Add(dlockCoolMax)) { // long expired: the streak is over
+				delete(t.cool, k)
+				delete(t.coolN, k)
+			}
+		}
+	}
+	if now.After(t.cool[ino].Add(dlockCoolMax)) {
+		t.coolN[ino] = 0
+	}
+	n := min(t.coolN[ino], 5)
+	t.coolN[ino] = n + 1
+	t.cool[ino] = now.Add(min(dlockCoolMin<<n, dlockCoolMax))
 }
 
 // lockAtMetad takes a served lock at metad (the end of its delegation).
