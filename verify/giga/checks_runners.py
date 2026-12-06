@@ -413,9 +413,23 @@ def runners_image_wiring(ctx):
     ctx.metric("runner_flavor", flavor)
 
 
+# run-job.sh's runner cache code, for a probe to run alone: from `CI_CACHE_URL=` up to (not including)
+# the line that calls ci_runner_cache, so its helpers come too, however many there are and however each
+# one closes. A range ending at the first `}` stopped after the first helper in an image whose run-job.sh
+# has them, and left ci_runner_cache undefined ("ci_runner_cache: command not found").
+# test_runner_cache_probe_extract.py holds every probe that uses this to the repo's run-job.sh and to that shape.
+RUN_JOB = "/opt/ci/run-job.sh"
+CACHE_CODE_SED = "/^CI_CACHE_URL=$/,/^ci_runner_cache ||/{/^ci_runner_cache ||/!p}"
+
+
+def cache_code(run_job=RUN_JOB):
+    """Shell that sets f to run-job.sh's runner cache code (CACHE_CODE_SED)."""
+    return f"f=\"$(sed -n '{CACHE_CODE_SED}' {run_job})\"; "
+
+
 # run-job.sh's runner cache probe, alone, as root in the VM: CI_RUNNER_CACHE from the environment.
 CACHE_PROBE = (
-    "f=\"$(sed -n '/^CI_CACHE_URL=$/,/^}$/p' /opt/ci/run-job.sh)\"; cd \"$(mktemp -d)\" && "
+    cache_code() + "cd \"$(mktemp -d)\" && "
     "t0=$(date +%s%N); CI_RUNNER_CACHE=0 bash -c \"$f\"'\nci_runner_cache' 2>&1; echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\""
 )
 
@@ -534,7 +548,7 @@ ARCHIVE_PROBE = (
 CHECKOUT_V4 = ARCHIVE_DIR + "/actions_checkout/11d5960a326750d5838078e36cf38b85af677262.tar.gz"
 # run-job.sh's runner cache probe, alone, as root, against a port nothing listens on (refused).
 REFUSED_PROBE = (
-    "f=\"$(sed -n '/^CI_CACHE_URL=$/,/^}$/p' /opt/ci/run-job.sh)\"; cd \"$(mktemp -d)\" && "
+    cache_code() + "cd \"$(mktemp -d)\" && "
     "t0=$(date +%s%N); CI_RUNNER_CACHE_URL=http://127.0.0.1:1/ bash -c \"$f\"'\nci_runner_cache' 2>&1; "
     "echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\""
 )
@@ -546,9 +560,11 @@ def runners_action_archives_baked(ctx):
     /opt/ci/action-archives and points the runner's ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE there, so "Set up
     job" copies them instead of downloading each from codeload. Every stored archive is one gzip tar with
     one top-level directory, and actions/checkout v4 at its pinned commit is among them. In the same image
-    run-job.sh's runner cache probe takes a refused port as an answer at once (no retries). An image built
-    before the bake says so and is not checked. Never registers with GitHub."""
-    name = _runner_template(ctx)
+    run-job.sh's runner cache probe takes a refused port as an answer at once (no retries). The image is
+    this release's own recipe (runner_image_2404.json), built if missing: the newest runner template on a
+    shared target can come from another branch's recipe, whose run-job.sh this tree's probes were not
+    written for. An image built before the bake says so and is not checked. Never registers with GitHub."""
+    name = _runner_template(ctx, from_spec=True)
     sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
     _, rc, _ = ctx.exec(sid, "test -x /opt/ci/bake-actions.sh", check_rc=False)
     if rc != 0:
