@@ -68,6 +68,13 @@ type ReqL struct {
 	LockWait   bool   `json:"lkw,omitempty"`
 	LockWaitMs int64  `json:"lkms,omitempty"` // blocking wait cap (default 30 s)
 	LockTest   bool   `json:"lkx,omitempty"`  // F_GETLK: report a conflicting lock, take nothing
+	// LockDeleg (with LockTest, Lease, Gen): may this client serve the
+	// file's locks itself under its lease Lease (generation Gen)? Yes when
+	// that lease is the sender's, live, and covers the file, and no lock
+	// entry of anyone is live on it (else EBUSY). A metad that says
+	// LockDeleg in its hello recalls the lease before any other client's
+	// lock or lock test on a file under it (client2 dlocks.go).
+	LockDeleg bool `json:"lkd,omitempty"`
 	// LockReport (ORenew): report the lock lease the renew extended
 	// (RespL.LockRep, LockGen, LockNone, LockTTL). A metad that predates
 	// it ignores the field and answers without them.

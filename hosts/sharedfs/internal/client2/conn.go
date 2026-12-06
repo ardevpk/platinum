@@ -45,6 +45,9 @@ type conn struct {
 	// chunkWait: lease batches may name chunks still being PUT
 	// (HelloOK.ChunkWait, wire2 ReqL.Needs)
 	chunkWait atomic.Bool
+	// lockDeleg: metad recalls a lease before another client's lock under
+	// it (HelloOK.LockDeleg): locks may be served under leases (dlocks.go)
+	lockDeleg atomic.Bool
 	credSent  string // the credential the live connection was given (wmu)
 	// storeID: the store the first connection was served (HelloOK.Store),
 	// sent on every later hello (dial only). refused: the last hello was
@@ -163,6 +166,7 @@ func (k *conn) dial() error {
 	k.credSent = h.Cred
 	k.batchMark.Store(ok.BatchMark)
 	k.chunkWait.Store(ok.ChunkWait && !k.c.noChunkWait.Load())
+	k.lockDeleg.Store(ok.LockDeleg)
 	k.nc, k.bw = nc, bw
 	k.gen++
 	gen := k.gen

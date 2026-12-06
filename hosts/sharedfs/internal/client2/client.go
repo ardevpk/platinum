@@ -67,6 +67,9 @@ type Config struct {
 	FuseDebug bool
 	Verbose   bool
 	NoLeases  bool // P3 delegations off (pure shared mode)
+	// NoLockDeleg: every lock op goes to metad, none is served under a
+	// directory lease (dlocks.go). A/B and tests.
+	NoLockDeleg bool
 	// AppendPublish: O_APPEND data is published as before the hot-file
 	// change (conditional publish of the whole file, rebase on ESTALE,
 	// one publish per close under the file lock). A/B only.
@@ -275,6 +278,7 @@ type Client struct {
 	names   nameMap      // last seen names (notify.go)
 	lockTTL atomic.Int64 // metad's lock lease (ns): RespL.LockTTL, else measured from Expires
 	locks   lockTable    // advisory locks held through metad (locks.go)
+	dlocks  dlockTable   // locks served under a directory lease (dlocks.go)
 	exps    expSet       // fastfuse experiments (exps.go)
 
 	reclaimOnce sync.Once
@@ -310,6 +314,9 @@ type stats struct {
 	patches        atomic.Int64 // publishes sent as a patch on the base list
 	deltaPuts      atomic.Int64 // chunks PUT as a delta on their base chunk (wire2/delta.go)
 	needBatches    atomic.Int64 // lease batches sent naming chunks still being PUT (ReqL.Needs)
+	dlockOps       atomic.Int64 // lock ops served under a directory lease (dlocks.go)
+	dlockFiles     atomic.Int64 // files whose locks started being served under a lease
+	dlockRefused   atomic.Int64 // of the starts asked of metad, refused
 	patchStale     atomic.Int64 // patches refused (another writer's version): rebased and resent
 	merges         atomic.Int64 // merge publishes (merge.go)
 	fills          atomic.Int64 // unfilled chunks completed from their base (merge.go)

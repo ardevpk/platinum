@@ -185,6 +185,10 @@ type lease struct {
 	lastStamp string
 
 	fmu sync.Mutex // one batch in flight per lease, in order
+
+	// dlEnded: the locks served under it went to metad or were lost; none
+	// is served under it again (c.dlocks.mu; dlocks.go)
+	dlEnded bool
 }
 
 type deleg struct {
@@ -1684,6 +1688,15 @@ func tooBig(detail string) bool {
 // mode) and a background flush finishes the release later; on exit the
 // journal stays for replay on the next start.
 func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno {
+	l.mu.Lock()
+	if l.finished || l.lost {
+		l.mu.Unlock()
+		return 0
+	}
+	l.mu.Unlock()
+	// the locks served under it move to metad while it is still active:
+	// what was written under them goes in its queue (dlocks.go)
+	c.endDeleg(l, false)
 	l.mu.Lock()
 	if l.finished || l.lost {
 		l.mu.Unlock()

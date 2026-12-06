@@ -2,6 +2,8 @@ package metad
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -319,10 +321,30 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			blocked *lockEnt
 			raw     []byte
 		}
+		var le *leasedErr
 		rr, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 			now := time.Now().UnixNano()
-			if (&txc{v: v, k: v.k, tx: tx, req: &r.Req}).inode(r.Ino) == nil {
+			le = nil // this attempt's own answer (the txn may run again)
+			tc := &txc{v: v, k: v.k, tx: tx, req: &r.Req, cid: cid, ep: ep, now: now, mut: true}
+			if tc.inode(r.Ino) == nil {
 				return nil, fail(wire2.ENOENT, "ino %d", r.Ino)
+			}
+			if r.LockDeleg {
+				return v.delegCheck(tc, r)
+			}
+			// a lease holder may serve the locks of the files under its
+			// lease itself (client2 dlocks.go): another client's lock or
+			// lock test there recalls the lease first, so the holder's
+			// locks are in this row before this request reads it. An
+			// expired lease of another client on the way is broken (a
+			// lock here is a change of its subtree: its holder must not
+			// reclaim it and go on serving locks this one now conflicts
+			// with)
+			if err := tc.fenceIno(r.Ino); err != nil {
+				if errors.As(err, &le) {
+					return nil, nil // recalled below, then tried again
+				}
+				return nil, err
 			}
 			rowF := tx.Get(v.k.lk(r.Ino))
 			var byF, leaseF Future
@@ -413,6 +435,17 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		if err != nil {
 			return resultL(nil, err), attempts
 		}
+		if le != nil {
+			if time.Now().After(deadline.Add(v.ttl())) {
+				return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EAGAIN, Detail: le.Error()}}, attempts
+			}
+			v.srv.stats.lockRecalls.Add(1)
+			v.recallAndWait(le, cid)
+			continue
+		}
+		if dr, ok := rr.(*wire2.RespL); ok { // delegCheck
+			return dr, attempts
+		}
 		x := rr.(res)
 		if x.out != nil {
 			return x.out, attempts
@@ -436,6 +469,32 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		}
 		cancel()
 	}
+}
+
+// delegCheck answers a LockDeleg request (wire2): the sender's lease
+// r.Lease (gen r.Gen) is live and covers the file, and no lock entry is
+// live on it. Read-only: a lock of another client that commits after this
+// read either read the lease row before the grant wrote it (its commit
+// conflicts and it runs again) or after it (fenced: it recalls the lease).
+func (v *Volume) delegCheck(tc *txc, r *wire2.ReqL) (any, error) {
+	busy := func(f string, a ...any) (any, error) {
+		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EBUSY, Detail: fmt.Sprintf(f, a...)}}, nil
+	}
+	if r.Lease == 0 {
+		return busy("no lease named")
+	}
+	tc.batchLease, tc.mut = r.Lease, false
+	if err := tc.fenceIno(r.Ino); err != nil {
+		return busy("not under lease %d: %v", r.Lease, err)
+	}
+	l, _ := leaseGet(tc.tx, v.k, r.Lease, false).get()
+	if l == nil || !tc.mine(l) || l.Gen != r.Gen || !tc.live(l) {
+		return busy("lease %d gen %d not held", r.Lease, r.Gen)
+	}
+	if ls := v.liveLocks(tc.tx, must(tc.tx.Get(v.k.lk(r.Ino))), tc.now, nil); len(ls) > 0 {
+		return busy("ino %d has %d live lock entries", r.Ino, len(ls))
+	}
+	return &wire2.RespL{}, nil
 }
 
 func (v *Volume) unlock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
