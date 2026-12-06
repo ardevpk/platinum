@@ -1580,8 +1580,29 @@
     {
       "idx": 235,
       "version": "7",
-      "when": 1796522187473,
-      "tag": "0235_oidc_trusts",
+      "when": 1796496538462,
+      "tag": "0235_browser_profile_persist",
+      "breakpoints": true
+    },
+    {
+      "idx": 236,
+      "version": "7",
+      "when": 1796496538463,
+      "tag": "0236_browser_pristine",
+      "breakpoints": true
+    },
+    {
+      "idx": 237,
+      "version": "7",
+      "when": 1796500054620,
+      "tag": "0237_browser_auto_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1796542115990,
+      "tag": "0238_oidc_trusts",
       "breakpoints": true
     }
   ]
