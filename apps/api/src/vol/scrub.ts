@@ -9,13 +9,15 @@
 // one request budget (SCRUB_REQUESTS_PER_TICK, about 20 a second):
 //
 // - recent: every commit since the last tick (its id minted more than five
-//   minutes ago, so its flush is done), oldest first: image.json read and rehashed,
+//   minutes ago, so its flush is done), oldest first, and an hour behind it
+//   the commits whose row landed after that lane had passed their id: image.json read and rehashed,
 //   index.bin and every map segment its image names stat'ed. It runs first
 //   and takes at most half the budget; past that it falls behind and catches
 //   up.
 // - heads: every live volume's head, a page of volumes at a time in id order,
-//   starting over when it reaches the end: the same checks, plus the blocks a
-//   sample of its segments names (SCRUB_BLOCK_SAMPLE). A whole pass over prod
+//   starting over when it reaches the end: the same checks, plus a sample of
+//   the blocks one of its segments names (SCRUB_BLOCK_SAMPLE), once nothing of
+//   the volume is still uploading behind an ack. A whole pass over prod
 //   (about 31k heads on 2026-12-07) takes a few hours; a head that stays put is
 //   checked again every pass.
 //
@@ -28,16 +30,15 @@
 // (the alert cron's volObjectsMissing) until it is found again or its commit
 // is purged. Objects of an expired or purged commit are never reported:
 // retention deletes them on purpose.
-import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { eq, sql } from 'drizzle-orm';
-import { encodeTime } from 'ulid';
+import { decodeTime, encodeTime } from 'ulid';
 import { db } from '../db/client';
 import { regionState } from '../db/schema';
 import { captureMessage } from '../observability';
 import { parseImageJson, parseMapSegment } from './format';
 import { loadMetaBody, storedHolds, type MetaKind } from './meta';
-import { commitDir, getObject, objKey, platformObjKey, putObject, statObject, trashKey, volS3, withS3Retry, type ObjKind, type VolS3 } from './s3';
+import { commitDir, getObject, objKey, platformObjKey, platformTrashKey, putObject, statObject, trashKey, volS3, withS3Retry, type ObjKind, type VolS3 } from './s3';
 
 /** S3 requests one tick may send (a tick a minute: about 20 a second). */
 export const SCRUB_REQUESTS_PER_TICK = 1200;
@@ -46,6 +47,10 @@ export const SCRUB_REQUESTS_PER_TICK = 1200;
  * may still run, and a commit's row lands a while after its id is minted.
  */
 const RECENT_SETTLE_MS = 5 * 60_000;
+/** The late lane's lag: a commit whose row lands later than this after its id is not checked by a lane. */
+const LATE_SETTLE_MS = 60 * 60_000;
+/** A head's blocks are sampled once it is this old: younger ones may still be uploading behind the ack. */
+const BLOCK_SAMPLE_AFTER_MS = 60 * 60_000;
 /** Volumes one heads-lane query reads. */
 const HEADS_PAGE = 100;
 /** Block shas a head's check stats: from one segment it reads, at random. */
@@ -60,15 +65,13 @@ export type ScrubMissing = {
   firstSeenAt: string; lastSeenAt: string;
 };
 export type ScrubState = {
-  recentId?: string; headAfter?: string; passStartedAt?: string; lastPassAt?: string;
+  recentId?: string; lateId?: string; headAfter?: string; passStartedAt?: string; lastPassAt?: string;
   missing?: ScrubMissing[]; healed?: number; lastHealedAt?: string;
 };
 export type ScrubTick = { requests: number; commits: number; heads: number; objects: number; missing: number; healed: number; transient: number; wrapped: boolean };
 
 type Commit = { id: string; volume_id: string; org_id: string; image_sha: string; index_sha: string | null; sub_path?: string };
 type Found = { kind: 'image' | 'index' | 'maps' | 'blocks'; key: string; sha: string; c: Commit };
-
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
 /** One tick: the recent lane, then the heads lane, within `budget` S3 requests. */
 export async function runScrub(o: { budget?: number; now?: number } = {}): Promise<ScrubTick> {
@@ -158,17 +161,40 @@ export async function runScrub(o: { budget?: number; now?: number } = {}): Promi
   }
   if (drained && recent.length < 500) recentId = upper;
 
+  // 1b. late: the same range an hour behind, for the commits whose row
+  // landed after the recent lane had passed their id (a host mints the id
+  // when it freezes the epoch; a big upload or a retry lands minutes later).
+  // Only those are checked: the rest the recent lane saw.
+  const lateUpper = `vc_${encodeTime(now - LATE_SETTLE_MS, 10)}`;
+  let lateId = state.lateId && state.lateId.startsWith('vc_') ? state.lateId : lateUpper;
+  const late = (await db.execute(sql`
+    SELECT id, volume_id, org_id, image_sha, index_sha, sub_path, expired_at, purged_at, meta_flushed, created_at FROM volume_commits
+     WHERE id > ${lateId} AND id < ${lateUpper}
+     ORDER BY id LIMIT 2000`)) as unknown as Array<Commit & { expired_at: unknown; purged_at: unknown; meta_flushed: boolean; created_at: Date | string }>;
+  let lateDrained = true;
+  for (const c of late) {
+    const landedLate = new Date(c.created_at).getTime() - decodeTime(c.id.slice(3)) > RECENT_SETTLE_MS - 30_000;
+    if (landedLate && !c.expired_at && !c.purged_at && c.meta_flushed) {
+      if (out.requests >= budget / 2 || !(await check(c, 0))) { lateDrained = false; break; }
+      out.commits++;
+    }
+    lateId = c.id;
+  }
+  if (lateDrained && late.length < 2000) lateId = lateUpper;
+
   // 2. heads: a page of live volumes after the cursor, while the budget lasts.
   let headAfter = state.headAfter ?? '';
   let passStartedAt = state.passStartedAt ?? new Date(now).toISOString();
   let lastPassAt = state.lastPassAt;
   heads: while (left() > 8) {
     const page = (await db.execute(sql`
-      SELECT v.id AS vol, c.id, c.volume_id, c.org_id, c.image_sha, c.index_sha, c.sub_path
+      SELECT v.id AS vol, c.id, c.volume_id, c.org_id, c.image_sha, c.index_sha, c.sub_path, c.created_at,
+             (EXISTS (SELECT 1 FROM volume_pending_commits p WHERE p.volume_id = v.id AND p.lost_at IS NULL)
+              OR EXISTS (SELECT 1 FROM volume_pending_blocks b WHERE b.volume_id = v.id AND b.lost_at IS NULL)) AS pending
         FROM volumes v JOIN volume_commits c ON c.id = v.head_commit_id
        WHERE v.id > ${headAfter} AND v.deleted_at IS NULL AND v.driver = 'vold'
          AND c.purged_at IS NULL AND c.meta_flushed
-       ORDER BY v.id LIMIT ${HEADS_PAGE}`)) as unknown as Array<Commit & { vol: string }>;
+       ORDER BY v.id LIMIT ${HEADS_PAGE}`)) as unknown as Array<Commit & { vol: string; created_at: Date | string; pending: boolean }>;
     if (!page.length) {
       // The end of a pass: start over.
       out.wrapped = true;
@@ -178,7 +204,11 @@ export async function runScrub(o: { budget?: number; now?: number } = {}): Promi
       break;
     }
     for (const h of page) {
-      if (!(await check(h, SCRUB_BLOCK_SAMPLE))) break heads;
+      // Blocks only once nothing of the volume is still on its way to the
+      // bucket: fast-acked blocks (volume_pending_*) and format 2 chunk
+      // writes behind the ack are held elsewhere until they land.
+      const settled = !h.pending && now - new Date(h.created_at).getTime() > BLOCK_SAMPLE_AFTER_MS;
+      if (!(await check(h, settled ? SCRUB_BLOCK_SAMPLE : 0))) break heads;
       out.heads++;
       headAfter = h.vol;
     }
@@ -191,9 +221,12 @@ export async function runScrub(o: { budget?: number; now?: number } = {}): Promi
   const byKey = new Map(lost.map((f) => [f.key, f]));
   lost.length = 0;
   lost.push(...byKey.values());
+  const moved = (row: { expired_at: unknown; purged_at: unknown; image_sha: string; index_sha: string | null } | undefined, f: { kind: string; sha: string }) =>
+    !row || !!row.expired_at || !!row.purged_at // retention let it go
+    || (f.kind === 'image' && row.image_sha !== f.sha) || (f.kind === 'index' && row.index_sha !== f.sha); // a redaction or an index repair moved it on
   for (const f of lost) {
-    const [row] = (await db.execute(sql`SELECT expired_at, purged_at FROM volume_commits WHERE id = ${f.c.id}`)) as unknown as Array<{ expired_at: unknown; purged_at: unknown }>;
-    if (!row || row.expired_at || row.purged_at) continue; // retention let it go
+    const [row] = (await db.execute(sql`SELECT expired_at, purged_at, image_sha, index_sha FROM volume_commits WHERE id = ${f.c.id}`)) as unknown as Array<{ expired_at: unknown; purged_at: unknown; image_sha: string; index_sha: string | null }>;
+    if (moved(row, f)) continue;
     out.missing++;
     if (await heal(s3, f)) { out.healed++; healedNow.push(f); kept.delete(f.key); continue; }
     const had = kept.get(f.key);
@@ -202,8 +235,13 @@ export async function runScrub(o: { budget?: number; now?: number } = {}): Promi
   // Earlier findings this tick did not see again: gone from the list once they are back, or retention took their commit.
   for (const m of [...kept.values()]) {
     if (m.lastSeenAt === at || left() < 1) continue;
-    const [row] = (await db.execute(sql`SELECT expired_at, purged_at FROM volume_commits WHERE id = ${m.commitId}`)) as unknown as Array<{ expired_at: unknown; purged_at: unknown }>;
-    if (!row || row.expired_at || row.purged_at || (await stat(m.key)) === true) kept.delete(m.key);
+    const [row] = (await db.execute(sql`SELECT expired_at, purged_at, image_sha, index_sha FROM volume_commits WHERE id = ${m.commitId}`)) as unknown as Array<{ expired_at: unknown; purged_at: unknown; image_sha: string; index_sha: string | null }>;
+    if (moved(row, m)) { kept.delete(m.key); continue; }
+    // Back where any read finds it: the org key, the platform's, or (a block) a format 2 recipe.
+    const back = m.kind === 'maps' ? await present(m.orgId, 'maps', m.sha)
+      : m.kind === 'blocks' ? ((await present(m.orgId, 'blocks', m.sha)) || (await present(m.orgId, 'recipes', m.sha)))
+      : await stat(m.key);
+    if (back === true) kept.delete(m.key);
   }
   for (const f of lost) {
     if (!healedNow.includes(f) && kept.has(f.key)) console.error(`[vol-scrub] MISSING in object storage, no copy held: ${f.key} (volume ${f.c.volume_id} commit ${f.c.id})`);
@@ -219,7 +257,7 @@ export async function runScrub(o: { budget?: number; now?: number } = {}): Promi
   }
   const missing = [...kept.values()].sort((a, b) => a.firstSeenAt.localeCompare(b.firstSeenAt)).slice(-MISSING_MAX);
   await writeScrubState({
-    recentId, headAfter, passStartedAt, ...(lastPassAt ? { lastPassAt } : {}), missing,
+    recentId, lateId, headAfter, passStartedAt, ...(lastPassAt ? { lastPassAt } : {}), missing,
     healed: (state.healed ?? 0) + out.healed, ...(out.healed ? { lastHealedAt: at } : { ...(state.lastHealedAt ? { lastHealedAt: state.lastHealedAt } : {}) }),
   });
   return out;
@@ -233,17 +271,21 @@ export async function runScrub(o: { budget?: number; now?: number } = {}): Promi
 async function heal(s3: VolS3, f: Found): Promise<boolean> {
   let body: Uint8Array | null = null;
   if (f.kind !== 'blocks') body = await loadMetaBody(f.c.org_id, f.kind as MetaKind, f.sha, f.c.id).catch(() => null);
+  let key = f.key;
   if (!body && (f.kind === 'maps' || f.kind === 'blocks')) {
-    const t = await getObject(s3, trashKey(s3.cfg, f.c.org_id, f.kind, f.sha)).catch(() => null);
-    if (t && (f.kind === 'blocks' ? sha256(t) === f.sha || storedHolds(t, f.sha) : storedHolds(t, f.sha))) body = t;
+    // The org's trash, then the platform's (a seed's objects): written back where the sweep took them from.
+    for (const [from, to] of [[trashKey(s3.cfg, f.c.org_id, f.kind, f.sha), f.key], [platformTrashKey(s3.cfg, f.kind, f.sha), platformObjKey(s3.cfg, f.kind, f.sha)]] as const) {
+      const t = await getObject(s3, from).catch(() => null);
+      if (t && storedHolds(t, f.sha)) { body = t; key = to; break; }
+    }
   }
   if (!body) return false;
   try {
-    await withS3Retry(() => putObject(s3, f.key, body!));
-    const back = await getObject(s3, f.key);
+    await withS3Retry(() => putObject(s3, key, body!));
+    const back = await getObject(s3, key);
     return !!back && storedHolds(back, f.sha);
   } catch (e: any) {
-    console.error(`[vol-scrub] writing ${f.key} back failed: ${e?.message ?? e}`);
+    console.error(`[vol-scrub] writing ${key} back failed: ${e?.message ?? e}`);
     return false;
   }
 }

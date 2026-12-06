@@ -129,7 +129,7 @@ dbTest('a lost map with a held copy is written back in the same tick; without on
 });
 
 dbTest('a lost block of a head is found by the sample and written back from the sweep\'s trash copy', async () => {
-  const v = await storedVolume('d');
+  const v = await storedVolume('d', 90);
   const block = mem.objects.get(blockKey(v))!.body;
   mem.objects.delete(blockKey(v));
   mem.put(realS3.trashKey(mem.cfg, orgId, 'blocks', v.blockSha), block);
@@ -160,4 +160,44 @@ dbTest('a tick stays inside its budget and the heads lane goes on from where it 
   const r2 = await runScrub({ budget: 40 });
   expect(r2.requests).toBeLessThanOrEqual(40);
   expect(((await readScrubState()).headAfter ?? '') > after || r2.wrapped).toBe(true);
+});
+
+dbTest('blocks still on their way to the bucket are not sampled: a young head, or fast-acked blocks pending', async () => {
+  const young = await storedVolume('g', 10);
+  const pending = await storedVolume('h', 90);
+  await pg`INSERT INTO volume_pending_commits (commit_id, host_id, org_id, volume_id, shas) VALUES (${pending.commitId}, 'host_x', ${orgId}, ${pending.volumeId}, ${[pending.blockSha]})`;
+  mem.objects.delete(blockKey(young));
+  mem.objects.delete(blockKey(pending));
+  try {
+    const r = await fullPass();
+    expect(r.missing).toBe(0);
+  } finally {
+    await pg`DELETE FROM volume_pending_commits WHERE volume_id = ${pending.volumeId}`;
+    mem.put(blockKey(young), young.block).put(blockKey(pending), pending.block);
+  }
+});
+
+dbTest('a block reported missing leaves the list once a format 2 recipe of it is stored', async () => {
+  const v = await storedVolume('i', 90);
+  mem.objects.delete(blockKey(v));
+  await fullPass();
+  expect((await readScrubState()).missing!.map((m) => m.key)).toEqual([blockKey(v)]);
+  mem.put(realS3.objKey(mem.cfg, orgId, 'recipes', v.blockSha), new TextEncoder().encode('PTVR'));
+  // Off the list on the next tick that does not see it missing again (the sample may or may not pick it).
+  for (let i = 0; i < 5 && ((await readScrubState()).missing ?? []).length; i++) await runScrub({ budget: 20 });
+  expect((await readScrubState()).missing ?? []).toEqual([]);
+});
+
+dbTest('a commit whose row lands after the recent lane passed its id is checked by the late lane', async () => {
+  // Id minted 70 minutes ago, row landed 20 minutes ago: below the recent lane's cursor.
+  const v = await storedVolume('j', 70);
+  await pg`UPDATE volume_commits SET created_at = now() - interval '20 minutes' WHERE id = ${v.commitId}`;
+  // Not the head (the heads lane would see it anyway): an older head on top.
+  await pg`UPDATE volumes SET head_commit_id = NULL WHERE id = ${v.volumeId}`;
+  mem.objects.delete(mapKey(v));
+  await pg`UPDATE region_state SET value = ${pg.json({ recentId: `vc_${encodeTime(Date.now() - 6 * 60_000, 10)}`, lateId: `vc_${encodeTime(Date.now() - 80 * 60_000, 10)}` })} WHERE key = ${SCRUB_STATE}`;
+  const r = await runScrub({ budget: 1000 });
+  expect(r.missing).toBeGreaterThanOrEqual(1);
+  expect((await readScrubState()).missing!.map((m) => m.key)).toContain(mapKey(v));
+  mem.put(mapKey(v), v.map);
 });
