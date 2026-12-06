@@ -61,6 +61,18 @@ package main
 // after the first N seconds. A bucket starts full, so a fresh boot or restore
 // begins with its burst (the cold page-in that boots are made of).
 //
+// Why a capped disk stalls ~100 ms, and why a shorter refill_time does not
+// help. When a bucket runs dry CH blocks the whole device and arms a timer
+// whose length is a constant, not the bucket's refill_time
+// (rate_limiter/src/lib.rs REFILL_TIMER_INTERVAL_MS = 100 in v52.0). A disk
+// held at its cap therefore moves in 100 ms pulses, and any request that
+// lands while it is blocked (an fsync behind a bulk write) waits up to
+// 100 ms. Shrinking refill_time and size together leaves the rate the same
+// but the wait still 100 ms; a bucket smaller than 100 ms of its rate would
+// also lose throughput, since each wake-up can only spend what the bucket
+// holds. The cure is a deeper bucket (bursting) or a higher sustained rate,
+// so that ordinary work does not empty it.
+//
 // Only the disk buckets: the NIC's stays one second. Everything that sizes
 // itself to the disk rate (guest_writeback.go dirty limits, pt-guard's
 // PT_GUARD_DISK_BPS, vold's backpressure floor) keeps the SUSTAINED rate, the
