@@ -408,14 +408,37 @@ class QueueOrder(unittest.TestCase):
             pass
         return self.ran
 
-    def test_a_gate_goes_ahead_only_of_the_heads_queued_after_it(self):
+    def test_a_waiting_gate_goes_before_every_pr_head(self):
+        # Since #4170 a PR's lane run gates nothing: a gate goes ahead even of heads queued before it.
         a, b, g = "a" * 40, "b" * 40, "9" * 40
         self.put(self.q, f"3145-{a}", 2220)        # 10:20
         self.put(self.gq, g, 1440)                 # 10:33
         self.put(self.q, f"3150-{b}", 600)         # 10:47
-        self.assertEqual(self.drain(), [("pr", 3145, a), ("gate", g), ("pr", 3150, b)])
+        self.assertEqual(self.drain(), [("gate", g), ("pr", 3145, a), ("pr", 3150, b)])
+
+    def test_every_waiting_gate_runs_before_any_pr_head(self):
+        h = ["1" * 40, "2" * 40]
+        g = ["8" * 40, "9" * 40]
+        for i, sha in enumerate(h):
+            self.put(self.q, f"{3200 + i}-{sha}", 600 - i)
+        for i, sha in enumerate(g):
+            self.put(self.gq, sha, 300 - i)
+        self.assertEqual(self.drain(), [("gate", g[0]), ("gate", g[1]), ("pr", 3200, h[0]), ("pr", 3201, h[1])])
+
+    def test_take_turns_restores_the_old_order(self):
+        w.TAKE_TURNS = True
+        try:
+            a, b, g = "a" * 40, "b" * 40, "9" * 40
+            self.put(self.q, f"3145-{a}", 2220)
+            self.put(self.gq, g, 1440)
+            self.put(self.q, f"3150-{b}", 600)
+            self.assertEqual(self.drain(), [("pr", 3145, a), ("gate", g), ("pr", 3150, b)])
+        finally:
+            w.TAKE_TURNS = False
 
     def test_gates_and_heads_take_turns_when_both_wait(self):
+        w.TAKE_TURNS = True
+        self.addCleanup(setattr, w, "TAKE_TURNS", False)
         # Three PR heads queued before two gates: first come, first served ran all three PRs (~27 min each with
         # the whole suite) before either gate. Taking turns: PR, gate, PR, gate, PR.
         h = ["1" * 40, "2" * 40, "3" * 40]
@@ -518,12 +541,13 @@ class QueueOrder(unittest.TestCase):
         self.queued_as(f"3301-{p1}", 600, "prio")
         self.assertEqual(self.drain(), [("pr", 3301, p1), ("pr", 3302, p2), ("pr", 3200, f)])
 
-    def test_a_release_gate_still_takes_its_turn_before_a_second_priority_head(self):
+    def test_a_waiting_release_gate_goes_before_priority_heads_too(self):
+        # bench-priority orders PR heads among themselves; a release gate waits on none of them (#4170).
         p1, p2, g = "1" * 40, "2" * 40, "9" * 40
         self.queued_as(f"3301-{p1}", 600, "prio")
         self.queued_as(f"3302-{p2}", 500, "prio")
         self.put(self.gq, g, 550)
-        self.assertEqual(self.drain(), [("pr", 3301, p1), ("gate", g), ("pr", 3302, p2)])
+        self.assertEqual(self.drain(), [("gate", g), ("pr", 3301, p1), ("pr", 3302, p2)])
 
     # ── a head the controller stopped asking about is dropped (2026-11-18) ──
 

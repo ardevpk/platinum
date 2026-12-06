@@ -1423,6 +1423,12 @@ def set_last_kind(kind):
 # A regress head waits behind newer features at most this long (one_pass).
 REGRESS_MAX_WAIT_S = 2 * 3600
 
+# A waiting release gate goes before every PR head (2026-12-06, owner: "benchmaxx is only to prod merge"). Since
+# kortix-ai/platinum #4170 a PR merges on CI and its rules, and its lane run is information only, so a gate that
+# took turns with PR heads (up to ~45 min behind each) held prod back for nothing: 27 PR heads were queued at
+# 17:30 that day, #4117 and #4126 among them already merged. PT_LANE_TAKE_TURNS=1 restores the turns.
+TAKE_TURNS = os.environ.get("PT_LANE_TAKE_TURNS") == "1"
+
 
 def one_pass():
     # When release gates and PR heads both wait, they take turns: a gate never waits behind more than one PR
@@ -1440,7 +1446,7 @@ def one_pass():
                                               mode_of(h[3]) == "regress" and now - h[0] < REGRESS_MAX_WAIT_S, h[0]))
     heads = [h for h in heads if not settled_without_lane(h[1], h[2], h[3], now=now)]
     gates = gate_queued()
-    if heads and gates:
+    if heads and gates and TAKE_TURNS:
         last = last_kind()
         gate_first = (last == "pr") if last in ("pr", "gate") else gates[0][0] <= heads[0][0]
     else:
