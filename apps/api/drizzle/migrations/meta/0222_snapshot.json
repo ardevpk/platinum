@@ -1,5 +1,5 @@
 {
-  "id": "5e23e6ff-7080-4f3d-ad5d-8192fc6867e9",
+  "id": "f64f0dc7-b3b3-4f59-a551-0361d85fdd59",
   "prevId": "7b3b499b-f0b8-4ed2-a586-8e289f4fd646",
   "version": "7",
   "dialect": "postgresql",
@@ -4519,6 +4519,12 @@
         },
         "ready_at": {
           "name": "ready_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "chromium_answered_at": {
+          "name": "chromium_answered_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -17423,92 +17429,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.runner_trace_spans": {
-      "name": "runner_trace_spans",
-      "schema": "",
-      "columns": {
-        "trace_id": {
-          "name": "trace_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "span": {
-          "name": "span",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "at": {
-          "name": "at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "source": {
-          "name": "source",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "clock": {
-          "name": "clock",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "attrs": {
-          "name": "attrs",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recorded_at": {
-          "name": "recorded_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "runner_trace_spans_recorded_idx": {
-          "name": "runner_trace_spans_recorded_idx",
-          "columns": [
-            {
-              "expression": "recorded_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {
-        "runner_trace_spans_pkey": {
-          "name": "runner_trace_spans_pkey",
-          "columns": [
-            "trace_id",
-            "span"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.runner_vms": {
       "name": "runner_vms",
       "schema": "",
@@ -17649,12 +17569,6 @@
         "guest_vcpu": {
           "name": "guest_vcpu",
           "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "trace_id": {
-          "name": "trace_id",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -19299,12 +19213,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "last_activity_at": {
           "name": "last_activity_at",
           "type": "timestamp with time zone",
@@ -19607,6 +19515,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -19767,22 +19681,6 @@
           "method": "btree",
           "with": {}
         },
-        "sandboxes_expires_at_idx": {
-          "name": "sandboxes_expires_at_idx",
-          "columns": [
-            {
-              "expression": "expires_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"sandboxes\".\"expires_at\" is not null and \"sandboxes\".\"deleted_at\" is null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "sandboxes_host_vsock_cid_uniq": {
           "name": "sandboxes_host_vsock_cid_uniq",
           "columns": [
@@ -19895,6 +19793,22 @@
           ],
           "isUnique": false,
           "where": "\"sandboxes\".\"deleted_at\" is null and \"sandboxes\".\"state\" = 'running' and \"sandboxes\".\"runtime\" = 'cell'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sandboxes_expires_at_idx": {
+          "name": "sandboxes_expires_at_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"sandboxes\".\"expires_at\" is not null and \"sandboxes\".\"deleted_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
