@@ -131,16 +131,24 @@ func vmRateLimitsFromEnv() vmRateLimits {
 		DiskMBps: vmRateEnv(envVMDiskMBps, vmRateMaxDiskMBps),
 		DiskIOPS: vmRateEnv(envVMDiskIOPS, vmRateMaxDiskIOPS),
 	}
-	if l.DiskMBps > 0 || l.DiskIOPS > 0 {
-		// Without a disk rate there is no bucket to deepen.
-		if b := vmRateEnv(envVMDiskBurstS, vmRateMaxDiskBurstS); b > 1 {
-			l.DiskBurstS = b
-		}
-	}
+	l.DiskBurstS = l.diskBurstFromEnv()
 	if fs := fairShareCHNetMbps(); fs > 0 {
 		l.NetMbps = fs
 	}
 	return l
+}
+
+// diskBurstFromEnv is PT_VM_DISK_BURST_S for these disk rates: 0 without a
+// disk rate (there is no bucket to deepen) and for 0 or 1 (the one-second
+// bucket).
+func (l vmRateLimits) diskBurstFromEnv() uint64 {
+	if l.DiskMBps == 0 && l.DiskIOPS == 0 {
+		return 0
+	}
+	if b := vmRateEnv(envVMDiskBurstS, vmRateMaxDiskBurstS); b > 1 {
+		return b
+	}
+	return 0
 }
 
 // vmRateEnvWarned dedupes the bad-value log: a typo is said once, not per boot.
