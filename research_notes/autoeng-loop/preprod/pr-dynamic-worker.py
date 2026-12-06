@@ -1311,12 +1311,26 @@ def run_gate(sha, key=None):
     return state, desc, {"log": logp, "run_dir": m.group(1) if m else None}
 
 
-def gate_knobs(environ=None):
-    """The gate's tuning from the worker's own environment (systemd drop-ins): PT_GATE_* and PT_PROOF_*. The gate
-    runs with a clean environment, so on 2026-12-06 PT_GATE_HEAVY_PARALLEL=8 and PT_PROOF_PARALLEL=6 set on the
-    worker never reached gate b3a3f49cb (heavy 6, proof 4 wide). Names and values are plain [A-Z0-9_] / digits."""
+# KEY=VALUE lines read before every gate, over the worker's environment: tune the next gate without a worker
+# restart (a restart kills a gate in flight). Same names as gate_knobs takes.
+GATE_KNOBS_FILE = "/var/lib/pr-dynamic/gate-knobs.env"
+
+
+def gate_knobs(environ=None, path=None):
+    """The gate's tuning: PT_GATE_* and PT_PROOF_* from the worker's own environment (systemd drop-ins), then
+    GATE_KNOBS_FILE over them. The gate runs with a clean environment, so on 2026-12-06 PT_GATE_HEAVY_PARALLEL=8 and
+    PT_PROOF_PARALLEL=6 set on the worker never reached gate b3a3f49cb (heavy 6, proof 4 wide). Names and values
+    are plain tokens; anything else is ignored."""
     environ = os.environ if environ is None else environ
-    return {k: v for k, v in environ.items()
+    items = list(environ.items())
+    try:
+        for line in open(GATE_KNOBS_FILE if path is None else path):
+            k, sep, v = line.strip().partition("=")
+            if sep and not k.startswith("#"):
+                items.append((k.strip(), v.strip()))
+    except OSError:
+        pass
+    return {k: v for k, v in items
             if re.fullmatch(r"PT_(GATE|PROOF)_[A-Z0-9_]+", k) and re.fullmatch(r"[0-9A-Za-z_.:-]{1,64}", v)}
 
 

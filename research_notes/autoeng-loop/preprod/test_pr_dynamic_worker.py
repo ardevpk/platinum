@@ -473,8 +473,15 @@ class QueueOrder(unittest.TestCase):
     def test_gate_knobs_pass_only_the_gates_own_settings(self):
         env = {"PT_GATE_HEAVY_PARALLEL": "8", "PT_PROOF_PARALLEL": "6", "PT_GATE_SERIAL_POOL": "3",
                "PATH": "/x", "PT_GATE_BAD": "a b; rm", "AWS_SECRET_ACCESS_KEY": "s"}
-        self.assertEqual(w.gate_knobs(env), {"PT_GATE_HEAVY_PARALLEL": "8", "PT_PROOF_PARALLEL": "6",
-                                             "PT_GATE_SERIAL_POOL": "3"})
+        self.assertEqual(w.gate_knobs(env, path="/nonexistent"), {"PT_GATE_HEAVY_PARALLEL": "8", "PT_PROOF_PARALLEL": "6",
+                                                                  "PT_GATE_SERIAL_POOL": "3"})
+
+    def test_the_knobs_file_overrides_the_environment_without_a_restart(self):
+        f = os.path.join(self.gres, "gate-knobs.env")
+        with open(f, "w") as fh:
+            fh.write("# tuning\nPT_GATE_SERIAL_POOL=3\nPT_GATE_HEAVY_PARALLEL=10\nPATH=/evil\nPT_GATE_X=a b\n")
+        self.assertEqual(w.gate_knobs({"PT_GATE_HEAVY_PARALLEL": "8"}, path=f),
+                         {"PT_GATE_HEAVY_PARALLEL": "10", "PT_GATE_SERIAL_POOL": "3"})
 
     def test_take_turns_restores_the_old_order(self):
         w.TAKE_TURNS = True
