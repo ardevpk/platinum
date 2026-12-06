@@ -568,6 +568,9 @@ func (c *Client) grant(dir uint64, why string) {
 		ok = c.loadDir(l, dir) == 0
 	}
 	if ok {
+		if h := testGrantHook.Load(); h != nil {
+			(*h)(c, dir)
+		}
 		go c.flusher(l)
 		d.lmu.Lock()
 		if d.recalled[dir] { // recalled before we could register it
@@ -577,6 +580,21 @@ func (c *Client) grant(dir uint64, why string) {
 			d.leases[dir] = l
 		}
 		d.lmu.Unlock()
+	}
+	if ok {
+		// The cache budget's evictor keeps what a registered lease covers
+		// (cachebudget.go keepInodeL); until the registration above, the
+		// listing loadDir installed was not covered, and an eviction then
+		// dropped it. A loaded dir whose listing is gone would answer every
+		// lookup in it ENOENT: it is not authoritative, and loads again on
+		// its next use under the lease.
+		l.mu.Lock()
+		c.mu.Lock()
+		if dc := c.dirs[dir]; dc == nil || !dc.complete {
+			delete(l.loaded, dir)
+		}
+		c.mu.Unlock()
+		l.mu.Unlock()
 	}
 	if !ok {
 		close(l.done)
@@ -605,6 +623,10 @@ func respOf(r *wire2.RespL) *wire2.Resp {
 // testLoadHook: tests only: runs in a lease load between its listing read
 // and its install.
 var testLoadHook atomic.Pointer[func(c *Client, dir uint64)]
+
+// testGrantHook, if set, runs between a granted lease's first load of its dir
+// and the lease's registration (requestLease).
+var testGrantHook atomic.Pointer[func(c *Client, dir uint64)]
 
 func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 	l.mu.Lock()
