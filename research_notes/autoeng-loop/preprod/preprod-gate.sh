@@ -193,12 +193,16 @@ if [ "$SUITE" = full ]; then
   # heavy 20.1 -> 18.8 min replayed on the gates of 11-13 (then the floor at 2 wide).
   LF=""; REFJ="/var/lib/giga/preprod/\$(cat /var/lib/giga/preprod/REFERENCE 2>/dev/null)/giga-full.jsonl"
   if [ -s "\$REFJ" ] && grep -q -- "--longest-first" giga.py; then LF="--longest-first \$REFJ"; echo "  longest first by \$REFJ"; fi
+  # The browser checks giga lists as pool-safe run PT_GATE_SERIAL_POOL wide with browsers held on (giga #4182),
+  # once the candidate's giga has the flag. Off (1) until a lane run compares it with the serial tail: 17 of the
+  # 19 serial minutes on 2026-12-06 were browser checks.
+  SP=""; if [ "${PT_GATE_SERIAL_POOL:-1}" -gt 1 ] && grep -q -- "--serial-pool" giga.py; then SP="--serial-pool ${PT_GATE_SERIAL_POOL:-1}"; echo "  serial pool ${PT_GATE_SERIAL_POOL:-1} wide"; fi
   # Org-feature checks (node share, GPU access) run as lane org B, as in PR runs (pr-dynamic.py FEATURE_ORG_CHECKS,
   # 2026-11-17: #3315's heavy node-share check fails by design on the main org, where node sharing is off as in prod).
   ORGB="node_share,errors.capacity_refusal_names_resource,account.capacity_refusal_hides_hosts"
   EXC=""; if grep -q '"lane-ns"' targets.json 2>/dev/null && python3 giga.py run --help 2>/dev/null | grep -q -- "--match"; then EXC="--exclude \$ORGB"; fi
   GB="python3 giga.py run --target lane-ns --only correctness --match \$ORGB --out $RUN/giga-full.jsonl --label preprod-full-orgb-$SHA12"
-  rc=0; \$G --cost heavy --parallel $GATE_HEAVY_PARALLEL --max-sandboxes 300 \$LF \$EXC >> $RUN/giga-full.log 2>&1 || rc=\$?
+  rc=0; \$G --cost heavy --parallel $GATE_HEAVY_PARALLEL --max-sandboxes 300 \$LF \$SP \$EXC >> $RUN/giga-full.log 2>&1 || rc=\$?
   if [ -n "\$EXC" ]; then \$GB --cost heavy --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc=\$?; fi
   rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes 60 \$EXC >> $RUN/giga-full.log 2>&1 || rc2=\$?
   if [ -n "\$EXC" ]; then \$GB --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc2=\$?; fi

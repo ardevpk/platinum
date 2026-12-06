@@ -701,10 +701,12 @@ if [ "$PREPARE" = 1 ]; then
   log "prepared (lane untouched): $B"; ls -l "$B" "$B/dist"; exit 0
 fi
 
-R=/root/lane-roll/$SHA12; RUNNER="/bin/bash $R/remote.sh"
+# remote.sh runs over ssh inside lane-run with none of this shell's environment: the knobs it reads go in by name.
+# 2026-12-06: the worker's PT_PROOF_PARALLEL=6 never reached the gate's proof, which ran 4 wide.
+R=/root/lane-roll/$SHA12; RUNNER="/usr/bin/env PT_PROOF_PARALLEL=${PT_PROOF_PARALLEL:-4} /bin/bash $R/remote.sh"
 if [ -n "$RUN_AS" ]; then
   P=/var/lib/$RUN_AS-roll; R=$P/$SHA12
-  RUNNER="/usr/sbin/runuser -u $RUN_AS -- /usr/bin/env HOME=/var/lib/$RUN_AS PT_LANE_KEYS=/etc/$RUN_AS PT_GIGA_OUT=$R /bin/bash $R/remote.sh"
+  RUNNER="/usr/sbin/runuser -u $RUN_AS -- /usr/bin/env HOME=/var/lib/$RUN_AS PT_LANE_KEYS=/etc/$RUN_AS PT_GIGA_OUT=$R PT_PROOF_PARALLEL=${PT_PROOF_PARALLEL:-4} /bin/bash $R/remote.sh"
 fi
 bench "systemctl is-active --quiet lane-roll-$SHA12" && die "lane-roll-$SHA12 is already running on the bench CP"
 if [ -n "$RUN_AS" ]; then
