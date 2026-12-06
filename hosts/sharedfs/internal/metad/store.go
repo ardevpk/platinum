@@ -104,6 +104,8 @@ type ChunkStore struct {
 	// overlapped: durable PUTs whose local store ran beside their upload
 	// (putOverlapped)
 	overlapped atomic.Int64
+	// cutReuse: delta chunks cut by reusing their base's pieces (reuseCuts)
+	cutReuse atomic.Int64
 
 	// dirErr: chunk dirs whose fsync failed (mu). A failed fsync may drop
 	// the dir's unsynced entries and a later fsync returning 0 does not mean
@@ -869,5 +871,5 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
 		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
 		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load(), "f2_fill_waits": s.fillWaits.Load(),
-		"delta_puts": s.deltas.Load(), "overlapped_puts": s.overlapped.Load(), "delta_base_hits": s.deltaHits.Load(), "delta_refused": s.deltaRefused.Load()}
+		"delta_puts": s.deltas.Load(), "overlapped_puts": s.overlapped.Load(), "cut_reuse": s.cutReuse.Load(), "delta_base_hits": s.deltaHits.Load(), "delta_refused": s.deltaRefused.Load()}
 }

@@ -552,7 +552,9 @@ func (s *Server) httpHandler() http.Handler {
 		lift()
 		hdr := r.Header
 		delta := r.Header.Get(wire2.DeltaBaseHeader) != ""
+		var dlo, dhi int64
 		if delta {
+			_, dlo, dhi, _ = wire2.DeltaExtent(b)
 			// ranges over a chunk this store holds (delta.go): 409 =
 			// send the whole chunk
 			raw, err := cs.applyDelta(r.Header.Get(wire2.DeltaBaseHeader), b)
@@ -577,6 +579,7 @@ func (s *Server) httpHandler() http.Handler {
 		}
 		if delta {
 			cs.deltas.Add(1)
+			fc.base, fc.lo, fc.hi = r.Header.Get(wire2.DeltaBaseHeader), int(dlo), int(dhi)
 		}
 		if r.Header.Get("X-Sfs-Replica") != "" {
 			err = cs.putLocalF(sha, b, false, false, fc)

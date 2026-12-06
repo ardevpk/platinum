@@ -34,6 +34,11 @@ type freshChunk struct {
 	raw   []byte
 	bare  bool   // stored as its raw bytes because they do not compress
 	state []byte // sha256 state after raw (nil: unknown)
+	// base: the chunk a delta PUT laid its ranges over ("" none), and the
+	// extent [lo, hi) of the ranges: outside it raw is base's bytes, so
+	// the upload reuses base's FastCDC pieces there (delta.go reuseCuts)
+	base   string
+	lo, hi int
 }
 
 // freshMax bounds the raw bytes held for queued uploads, across every org
