@@ -137,6 +137,15 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 	}
 }
 
+// storing: a put is storing sha's local copy now (a retried upload of an
+// overlapped PUT, store.go putOverlapped, may run before the copy is
+// there: it is not "gone", it is not there yet).
+func (s *ChunkStore) storing(sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.publishing[sha] != nil
+}
+
 // storedSize: a queued chunk's local size (its stored form; 0 if unknown).
 func (s *ChunkStore) storedSize(sha string) int64 {
 	s.mu.Lock()
@@ -170,7 +179,7 @@ func (s *ChunkStore) uploadBatch(shas []string) {
 		}
 		if err != nil {
 			c.err = fmt.Errorf("local copy: %w", err)
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) && !s.storing(sha) {
 				// gone locally (dropped by hand): nothing to upload
 				c.err, c.done = nil, true
 			}

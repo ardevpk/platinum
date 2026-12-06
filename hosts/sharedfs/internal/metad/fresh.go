@@ -42,12 +42,16 @@ const freshMax = 256 << 20
 
 var freshTotal atomic.Int64
 
-func (s *ChunkStore) addFresh(sha string, fc *freshChunk) {
+func (s *ChunkStore) addFresh(sha string, fc *freshChunk) { s.keepFresh(sha, fc) }
+
+// keepFresh is addFresh, reporting whether fc was kept (false: one is
+// kept already, or the budget is spent).
+func (s *ChunkStore) keepFresh(sha string, fc *freshChunk) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := int64(len(fc.raw))
 	if s.fresh[sha] != nil || freshTotal.Load()+n > freshMax {
-		return
+		return false
 	}
 	if s.fresh == nil {
 		s.fresh = map[string]*freshChunk{}
@@ -55,6 +59,7 @@ func (s *ChunkStore) addFresh(sha string, fc *freshChunk) {
 	s.fresh[sha] = fc
 	s.freshBytes += n
 	freshTotal.Add(n)
+	return true
 }
 
 // takeFresh hands the upload what the chunk's PUT kept, once.
