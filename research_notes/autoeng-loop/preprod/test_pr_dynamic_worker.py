@@ -445,6 +445,37 @@ class QueueOrder(unittest.TestCase):
         finally:
             w.GATES_ONLY = saved
 
+    def test_an_idle_lane_gates_mains_head_once_when_switched_on(self):
+        head = "e" * 40
+        saved = (w.GATE_MAIN_HEAD, w.main_head)
+        w.GATE_MAIN_HEAD = os.path.join(self.gres, "gate-main-head")
+        w.main_head = lambda: head
+        try:
+            self.assertEqual(self.drain(), [])                     # switch off: nothing
+            open(w.GATE_MAIN_HEAD, "w").close()
+            self.assertEqual(self.drain(), [("gate", head)])       # on: main's head, once
+            self.assertEqual(self.drain(), [("gate", head)])       # gated: not again
+        finally:
+            w.GATE_MAIN_HEAD, w.main_head = saved
+
+    def test_a_queued_release_gate_goes_before_mains_head(self):
+        head, g = "e" * 40, "9" * 40
+        self.put(self.gq, g, 60)
+        saved = (w.GATE_MAIN_HEAD, w.main_head)
+        w.GATE_MAIN_HEAD = os.path.join(self.gres, "gate-main-head")
+        open(w.GATE_MAIN_HEAD, "w").close()
+        w.main_head = lambda: head
+        try:
+            self.assertEqual(self.drain(), [("gate", g), ("gate", head)])
+        finally:
+            w.GATE_MAIN_HEAD, w.main_head = saved
+
+    def test_gate_knobs_pass_only_the_gates_own_settings(self):
+        env = {"PT_GATE_HEAVY_PARALLEL": "8", "PT_PROOF_PARALLEL": "6", "PT_GATE_SERIAL_POOL": "3",
+               "PATH": "/x", "PT_GATE_BAD": "a b; rm", "AWS_SECRET_ACCESS_KEY": "s"}
+        self.assertEqual(w.gate_knobs(env), {"PT_GATE_HEAVY_PARALLEL": "8", "PT_PROOF_PARALLEL": "6",
+                                             "PT_GATE_SERIAL_POOL": "3"})
+
     def test_take_turns_restores_the_old_order(self):
         w.TAKE_TURNS = True
         try:

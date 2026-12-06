@@ -1296,6 +1296,7 @@ def run_gate(sha, key=None):
     env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8",
            "BENCH": "local", "GATE_REPO": GREPO, "REMOTE": "origin", "PROD_SNAPSHOT": SNAP,
            "BUILD_NATIVE_AS": USER, "GIGA_FROM": "candidate", "TMPDIR": BUILD}
+    env.update(gate_knobs())
     sh(["install", "-d", "-m", "711", BUILD])
     log(f"gate {sha[:9]}: preprod-gate.sh (log {logp})")
     with open(logp, "w") as lf:
@@ -1308,6 +1309,46 @@ def run_gate(sha, key=None):
     state, desc = gate_classify(text)
     m = re.search(r"report: (\S+)/report\.html", text)
     return state, desc, {"log": logp, "run_dir": m.group(1) if m else None}
+
+
+def gate_knobs(environ=None):
+    """The gate's tuning from the worker's own environment (systemd drop-ins): PT_GATE_* and PT_PROOF_*. The gate
+    runs with a clean environment, so on 2026-12-06 PT_GATE_HEAVY_PARALLEL=8 and PT_PROOF_PARALLEL=6 set on the
+    worker never reached gate b3a3f49cb (heavy 6, proof 4 wide). Names and values are plain [A-Z0-9_] / digits."""
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in environ.items()
+            if re.fullmatch(r"PT_(GATE|PROOF)_[A-Z0-9_]+", k) and re.fullmatch(r"[0-9A-Za-z_.:-]{1,64}", v)}
+
+
+# While this file exists an idle lane gates main's newest commit (once per commit), so the next release usually
+# finds its commit already gated instead of starting a ~40 min gate after staging moves. A release gate queued
+# for staging still goes first whenever it is due before this starts.
+GATE_MAIN_HEAD = "/var/lib/pr-dynamic/gate-main-head"
+
+
+def main_head():
+    """origin/main in the gate's clone, fetched now; None when it cannot be read."""
+    try:
+        gate_repo()
+    except Infra as e:
+        log(f"gate main head: {e}")
+        return None
+    r = sh(["git", "-C", GREPO, "rev-parse", "refs/remotes/origin/main"])
+    sha = r.stdout.strip() if r.returncode == 0 else ""
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+def queue_main_head():
+    """Queue main's head for a gate when the switch is on, nothing is queued and it has no result yet. True if queued."""
+    if not os.path.exists(GATE_MAIN_HEAD) or gate_queued(now=float("inf")):
+        return False
+    sha = main_head()
+    if not sha or gate_result(sha).get("state") in ("success", "failure", "running", "error"):
+        return False
+    os.makedirs(GQ, exist_ok=True)
+    open(os.path.join(GQ, sha), "w").close()
+    log(f"gate {sha[:9]}: main's head queued on an idle lane ({GATE_MAIN_HEAD})")
+    return True
 
 
 def gate_pass(before=None):
@@ -1477,6 +1518,9 @@ def one_pass():
         set_last_kind("pr")
         return True                 # one head per pass
     if gate_pass():
+        set_last_kind("gate")
+        return True
+    if queue_main_head() and gate_pass():
         set_last_kind("gate")
         return True
     return False
