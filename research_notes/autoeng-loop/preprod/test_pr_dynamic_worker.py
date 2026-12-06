@@ -425,6 +425,20 @@ class QueueOrder(unittest.TestCase):
             self.put(self.gq, sha, 300 - i)
         self.assertEqual(self.drain(), [("gate", g[0]), ("gate", g[1]), ("pr", 3200, h[0]), ("pr", 3201, h[1])])
 
+    def test_gates_only_runs_the_gates_and_leaves_the_heads_queued(self):
+        a, g = "a" * 40, "9" * 40
+        self.put(self.q, f"3145-{a}", 2220)
+        self.put(self.gq, g, 1440)
+        saved, w.GATES_ONLY = w.GATES_ONLY, os.path.join(self.gres, "gates-only")
+        try:
+            open(w.GATES_ONLY, "w").close()
+            self.assertEqual(self.drain(), [("gate", g)])
+            self.assertTrue(os.path.exists(os.path.join(self.q, f"3145-{a}")))   # still queued, untouched
+            os.unlink(w.GATES_ONLY)
+            self.assertEqual(self.drain(), [("gate", g), ("pr", 3145, a)])
+        finally:
+            w.GATES_ONLY = saved
+
     def test_take_turns_restores_the_old_order(self):
         w.TAKE_TURNS = True
         try:

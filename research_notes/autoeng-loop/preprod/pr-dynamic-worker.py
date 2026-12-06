@@ -1429,6 +1429,11 @@ REGRESS_MAX_WAIT_S = 2 * 3600
 # 17:30 that day, #4117 and #4126 among them already merged. PT_LANE_TAKE_TURNS=1 restores the turns.
 TAKE_TURNS = os.environ.get("PT_LANE_TAKE_TURNS") == "1"
 
+# While this file exists the lane runs release gates only: queued PR heads stay queued, untouched, and run once it
+# is removed. A PR's lane run gates nothing since #4170, and each one held the lane ~45 min that a gate arriving
+# mid-run waited out. Read every pass, so it turns on and off without a restart.
+GATES_ONLY = "/var/lib/pr-dynamic/gates-only"
+
 
 def one_pass():
     # When release gates and PR heads both wait, they take turns: a gate never waits behind more than one PR
@@ -1445,6 +1450,8 @@ def one_pass():
     heads = sorted(pr_heads(), key=lambda h: (not prio_of(h[3]),
                                               mode_of(h[3]) == "regress" and now - h[0] < REGRESS_MAX_WAIT_S, h[0]))
     heads = [h for h in heads if not settled_without_lane(h[1], h[2], h[3], now=now)]
+    if os.path.exists(GATES_ONLY):
+        heads = []
     gates = gate_queued()
     if heads and gates and TAKE_TURNS:
         last = last_kind()
