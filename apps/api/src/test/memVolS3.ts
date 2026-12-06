@@ -13,12 +13,16 @@ export class MemVolS3 implements VolS3 {
   readonly heads: string[] = [];
   /** Keys whose reads throw a 503 (not a 404): the store does not answer. */
   readonly failing = new Set<string>();
+  /** Runs before a whole-object read of the key answers: something else moving meanwhile. */
+  readonly onGet = new Map<string, () => Promise<void>>();
   readonly cfg = { bucket: 'mem', endpoint: 'http://mem.invalid', access: 'a', secret: 's', region: 'us-east-1', prefix: 'prod' };
 
   readonly client = {
     file: (key: string) => ({
       arrayBuffer: async () => {
         this.gets.push(key);
+        const hook = this.onGet.get(key);
+        if (hook) { this.onGet.delete(key); await hook(); }
         if (this.failing.has(key)) throw Object.assign(new Error('503 ServiceUnavailable'), { code: 'ServiceUnavailable' });
         const o = this.objects.get(key);
         if (!o) throw notFound();

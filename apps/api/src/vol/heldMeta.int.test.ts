@@ -213,3 +213,31 @@ dbTest('past the ceiling the oldest checked bodies go first; one never checked s
   expect((await rows(checked)).length).toBe(0);
   expect((await rows(fresh)).length).toBe(2);
 });
+
+dbTest('a purge or an index repair while the check reads is seen before anything is written back', async () => {
+  // The purge of a deleted volume sets purged_at with no expired_at first, and deletes the files.
+  const purged = await heldCommit('6');
+  await meta.flushCommitMeta({ id: purged.commitId, volumeId: purged.volumeId, orgId });
+  mem.objects.delete(mapKey(purged));
+  mem.onGet.set(mapKey(purged), async () => { await pg`UPDATE volume_commits SET purged_at = now() WHERE id = ${purged.commitId}`; });
+  // Index repair moves the row to the stored index.bin while the held one is checked.
+  const repaired = await heldCommit('7');
+  const recorded = new TextEncoder().encode('index recorded');
+  const stored = new TextEncoder().encode('index stored by a retry');
+  await pg`UPDATE volume_commits SET index_sha = ${hash(recorded)} WHERE id = ${repaired.commitId}`;
+  await pg`INSERT INTO volume_commit_meta (commit_id, volume_id, org_id, kind, sha, body)
+           VALUES (${repaired.commitId}, ${repaired.volumeId}, ${orgId}, 'index', ${hash(recorded)}, ${Buffer.from(recorded)})`;
+  await meta.flushCommitMeta({ id: repaired.commitId, volumeId: repaired.volumeId, orgId });
+  const indexKey = `${realS3.commitDir(mem.cfg, orgId, repaired.volumeId, repaired.commitId)}index.bin`;
+  mem.put(indexKey, stored);
+  mem.onGet.set(indexKey, async () => { await pg`UPDATE volume_commits SET index_sha = ${hash(stored)} WHERE id = ${repaired.commitId}`; });
+  await due(purged, 1.1);
+  await due(repaired, 1.1);
+  const puts = mem.puts.length;
+  const r = await meta.verifyHeldMeta();
+  expect(r.lost).toBe(0);
+  expect(mem.puts.slice(puts)).toEqual([]);
+  expect(Buffer.from(mem.objects.get(indexKey)!.body).equals(Buffer.from(stored))).toBe(true);
+  expect((await rows(purged)).filter((x: any) => x.kind === 'maps').length).toBe(0);
+  expect((await rows(repaired)).map((x: any) => x.kind)).not.toContain('index');
+});

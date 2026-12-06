@@ -114,9 +114,10 @@ const META_RECHECK_MS = 10 * 60_000;
 /** A check the bucket did not answer (throttled, 5xx) looks again this soon. */
 const META_RETRY_MS = 5 * 60_000;
 /**
- * The table's ceiling. Past it the oldest bodies that passed at least one
- * check go first, before their 48 h. Prod 2026-12-07: about 52 kB stored per
- * commit at ~136k commits a day, so a 48 h hold is about 14 GB.
+ * The held bodies' ceiling (their stored bytes). Past it the oldest bodies
+ * that passed at least one check go first, before their 48 h. Prod
+ * 2026-12-07: about 48 kB stored per commit at ~136k commits a day, so a
+ * 48 h hold is about 13 GB.
  */
 export const META_HOLD_MAX_BYTES = 24 * 2 ** 30;
 
@@ -423,21 +424,32 @@ export async function verifyHeldMeta(o: { limit?: number; parallel?: number; max
       await db.update(volumeCommitMeta).set({ checks, checkAt: after(r, due) }).where(where(r));
       return;
     }
-    // Gone or wrong: put the held bytes back. They hash to the row's sha
-    // (checked on the way in), so this writes nothing but the object's own
-    // bytes under its own name.
+    // Gone or wrong. Read the commit and the held row again first: a purge,
+    // a redaction or an index repair since the batch was read means the
+    // object is meant to be gone or different, and writing it back would
+    // undo that.
+    const [now] = (await db.execute(sql`
+      SELECT m.body, c.image_sha AS c_image, c.index_sha AS c_index,
+             (c.id IS NULL OR c.expired_at IS NOT NULL OR c.purged_at IS NOT NULL) AS c_gone
+        FROM volume_commit_meta m LEFT JOIN volume_commits c ON c.id = m.commit_id
+       WHERE m.commit_id = ${r.commit_id} AND m.kind = ${r.kind} AND m.sha = ${r.sha}`)) as unknown as Array<{ body: Uint8Array; c_image: string | null; c_index: string | null; c_gone: boolean }>;
+    if (!now || now.c_gone || (r.kind === 'image' && now.c_image !== r.sha) || (r.kind === 'index' && now.c_index !== r.sha)) {
+      if (now) await drop(r);
+      out.dropped++;
+      return;
+    }
+    // Put the held bytes back. They hash to the row's sha (checked on the
+    // way in), so this writes nothing but the object's own bytes under its
+    // own name.
     out.lost++;
     const why = stored ? `holds ${stored.length} bytes that do not hash to it` : 'is missing';
-    const [held] = await db.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta).where(where(r)).limit(1);
     let healed = false;
-    if (held) {
-      try {
-        await withS3Retry(() => putObject(s3, key, new Uint8Array(held.body)));
-        const back = await getObject(s3, key);
-        healed = !!back && storedHolds(back, r.sha);
-      } catch (e: any) {
-        console.error(`[vol] held metadata ${key}: writing the held copy back failed: ${e?.message ?? e}`);
-      }
+    try {
+      await withS3Retry(() => putObject(s3, key, new Uint8Array(now.body)));
+      const back = await getObject(s3, key);
+      healed = !!back && storedHolds(back, r.sha);
+    } catch (e: any) {
+      console.error(`[vol] held metadata ${key}: writing the held copy back failed: ${e?.message ?? e}`);
     }
     if (healed) out.healed++;
     lostRows.push({ r, healed, why });
@@ -458,24 +470,33 @@ export async function verifyHeldMeta(o: { limit?: number; parallel?: number; max
       objects: lostRows.slice(0, 20).map((x) => `${x.r.org_id}/${x.r.kind}/${x.r.sha}${x.healed ? '' : ' (NOT restored)'}`),
     });
   }
-  out.pruned += await pruneHeldMetaOverCap(o.maxBytes ?? META_HOLD_MAX_BYTES);
+  out.pruned += await pruneHeldMetaOverCap(o.maxBytes ?? META_HOLD_MAX_BYTES, o.maxBytes !== undefined);
   return out;
 }
 
+/** When the held bytes were last measured (pruneHeldMetaOverCap). */
+let lastSizeCheck = 0;
+const SIZE_CHECK_MS = 10 * 60_000;
+
 /**
  * Past the ceiling, drop the oldest bodies that passed at least one check,
- * 5,000 a call, and say so: the hold is shorter than it should be. A body
- * that never passed one stays whatever the size.
+ * and say so: the hold is shorter than it should be. A body that never
+ * passed one stays whatever the size. The live bytes are summed (the stored
+ * size of each body, read from the row without its TOAST data), not the
+ * table's file size: a delete never shrinks the file, so measured that way
+ * the prune would go on until no checked row was left. Every 10 minutes.
  */
-async function pruneHeldMetaOverCap(maxBytes: number): Promise<number> {
-  const [size] = await db.execute(sql`SELECT pg_total_relation_size('volume_commit_meta')::bigint AS b`) as unknown as Array<{ b: string | number }>;
+async function pruneHeldMetaOverCap(maxBytes: number, force = false): Promise<number> {
+  if (!force && Date.now() - lastSizeCheck < SIZE_CHECK_MS) return 0;
+  lastSizeCheck = Date.now();
+  const [size] = await db.execute(sql`SELECT COALESCE(sum(pg_column_size(body)), 0)::bigint AS b FROM volume_commit_meta`) as unknown as Array<{ b: string | number }>;
   const bytes = Number(size?.b ?? 0);
   if (bytes <= maxBytes) return 0;
   const gone = await db.execute(sql`
     DELETE FROM volume_commit_meta m USING (
       SELECT commit_id, kind, sha FROM volume_commit_meta
        WHERE flushed_at IS NOT NULL AND checks >= 1 AND lost_at IS NULL
-       ORDER BY flushed_at LIMIT 5000) d
+       ORDER BY flushed_at LIMIT 20000) d
      WHERE m.commit_id = d.commit_id AND m.kind = d.kind AND m.sha = d.sha
     RETURNING 1`) as unknown as unknown[];
   captureMessage('volume held metadata past its ceiling', 'warning', { alertKey: 'vol_meta_hold_over_cap', bytes, maxBytes, dropped: gone.length });
