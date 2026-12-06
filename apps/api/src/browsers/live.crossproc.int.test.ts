@@ -124,6 +124,9 @@ afterAll(async () => {
 });
 
 type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
+/** Why an agent's command was refused: a CDP error, or for its script (Runtime.evaluate, callFunctionOn)
+ *  the exception it is answered as throwing (liveScope.ts thrownAnswer, #4029). */
+const refusal = (r: Msg): string | undefined => r.error?.message ?? r.result?.exceptionDetails?.text;
 async function cdp(url: string, onEvent: (m: Msg) => void = () => {}) {
   const w = new WebSocket(url);
   await new Promise((r, j) => { w.onopen = r; w.onerror = () => j(new Error('no connection')); });
@@ -269,7 +272,7 @@ async function personTypes(name: string, env: Record<string, string>, during: Du
     expect(late).toEqual([]);
     expect(leaked).toEqual([]);
     person.close();
-    return { b, sbx, hid, secret, frames, logs, extra, targetId, writtenAt, sentAt, everFenced };
+    return { b, sbx, hid, secret, frames, logs, extra, targetId, writtenAt, sentAt, everFenced, gatedAt };
   } finally {
     await cleanUp(sbx, rec);
     agent.close();
@@ -297,10 +300,14 @@ test.skipIf(!hasDb)('the ack verdict on real rows: a read that began at or after
     await put(_test.ackKey, { read_at: t.old, idle: false });
     expect(await allow()).toBe(true);
     // The row's own times come back with the verdict.
-    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: true, writtenAt: t.w, inputAt: t.later });
+    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: true, writtenAt: t.w, inputAt: t.later, due: false, waitingOn: [] });
     // Another process whose last read began a microsecond before the write: held; at the write: open.
     await put(`${ACK}xp.a`, { read_at: t.before, idle: false });
     expect(await allow()).toBe(false);
+    // The rows the check waits on are named, with their read and their age, for the hold's log line.
+    const named = (await _test.acksAllow(sbx, hid)).waitingOn ?? [];
+    expect(named).toHaveLength(1);
+    expect(named[0]).toMatch(new RegExp(`^xp\\.a read ${t.before.replace(/[.+]/g, '\\$&')}, written \\d+ ms ago$`));
     await put(`${ACK}xp.a`, { read_at: t.w, idle: false });
     expect(await allow()).toBe(true);
     // A row written just now whose read is a minute old (written before a read, after a pause): held.
@@ -428,17 +435,29 @@ test.skipIf(!run)('a healthy database: the other process reads and acks the hand
 }, 30_000 * RUNS);
 
 test.skipIf(!run)('region_state locked from just after the write for 3.5 s: the input waits for the other process\'s ack, which lands after the lock; nothing is fenced', async () => {
-  const r = await personTypes('locked 3.5 s', {}, async () => {
-    const lock = await lockRegionState(3500);
-    return { lockedAt: lock.lockedAt, releasedAt: await lock.released };
-  });
-  const x = r.extra as { lockedAt: number; releasedAt: number };
-  console.log(`[live xp] locked 3.5 s: lock from ${x.lockedAt - r.writtenAt} to ${x.releasedAt - r.writtenAt} ms; the input went through ${firstInputAt - x.releasedAt} ms after it`);
-  expect(x.releasedAt - x.lockedAt).toBeGreaterThanOrEqual(3400);
-  expect(firstInputAt).toBeGreaterThan(x.releasedAt);
-  // A stall well under FENCE_AFTER_MS holds no agent: the other process was never fenced.
-  expect(r.everFenced).toBe(false);
-}, 40_000);
+  // The lock is taken just after the write; the other process polls at a random point of its cycle. When
+  // its poll lands in between (CI 12-04: read at 13 ms, lock at 29 ms), it reads and acks before the lock,
+  // and the input rightly opens then: personTypes has checked that every attempt held the agent first and
+  // leaked nothing. That attempt does not test the lock, so the case runs again, at most 4 times.
+  for (let attempt = 1; ; attempt++) {
+    const r = await personTypes('locked 3.5 s', {}, async () => {
+      const lock = await lockRegionState(3500);
+      return { lockedAt: lock.lockedAt, releasedAt: await lock.released };
+    });
+    const x = r.extra as { lockedAt: number; releasedAt: number };
+    // A stall well under FENCE_AFTER_MS holds no agent: the other process was never fenced.
+    expect(r.everFenced).toBe(false);
+    if (r.gatedAt < x.lockedAt && attempt < 4) {
+      console.log(`[live xp] locked 3.5 s, attempt ${attempt}: the other process read the handoff at ${r.gatedAt - r.writtenAt} ms, before the lock at ${x.lockedAt - r.writtenAt} ms; again`);
+      continue;
+    }
+    console.log(`[live xp] locked 3.5 s: lock from ${x.lockedAt - r.writtenAt} to ${x.releasedAt - r.writtenAt} ms; the input went through ${firstInputAt - x.releasedAt} ms after it`);
+    expect(r.gatedAt).toBeGreaterThanOrEqual(x.lockedAt);
+    expect(x.releasedAt - x.lockedAt).toBeGreaterThanOrEqual(3400);
+    expect(firstInputAt).toBeGreaterThan(x.releasedAt);
+    break;
+  }
+}, 160_000);
 
 test.skipIf(!run)('the poll\'s answers landing 2.5 s late from just before the write: the other process holds the agent before the input goes through', async () => {
   await personTypes('slow poll', {}, async () => {}, async (port) => { await fetch(`http://127.0.0.1:${port}/slow?ms=2500`); });
@@ -471,7 +490,7 @@ test.skipIf(!run)('a process that went idle (its last CDP connection closed) hol
     // Its next agent connection waits for a read (its row written first), as at a cold start: held for the handoff.
     const again = await cdp(`ws://127.0.0.1:${b.port}/?sbx=${sbx}`);
     const a2 = (await again.call('Target.attachToTarget', { targetId, flatten: true })).result.sessionId as string;
-    expect((await again.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a2)).error?.message).toContain(`a person has control of this browser (handoff ${hid})`);
+    expect(refusal(await again.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a2))).toContain(`a person has control of this browser (handoff ${hid})`);
     again.close(); person.close();
   } finally {
     await cleanUp(sbx, rec);
@@ -521,9 +540,11 @@ test.skipIf(!run)('a process that starts cold during a stall opens the agent hel
     const person = await cdp(`ws://127.0.0.1:${cp.port}/?sbx=${sbx}&h=${hid}`);
     const s = (await person.call('Target.attachToTarget', { targetId, flatten: true })).result.sessionId as string;
     expect((await person.call('Input.insertText', { text: secret }, s)).error).toBeUndefined();
-    // The stall, and a process that has never read starting in it.
+    // The stall, and a process that has never read starting in it. Its agent's commands wait 300 ms
+    // each for a first read (liveRelay AGENT_WAIT_MS is 5 s), so all of them meet the stall itself
+    // and are refused as fenced, not held by a read that landed after it.
     const lock = await lockRegionState(6000);
-    const b = await otherProcess();
+    const b = await otherProcess({ AGENT_WAIT_MS: '300' });
     const t0 = Date.now();
     const agent = await cdp(`ws://127.0.0.1:${b.port}/?sbx=${sbx}`);
     const openedMs = Date.now() - t0;
@@ -539,11 +560,11 @@ test.skipIf(!run)('a process that starts cold during a stall opens the agent hel
     for (let i = 0; i < 50 && !b.lines.some((l) => l.startsWith(`GATE ${sbx} ${hid} `)); i++) await Bun.sleep(100);
     const after = await tries();
     console.log(`[live xp] cold during a stall: agent connected in ${openedMs} ms (fenced at ${b.at('FENCED ') - t0} ms), attach ${a ? 'kept' : 'refused'}; `
-      + `during the stall ${stalled.filter((r) => r.error).length}/3 refused (${String(stalled[0]?.error?.message).slice(0, 120)}...); `
-      + `read the handoff ${b.at(`GATE ${sbx} ${hid} `) - releasedAt} ms after the lock went; then ${after.filter((r) => r.error).length}/3 refused`);
+      + `during the stall ${stalled.filter((r) => refusal(r)).length}/3 refused (${String(refusal(stalled[0])).slice(0, 120)}...); `
+      + `read the handoff ${b.at(`GATE ${sbx} ${hid} `) - releasedAt} ms after the lock went; then ${after.filter((r) => refusal(r)).length}/3 refused`);
     expect(a).toBeDefined();
-    expect(stalled.every((r) => r.error?.message?.includes('cannot rule out that a person has control of this browser'))).toBe(true);
-    expect(after.every((r) => r.error?.message?.includes(`a person has control of this browser (handoff ${hid})`))).toBe(true);
+    expect(stalled.every((r) => refusal(r)?.includes('cannot rule out that a person has control of this browser'))).toBe(true);
+    expect(after.every((r) => refusal(r)?.includes(`a person has control of this browser (handoff ${hid})`))).toBe(true);
     expect(JSON.stringify([...stalled, ...after])).not.toContain(secret);
     agent.close(); person.close(); await b.stop();
   } finally {
