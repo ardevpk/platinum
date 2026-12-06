@@ -129,9 +129,10 @@ describe('cacheSwitches: what run-job.sh is sent', () => {
   });
 
   dbTest('each cache by its own switch, and its kill switch takes it off again', async () => {
+    // The Docker mirror goes only to a VM whose host is known to serve it (the next test): none here.
     await caches({ actions: { on: true }, releases: { on: true, redirect: true }, dockerMirror: 'https://mirror.example:5000' });
     expect(await cacheSwitches(repoVm())).toEqual({
-      CI_ACTION_CACHE: '1', CI_RELEASE_CACHE: '1', CI_RELEASE_REDIRECT: '1', CI_DOCKER_MIRROR: 'https://mirror.example:5000',
+      CI_ACTION_CACHE: '1', CI_RELEASE_CACHE: '1', CI_RELEASE_REDIRECT: '1',
     });
     // redirect needs the release cache itself.
     await caches({ actions: { on: false }, releases: { on: false, redirect: true } });
@@ -158,6 +159,31 @@ describe('cacheSwitches: what run-job.sh is sent', () => {
     expect(await cacheSwitches({ ...repoVm(), sandboxId: 'sbx_not_there' })).toEqual({ CI_ACTION_CACHE: '1' });
     await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
     expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({ CI_ACTION_CACHE: '1' });
+  });
+
+  dbTest('CI_DOCKER_MIRROR only to a VM whose host offers the mirror\'s port to guests, enforcing and fresh', async () => {
+    const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });
+    sbxIds.push(id);
+    const report = async (gi: unknown) => {
+      await pg!`UPDATE hosts SET metadata = ${pg!.json({ guestInput: gi, guestInputAt: new Date().toISOString() } as any)} WHERE id = ${HOST}`;
+    };
+    await caches({ dockerMirror: 'http://10.42.0.1:5000' });
+    await report({ mode: 'enforce', tag: 't', extraTcp: ['5000', '7470'] });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({ CI_RUNNER_CACHE: '1', CI_DOCKER_MIRROR: 'http://10.42.0.1:5000' });
+    // A host that runs no mirror: the image's mirror comes out, so pulls go to Docker Hub at once.
+    await report({ mode: 'enforce', tag: 't', extraTcp: ['7470'] });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({ CI_RUNNER_CACHE: '1' });
+    // Audit mode says nothing about what the host runs.
+    await report({ mode: 'audit', tag: 't', extraTcp: ['5000'] });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({});
+    // No sandbox given, or a host not known.
+    await report({ mode: 'enforce', tag: 't', extraTcp: ['5000'] });
+    expect(await cacheSwitches(repoVm())).toEqual({});
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: 'sbx_not_there' })).toEqual({});
+    // The mirror off: nothing, whatever the host offers.
+    await caches({ dockerMirror: '' });
+    expect(await cacheSwitches({ ...repoVm(), sandboxId: id })).toEqual({ CI_RUNNER_CACHE: '0' });
+    await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
   });
 
   dbTest('git: every repository with no list; the listed ids and owners with one; an organization runner at job start', async () => {
