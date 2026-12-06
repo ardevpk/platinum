@@ -514,6 +514,8 @@ const CHECK_KEYS = [
   'runnerControllerAgeSec', 'runnerQueueP90Sec', 'runnerOrgsAtCap', 'runnerCapDetail',
   // Held commit metadata the bucket lost (vol/meta.ts verifyHeldMeta, 2026-12-07).
   'volMetaLost',
+  // Objects the volume scrub found missing with no copy to write back (vol/scrub.ts).
+  'volObjectsMissing',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1361,6 +1363,7 @@ describe('volumes v1 alerts', () => {
     [{ volSweepAborted: 2 }, 'vol_sweep_aborted'],
     [{ volMetaFlushLag: 1 }, 'vol_meta_flush_lag'],
     [{ volMetaLost: 1 }, 'vol_meta_lost'],
+    [{ volObjectsMissing: 2 }, 'vol_object_missing'],
     [{ volFastAckPendingStale: 1 }, 'vol_fast_ack_pending_age'],
     [{ volFastAckLost: 1 }, 'vol_fast_ack_lost'],
   ];

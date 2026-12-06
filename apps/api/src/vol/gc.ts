@@ -2603,6 +2603,12 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     const r = await verifyHeldMeta();
     if (r.lost || r.retried) console.log(`[vol] held metadata: checked=${r.checked} passed=${r.passed} lost=${r.lost} healed=${r.healed} dropped=${r.dropped} pruned=${r.pruned} retried=${r.retried}`);
   });
+  // The scrub (vol/scrub.ts): recent commits and every head checked against
+  // the bucket, about 20 requests a second, so a lost object pages in minutes.
+  every(60_000, 'scrub', async () => {
+    const r = await (await import('./scrub')).runScrub();
+    if (r.missing || r.wrapped) console.log(`[vol-scrub] commits=${r.commits} heads=${r.heads} objects=${r.objects} requests=${r.requests} missing=${r.missing} healed=${r.healed}${r.wrapped ? ' (pass done)' : ''}`);
+  });
   // Optional mounts the control plane holds (vol/optionalMounts.ts): retried
   // with backoff and attached once they can be. A short tick: a held mount is
   // a sandbox running without a folder its caller asked for.

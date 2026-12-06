@@ -543,6 +543,12 @@ export interface Metrics {
    * back). Optional: 0 before 0244.
    */
   volMetaLost?: number;
+  /**
+   * Objects the volume scrub (vol/scrub.ts) found missing and could not write
+   * back from a held copy: region_state 'vol.scrub' -> missing. Optional: 0
+   * before the scrub ran.
+   */
+  volObjectsMissing?: number;
   volRpoBreached?: number;
   /** Of those, the ones unsaved for longer than volRpoPageX * volRpoTargetS. */
   volRpoBreachedLong?: number;
@@ -2174,6 +2180,8 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
            ORDER BY (v->>'waiting')::int DESC LIMIT 3) d), '') AS n`],
     // One probe of the partial lost_at index (0244): rows a check found lost.
     ['volMetaLost', sql`SELECT count(*)::int AS n FROM volume_commit_meta WHERE lost_at > now() - interval '24 hours'`],
+    ['volObjectsMissing', sql`SELECT COALESCE((SELECT CASE WHEN jsonb_typeof(value->'missing') = 'array' THEN jsonb_array_length(value->'missing') END
+          FROM region_state WHERE key = 'vol.scrub'), 0)::int AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
@@ -3028,6 +3036,11 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `lines name every key and whether it was restored. Other objects written at the same time may be gone too and have no held copy: `
         + `check the provider's status. SELECT org_id, volume_id, commit_id, kind, sha, lost_at, checks FROM volume_commit_meta `
         + `WHERE lost_at > now() - interval '24 hours'` });
+  if ((m.volObjectsMissing ?? 0) > 0)
+    alerts.push({ key: 'vol_object_missing', severity: 'critical', count: m.volObjectsMissing!,
+      message: `the volume scrub found ${m.volObjectsMissing} object(s) a live commit references missing from object storage, with no held copy `
+        + `to write back: those commits do not read. The leader's '[vol-scrub] MISSING' lines name each key; a host's map cache `
+        + `(/var/platinum/data/vol/maps, images) or its L1 may still hold one. SELECT value->'missing' FROM region_state WHERE key = 'vol.scrub'` });
   if (m.volFastAckPendingStale > 0)
     alerts.push({ key: 'vol_fast_ack_pending_age', severity: 'warning', count: m.volFastAckPendingStale,
       message: `${m.volFastAckPendingStale} volume(s) have fast-acked blocks that are not in S3 after 5 minutes: they exist only on the writing `
