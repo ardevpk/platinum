@@ -113,6 +113,20 @@
    "detail": "rig A/B, same hour: fsync p50 4.16 (base) / 3.22 (+1+2) / 2.52 (+3) / 2.57 ms (all); SQLite DELETE 50.1 / 46.1 / 56.7 / 155.0 tx/s; WAL 90.7 / 98.0 / 89.7 / 289.6 tx/s",
    "source": "scratch runs base-r1, c12-r1, c3-r1, c4-r1 (sfsbench.py, flock /tmp/sfsperf.lock)",
    "result": "pass"
+  },
+  {
+   "kind": "bench",
+   "commit": "0bf951bb6ada1a0722c9d8d3fbbe488dfe8f8a6d",
+   "detail": "kill drill on the rig (client and metad on jang): kill -9 client, kill -9 metad, both at once, remount; 8,281 acknowledged 4 KiB fsyncs read back on the same mount and on a fresh mount: 0 lost or torn (+1+2: 8,158 / 0; +3: 8,237 / 0)",
+   "source": "scratch runs drill-c4b, drill-c12, drill-c3 (sfsbench.py drill-writer / drill-verify, flock /tmp/sfsperf.lock)",
+   "result": "pass"
+  },
+  {
+   "kind": "bench",
+   "commit": "0bf951bb6ada1a0722c9d8d3fbbe488dfe8f8a6d",
+   "detail": "two clients on one SQLite DB (DELETE journal, synchronous=FULL), 2+1 concurrent writers for 30 s: integrity_check ok and every acknowledged commit present on both mounts, 0 locks lost; one writer alone 43.1 -> 78.1 tx/s",
+   "source": "scratch runs sqB-base, sqB-c4 (sqlw.py, flock /tmp/sfsperf.lock)",
+   "result": "pass"
   }
  ],
  "not_measured": [
