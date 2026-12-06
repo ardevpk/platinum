@@ -1712,6 +1712,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var shas []string
 	var newLeaves []clist.Hash
 	var upload chan error
+	var needs []string // the chunk upload PUTs (for the batch's Needs)
 	var mergeFull bool
 	if fd.size <= wire2.InlineMax {
 		var need []int
@@ -1770,6 +1771,13 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		}
 		if len(fresh) > 0 && snap != nil {
 			upload = c.uploadAsync(snap, fd.deltas(shas, fresh))
+			if len(snap) == 1 {
+				// one chunk, PUT without a missing check (uploadSnap): the
+				// batch may name it while its PUT is in flight
+				for s := range snap {
+					needs = []string{s}
+				}
+			}
 		} else if len(fresh) > 0 {
 			if err := fd.upload(shas, fresh); err != nil {
 				c.logf("publish ino=%d upload: %v", fd.ino, err)
@@ -1803,7 +1811,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var in *wire2.Inode
 	var handled bool
 	var lerr syscall.Errno
-	in, handled, lerr = c.leasedPublish(req, upload) // not handled when multi-linked
+	in, handled, lerr = c.leasedPublish(req, upload, needs) // not handled when multi-linked
 	if handled && lerr == syscall.ENOENT {
 		// the inode is not in this mount's cache: an event of another
 		// mount's unlink or rename over it was applied while this close

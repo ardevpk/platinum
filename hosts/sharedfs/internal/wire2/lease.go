@@ -72,6 +72,11 @@ type ReqL struct {
 	// (RespL.LockRep, LockGen, LockNone, LockTTL). A metad that predates
 	// it ignores the field and answers without them.
 	LockReport bool `json:"lkrep,omitempty"`
+	// Needs (OBatch, to a metad whose hello said ChunkWait): chunks whose
+	// PUTs this client may still have in flight. metad commits the batch
+	// only once each is stored as durably as its PUT's answer says (it
+	// waits for those PUTs), so the batch need not wait for them first.
+	Needs []string `json:"nd,omitempty"`
 }
 
 // Create semantics (additive):

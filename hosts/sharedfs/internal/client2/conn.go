@@ -42,6 +42,9 @@ type conn struct {
 	lastRecv atomic.Int64 // unix ns of the last frame read (health.go)
 	// batchMark: the server marks lease-batch events (HelloOK.BatchMark)
 	batchMark atomic.Bool
+	// chunkWait: lease batches may name chunks still being PUT
+	// (HelloOK.ChunkWait, wire2 ReqL.Needs)
+	chunkWait atomic.Bool
 	credSent  string // the credential the live connection was given (wmu)
 	// storeID: the store the first connection was served (HelloOK.Store),
 	// sent on every later hello (dial only). refused: the last hello was
@@ -159,6 +162,7 @@ func (k *conn) dial() error {
 	k.hello = ok
 	k.credSent = h.Cred
 	k.batchMark.Store(ok.BatchMark)
+	k.chunkWait.Store(ok.ChunkWait && !k.c.noChunkWait.Load())
 	k.nc, k.bw = nc, bw
 	k.gen++
 	gen := k.gen

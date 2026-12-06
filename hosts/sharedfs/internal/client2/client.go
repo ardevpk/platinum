@@ -252,6 +252,7 @@ type Client struct {
 	noAppendOp      atomic.Bool                       // metad answered OAppend "unknown op": publish O_APPEND data instead
 	noChunkAppend   atomic.Bool                       // metad places appends only in inline files: publish O_APPEND data to a file with chunks
 	noMerge         atomic.Bool                       // metad refused a merge publish (EINVAL): classic publishes only (merge.go)
+	noChunkWait     atomic.Bool                       // tests: never name in-flight chunks in a batch (wait for uploads first)
 	noDelta         atomic.Bool                       // metad answered a delta PUT 400 (it predates them): whole chunks only
 	noCreateData    atomic.Bool                       // metad took no content on a create: create, then publish (ops.go createEntryWith)
 	testDropPublish atomic.Bool                       // tests: the next publish commits but its response is dropped
@@ -308,6 +309,7 @@ type stats struct {
 	createData     atomic.Int64 // shared creates that carried the file's content (one transaction, no publish)
 	patches        atomic.Int64 // publishes sent as a patch on the base list
 	deltaPuts      atomic.Int64 // chunks PUT as a delta on their base chunk (wire2/delta.go)
+	needBatches    atomic.Int64 // lease batches sent naming chunks still being PUT (ReqL.Needs)
 	patchStale     atomic.Int64 // patches refused (another writer's version): rebased and resent
 	merges         atomic.Int64 // merge publishes (merge.go)
 	fills          atomic.Int64 // unfilled chunks completed from their base (merge.go)

@@ -581,6 +581,9 @@ func (s *Server) httpHandler() http.Handler {
 			cs.deltas.Add(1)
 			fc.base, fc.lo, fc.hi = r.Header.Get(wire2.DeltaBaseHeader), int(dlo), int(dhi)
 		}
+		if h := testPutHold.Load(); h != nil {
+			(*h)(sha)
+		}
 		if r.Header.Get("X-Sfs-Replica") != "" {
 			err = cs.putLocalF(sha, b, false, false, fc)
 			w.Header().Set("X-Sfs-Durability", "node")
@@ -589,6 +592,9 @@ func (s *Server) httpHandler() http.Handler {
 			w.Header().Set("X-Sfs-Durability", cs.Durability())
 			if err == nil && fc != nil {
 				cs.noteRaw(sha, fc.raw) // the base of this file's next delta
+			}
+			if err == nil {
+				cs.noteAcked(sha) // a batch waiting for it may commit (chunkwait.go)
 			}
 		}
 		if errors.Is(err, ErrDiskLow) {
