@@ -281,11 +281,23 @@ func (d *Daemon) gcMaps(now time.Time, minAge time.Duration, limit int) int {
 			return 0
 		}
 	}
+	// An open that read a stale image since the listing refreshed its mtime
+	// (touchCached): it is kept, segments and all.
+	var gone []string
+	for _, name := range stale {
+		if st, err := os.Stat(filepath.Join(imgDir, name)); err == nil && now.Sub(st.ModTime()) < imageKeepAge {
+			if !mark(name) {
+				return 0
+			}
+			continue
+		}
+		gone = append(gone, name)
+	}
 	// A live image not in the cache names nothing here; one that is was marked above.
 	d.mapGCSegs = parsed
 
 	removed := 0
-	for _, name := range stale {
+	for _, name := range gone {
 		if removed >= limit || d.ctx.Err() != nil {
 			return removed
 		}
