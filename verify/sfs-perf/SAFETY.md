@@ -40,6 +40,8 @@ main de7a4fd7e). Logs: `jang:/srv/sfsperf/res/safety-1d33a0795043-20261205T*`.
 | `fdb` metad | **FAIL: cannot run** | SIGSEGV in `fdb_database_destroy` 0.1 s in. `fdbKV` takes `dbs[0]` from `fdb.OpenDatabase(clusterFile)`, which the Go binding caches per cluster file and shares across every KV in the process (`metad/kv_fdb.go:95-102`); each test's cleanup calls `kv.Close()` (`metad_test.go:89` -> `kv_fdb.go:474-477`), which destroys that shared handle under the next test. A test-harness problem: prod metad opens one KV per process. Until fixed, the metad suite on FDB gives no signal |
 | `fdb` checker | **PASS** (387 s incl. lock wait) | history checker on real FDB |
 | `fdb` checker/acked | **PASS** (1,069 s incl. lock wait) | acknowledged ops survive long partitions, client kills and conflicting writers, on real FDB |
-| `fdb` client2; `named` | **not finished** when this was written | still queued behind other agents' lock holders (run `safety.sh fdb named`; logs land in `jang:/srv/sfsperf/res/safety-*`) |
+| `fdb` client2 | **PASS** (1,758 s incl. lock wait) | the client suite on real FDB |
+| `named` memKV x3 | **PASS** (902 s) | LockFailover*, LockHostDeath*, NeverContradictServer, Acked*, CleanRun*, TimeTravel*, CheckerResolves*: `-race -count=3` |
+| `named` FDB x1 | **PASS** (1,543 s) | the same cases on real FDB |
 | `drill` | **PASS** | `results/drill-main-de7a4fd7e-plp.log`: 5,457 acknowledged 4 KiB fsyncs; `kill -9` of A's client after 1,146 (remount on the same cache 6 ms, journal replay), metad restarted mid phase 2 (worst fsync 768 ms); B read back all 5,457 on a fresh mount, A too: **0 lost, 0 torn** |
 
