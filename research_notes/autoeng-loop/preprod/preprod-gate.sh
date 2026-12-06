@@ -202,7 +202,10 @@ if [ "$SUITE" = full ]; then
   ORGB="node_share,errors.capacity_refusal_names_resource,account.capacity_refusal_hides_hosts"
   EXC=""; if grep -q '"lane-ns"' targets.json 2>/dev/null && python3 giga.py run --help 2>/dev/null | grep -q -- "--match"; then EXC="--exclude \$ORGB"; fi
   GB="python3 giga.py run --target lane-ns --only correctness --match \$ORGB --out $RUN/giga-full.jsonl --label preprod-full-orgb-$SHA12"
-  rc=0; \$G --cost heavy --parallel $GATE_HEAVY_PARALLEL --max-sandboxes 300 \$LF \$SP \$EXC >> $RUN/giga-full.log 2>&1 || rc=\$?
+  # The heavy run's sandbox budget (cumulative creates, not concurrency: --parallel bounds that). 300 ran out before
+  # the serial checks on 2026-12-06 (gate 4ae4d5fd5: 11 checks "run budget ... 300 used", not run = Tests FAIL with
+  # 0 failures; the reference already had 5) as checks were added. PT_GATE_HEAVY_SANDBOXES, default 450.
+  rc=0; \$G --cost heavy --parallel $GATE_HEAVY_PARALLEL --max-sandboxes ${PT_GATE_HEAVY_SANDBOXES:-450} \$LF \$SP \$EXC >> $RUN/giga-full.log 2>&1 || rc=\$?
   if [ -n "\$EXC" ]; then \$GB --cost heavy --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc=\$?; fi
   rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes 60 \$EXC >> $RUN/giga-full.log 2>&1 || rc2=\$?
   if [ -n "\$EXC" ]; then \$GB --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc2=\$?; fi
