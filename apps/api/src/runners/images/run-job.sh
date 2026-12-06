@@ -32,7 +32,6 @@
 set -euo pipefail
 ROOT="${RUN_JOB_ROOT:-}"
 
-# Start trace (runners/trace.ts): a phase and the guest's clock per line. Never fatal.
 CI_TRACE="$ROOT/run/ci-trace"
 ci_trace() { { printf '%s %s\n' "$1" "${EPOCHREALTIME:-}" >> "$CI_TRACE"; } 2>/dev/null || true; }
 { : > "$CI_TRACE"; } 2>/dev/null || true
@@ -100,7 +99,6 @@ ci_runner_cache() {
     url="http://$gw:${CI_RUNNER_CACHE_PORT:-7470}/"
   fi
   url="${url%/}/"
-  # One short connect first (a firewall may drop the SYN); 2 s if CI_RUNNER_CACHE=1.
   local connect_s="${CI_RUNNER_CACHE_CONNECT_S:-0.3}"
   [ -n "${CI_RUNNER_CACHE_CONNECT_S:-}" ] || [ "${CI_RUNNER_CACHE:-}" != 1 ] || connect_s=2
   if ! ci_cache_connects "$url" "$connect_s"; then
@@ -138,9 +136,9 @@ ci_runner_cache() {
 ci_runner_cache || echo "run-job: warn: runner cache setup failed; continuing without it" >&2
 ci_trace cache_probe
 
-# Git warm cache (run-job.git.sh): the repository's mirror from the runner
-# cache in the background, and the runner's git template pointing at it.
-# Before archive steering, which chains its job-started hook. Never fatal.
+# Git warm cache (run-job.git.sh): the runner's git template, whose
+# checkout fetch asks the runner cache for the job's repository's mirror.
+# Nothing is downloaded here. Never fatal.
 if [ -f "$ROOT/opt/ci/run-job.git.sh" ]; then
   # shellcheck source=/dev/null
   . "$ROOT/opt/ci/run-job.git.sh"
@@ -234,7 +232,6 @@ ci_loopback_rcvbuf() {
   [ -f "$ROOT/opt/ci/loopback-rcvbuf.py" ] || return 1
   python3 "$ROOT/opt/ci/loopback-rcvbuf.py" 262144
 }
-# In the background: the job's steps wait for it below.
 ( ci_loopback_rcvbuf || echo "run-job: warn: loopback receive buffers left to autotuning" >&2 ) &
 RCVBUF_PID=$!
 ci_trace rcvbuf
@@ -336,7 +333,6 @@ READY_DIR="$ROOT/run/ci-docker"
 rm -rf "$READY_DIR"
 mkdir -p "$READY_DIR"
 chmod 0755 "$READY_DIR"
-# Woken: ci_dockerd_log writes $DOCKERD_FD once dockerd listens; ready.fifo wakes the hook.
 DOCKERD_FD=
 if mkfifo -m 0600 "$READY_DIR/.dockerd" 2>/dev/null; then exec {DOCKERD_FD}<>"$READY_DIR/.dockerd" || DOCKERD_FD=; fi
 mkfifo -m 0666 "$READY_DIR/ready.fifo" 2>/dev/null || true
@@ -383,7 +379,6 @@ docker_hook() {
   prev="$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' .env | tail -n 1)"
   cat > "$hook" <<HOOK || return 1
 #!/bin/bash
-# Up to 60 s for dockerd before the first step, woken through ready.fifo.
 if [ ! -e '$READY_DIR/ready' ]; then
   if [ -p '$READY_DIR/ready.fifo' ] && exec 3<>'$READY_DIR/ready.fifo'; then
     [ -e '$READY_DIR/ready' ] || read -r -t 60 -u 3 _ || true
@@ -408,7 +403,6 @@ fi
 if [ -z "$ROOT" ]; then chown runner:runner .env; fi
 chmod 0600 .env
 ci_trace env
-# No daemon started here: no hook.
 [ -n "$DOCKERD_PID" ] || wait "$RCVBUF_PID" 2>/dev/null || true
 
 # In the background, where bash would ignore SIGINT and SIGQUIT for it (and
@@ -416,7 +410,6 @@ ci_trace env
 # environment the runner reads its arguments from (ACTIONS_RUNNER_INPUT_*),
 # not in argv, which any process (a job's steps among them) can read from
 # /proc/<pid>/cmdline.
-# ci_trace_runner marks the runner listening and taking its job.
 ci_trace_runner() {
   local l
   while IFS= read -r l || [ -n "$l" ]; do
@@ -434,8 +427,7 @@ unset JITCONFIG
 ci_trace runner_exec
 
 # A daemon that never answers means no job here: the runner is stopped
-# before it can finish one, so the job waits for another VM. Up to 60 s,
-# woken by ci_dockerd_log.
+# before it can finish one, so the job waits for another VM.
 ci_dockerd_wait() {
   local end=$((SECONDS + 60)) said
   [ -n "$DOCKERD_PID" ] || return 0 # answering already

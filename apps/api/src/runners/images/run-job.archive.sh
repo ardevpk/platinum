@@ -145,7 +145,6 @@ ci_archive_probe() {
   line="$line; probe $(awk -v a="$t0" -v b="$(date +%s.%N 2>/dev/null || date +%s)" 'BEGIN { printf "%.1f", b - a }')s"
   echo "archive steer: $line"
   printf '%s\n' "$line" > "$base/done.tmp" && chmod 0644 "$base/done.tmp" && mv -f "$base/done.tmp" "$base/done"
-  # Wakes the hook.
   { [ -p "$base/done.fifo" ] && printf 'done\n' 3<>"$base/done.fifo" >&3; } 2>/dev/null || true
   return 0
 }
