@@ -127,6 +127,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'runner_webhook_deliveries', 'runner_spawn_failures', 'runner_abuse_flags',
   // a runner VM's CPU and memory samples, read from its sandbox row
   'runner_metric_points',
+  // a job's start trace: written beside the job and the VM that ran it
+  'runner_trace_spans',
   // a sticky disk and its leases name volumes, which are regional: with the VMs that mount them
   'runner_sticky_disks', 'runner_sticky_leases',
   // test analytics: written by the runner VMs' uploads, read beside their jobs
@@ -161,7 +163,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // Volumes v1: commit chain, mounts, write intents, the merge FIFO and derived
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
-  'volume_drive_log', 'volume_retention_marks',
+  'volume_drive_log', 'volume_retention_marks', 'volume_commit_redactions',
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_pending_commits', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
   // A volume's connected bucket, its per-object sync records and its sync runs.
   'volume_sources', 'volume_source_objects', 'volume_source_runs',

@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  EXIT_RACE_BUDGET_MS, EXIT_RACE_CANDIDATES, EXIT_RACE_HOLD_MS, EXIT_RACE_LOOKUP_TARGET, EXIT_RACE_TARGET, parseTrace, probeExit, raceExits, startExitRace,
+  EXIT_RACE_BUDGET_MS, EXIT_RACE_CANDIDATES, EXIT_RACE_HOLD_MS, EXIT_RACE_LOOKUP_TARGET, EXIT_RACE_TARGET, EXIT_RACE_ZONE_MS, parseTrace, probeExit, raceExits, refusedOutright, startExitRace,
   type ExitAnswer, type ExitRaceOutcome, type ExitTarget,
 } from './exitRace';
 import { exitRaceSessionKey } from '../residentialProxy';
@@ -45,7 +45,7 @@ async function exitSite(country: string): Promise<number> {
 type Proxy = { url: string; heads: string[]; closed: number; open: number; close: () => void };
 /** A CONNECT proxy that answers `answer` after `delayMs` (or never, with 'stall'), then relays to
  *  the exit site of `country`. */
-async function proxy(delayMs: number, answer: 200 | 407 | 502 | 'stall' = 200, auth = 'u:p', country = 'US'): Promise<Proxy> {
+async function proxy(delayMs: number, answer: 200 | 407 | 502 | 503 | 'stall' = 200, auth = 'u:p', country = 'US'): Promise<Proxy> {
   const p: Proxy = { url: '', heads: [], closed: 0, open: 0, close: () => {} };
   const sitePort = await exitSite(country);
   const srv = net.createServer((c) => {
@@ -196,6 +196,29 @@ describe('raceExits', () => {
     for (const p of [r1, r2, good]) p.close();
   });
 
+  test('a target the provider refuses on every session at once: no winner, each try its status, the refusal read back', async () => {
+    // IPRoyal `_city-newyork` on Dev 2026-12-06: 503 within ~80 ms on every session.
+    const ps = await Promise.all([0, 1, 2, 3].map(() => proxy(0, 503)));
+    const t0 = Date.now();
+    const o = await raceExits(ps.map((p, i) => cand(i, p)), { target, budgetMs: 4000, hedgeMs: 2500, country: 'RS', probe });
+    expect(o.win).toBeNull();
+    expect(o.tried).toBe(4);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(refusedOutright(o.seen)).toBe(503);
+    for (const p of ps) p.close();
+  });
+
+  test('refusedOutright: only when every try was an error status from the proxy', () => {
+    expect(refusedOutright(['the proxy answered 503 after 79 ms', 'the proxy answered 503 after 33 ms'])).toBe(503);
+    expect(refusedOutright(['the proxy answered 502 after 900 ms', 'no answer within 4000 ms after 4000 ms'])).toBeNull();
+    expect(refusedOutright(['the proxy answered 503 after 79 ms', 'ipinfo.io answered 429 after 300 ms'])).toBeNull();
+    expect(refusedOutright([])).toBeNull();
+    // A try never started leaves a hole: the started ones decide.
+    const holes: string[] = [];
+    holes[1] = 'the proxy answered 407 after 12 ms';
+    expect(refusedOutright(holes)).toBe(407);
+  });
+
   test('the worst case is the budget: every session stalls, the race ends with no winner within it, all closed', async () => {
     const ps = await Promise.all([0, 1, 2, 3].map(() => proxy(0, 'stall')));
     const t0 = Date.now();
@@ -291,6 +314,69 @@ describe('startExitRace', () => {
     expect(recorded).toEqual([['sbx_a', null], ['sbx_b', null]]);
     expect(none).toMatchObject({ win: null, tried: 4, country: 'BA' });
     expect(threw).toMatchObject({ win: null, tried: 0 });
+  });
+});
+
+// Dev 2026-12-06 (managed US): with the race the page's zone matched the exit 4 of 11 times, without it 11 of
+// 11. An untargeted race reads Cloudflare's trace, which names no zone, so the browser kept the zone drawn at the
+// create. The winner's zone now comes from one lookup through its own session, started as it wins.
+describe('the winner\'s zone', () => {
+  const BRW = 'brw_01KZ00000000000000000000AA';
+  const on = () => true;
+  const yes = async () => true;
+  const plan = (_org: string, _country: unknown, keys: string[]) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) });
+  const won = (c: Array<{ key: string }>, i: number, extra: object = {}): ExitRaceOutcome => ({
+    win: { key: c[i]!.key, index: i, ms: 321, ip: '198.51.100.9', country: 'US', wrongCountry: false, ...extra }, tried: 2, seen: ['x', 'y'], ms: 321,
+  });
+  const answer = (o: Partial<ExitAnswer>): ExitAnswer => ({ ms: 90, ip: '198.51.100.9', country: 'US', ...o });
+
+  test('an untargeted winner gets its zone, city, region and AS number from one lookup through its own session; its record does not wait', async () => {
+    const asked: string[] = [];
+    const recorded: unknown[] = [];
+    let release = (_a: ExitAnswer) => {};
+    const race = startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: on, allowed: yes, candidates: plan, race: async (c) => won(c, 1),
+      record: async (sid, w) => { recorded.push([sid, w]); return true; },
+      zone: (url) => { asked.push(url); return new Promise((r) => { release = r; }); },
+    })!;
+    const settled = race.settle('sbx_a');
+    await Bun.sleep(20);
+    // Recorded on the sandbox while the lookup is still out: a grant's wait is not stretched by it.
+    expect(recorded).toEqual([['sbx_a', { key: exitRaceSessionKey(BRW, 1), provider: 'iproyal' }]]);
+    expect(asked).toEqual([`http://u:p@127.0.0.1:1/${exitRaceSessionKey(BRW, 1)}`]);
+    release(answer({ timezone: 'America/Chicago', city: 'Chicago', region: 'Illinois', asn: 7922 }));
+    const s = await settled;
+    expect(s.win).toMatchObject({ ip: '198.51.100.9', country: 'US', timezone: 'America/Chicago', city: 'Chicago', region: 'Illinois', asn: 7922 });
+    expect(EXIT_RACE_ZONE_MS).toBeLessThan(EXIT_RACE_BUDGET_MS);
+    // The default lookup is the guest's own exit check's: the JSON lookup (ipinfo), not the trace.
+    expect(EXIT_RACE_LOOKUP_TARGET).toMatchObject({ host: 'ipinfo.io', format: 'json' });
+  });
+
+  test('a lookup that left through another exit, failed or named no zone leaves the zone unknown; the winner stands', async () => {
+    for (const zone of [async () => answer({ ip: '203.0.113.7', timezone: 'America/Denver' }), async () => { throw new Error('504'); }, async () => answer({})]) {
+      const s = await startExitRace('org_a', BRW, { country: 'US' }, null, {
+        enabled: on, allowed: yes, candidates: plan, race: async (c) => won(c, 0), record: async () => true, zone,
+      })!.settle('sbx_a');
+      expect(s.win).toMatchObject({ ip: '198.51.100.9', country: 'US' });
+      expect(s.win?.timezone ?? null).toBeNull();
+      expect(s.kept).toBe(true);
+    }
+  });
+
+  test('no lookup for a winner that named its zone (a targeted race), one from another country, or no winner', async () => {
+    let lookups = 0;
+    const zone = async () => { lookups++; return answer({ timezone: 'America/Denver' }); };
+    const named = await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: on, allowed: yes, candidates: plan, race: async (c) => won(c, 0, { timezone: 'America/Los_Angeles' }), record: async () => true, zone,
+    })!.settle('sbx_a');
+    expect(named.win?.timezone).toBe('America/Los_Angeles');
+    await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: on, allowed: yes, candidates: plan, race: async (c) => won(c, 0, { country: 'CA', wrongCountry: true }), record: async () => true, zone,
+    })!.settle('sbx_a');
+    await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: on, allowed: yes, candidates: plan, race: async () => ({ win: null, tried: 4, seen: [], ms: 4000 }), record: async () => true, zone,
+    })!.settle('sbx_a');
+    expect(lookups).toBe(0);
   });
 });
 
