@@ -167,6 +167,9 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.',
       },
       expires_at: { type: 'string' },
+      allowed_origins: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: the origins as you named them, each written as its origin.' },
+      allow_subdomains: { type: 'boolean', description: 'Only on a link limited to origins: whether each origin\'s site and its subdomains are allowed.' },
+      origin_rules: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).' },
     },
     required: ['id', 'mode', 'url', 'cdp_url', 'screen_url', 'expires_at'],
   },
@@ -217,7 +220,25 @@ export const COMPONENTS: Record<string, JSON> = {
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
+      profile_id: { type: ['string', 'null'], description: 'The saved profile the browser was created from; null without one. load-profile does not change it.' },
+      persist: { type: 'boolean', description: 'Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted.' },
+      last_persist_at: { type: ['string', 'null'], description: 'When the last save at a stop succeeded; null before the first.' },
+      last_persist_error: {
+        description: 'Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.',
+        oneOf: [{ type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' }, at: { type: 'string' } }, required: ['code', 'message', 'at'] }, { type: 'null' }],
+      },
       captcha: ref('BrowserCaptcha'),
+      mode: { type: ['string', 'null'], description: '"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.' },
+      auto: {
+        type: ['object', 'null'],
+        description: 'mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.',
+        properties: {
+          egress: { type: 'string', enum: ['direct', 'residential', 'fixed'] },
+          country: { type: 'string' },
+          direct: { type: 'array', items: { type: 'string' } },
+          changes: { type: 'integer', minimum: 0 },
+        },
+      },
       solve_captchas: { type: 'boolean', description: 'Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.' },
       credential_ids: {
         type: 'array', items: { type: 'string' },
@@ -348,6 +369,15 @@ export const COMPONENTS: Record<string, JSON> = {
       country: { type: ['string', 'null'], description: 'ISO 3166-1 alpha-2 the browser presents as.' },
       timezone: { type: ['string', 'null'], description: 'IANA zone the browser runs in.' },
       locale: { type: ['string', 'null'], description: 'BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).' },
+      state: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA.' },
+      city: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the city asked for.' },
+      asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number asked for.' },
+      network: { type: 'string', enum: ['residential', 'mobile'], description: 'Managed proxy with targeting only: the exit pool.' },
+      exit_city: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say.' },
+      strict_target: { type: 'boolean', enum: [true], description: 'Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.' },
+      exit_region: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the region (state) the lookup placed the exit in.' },
+      exit_asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number of the exit\'s network, as the lookup named it; null when it did not say.' },
+      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target).' },
     },
     required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
   },
@@ -368,7 +398,12 @@ export const COMPONENTS: Record<string, JSON> = {
         type: 'object', title: 'BrowserManagedProxy', additionalProperties: false,
         properties: {
           type: { type: 'string', enum: ['managed'] },
-          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country, e.g. US. Omitted: any.' },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country, e.g. US. Omitted: any (or the state\'s country).' },
+          state: { type: 'string', maxLength: 16, description: 'ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser\'s timezone where the state names one (US, CA, AU).' },
+          city: { type: 'string', maxLength: 200, description: 'City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.' },
+          asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".' },
+          network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool: residential (the default) or mobile (exits on mobile carriers).' },
+          strict_target: { type: 'boolean', description: 'true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.' },
         },
         required: ['type'],
       },
@@ -380,7 +415,10 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. '
       + 'A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, '
       + 'up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
-      + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.',
+      + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. '
+      + 'A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, '
+      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; '
+      + 'city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -412,7 +450,7 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.',
       },
       archive: { anyOf: [ref('BrowserProfileArchive'), { type: 'null' }], description: 'A full profile\'s current version; null for a state profile or before the first save.' },
-      chromium_restarted: { type: 'boolean', description: 'Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.' },
+      chromium_restarted: { type: 'boolean', description: 'Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.' },
       cookie_count: { type: 'integer' },
       origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
       state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
@@ -430,7 +468,7 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'Your own id for the profile (for example your user\'s account id), unique in the organization; null when none was given. '
           + 'GET /v1/browsers/profiles?external_id= finds it.',
       },
-      exclusive_browser_id: { type: ['string', 'null'], description: 'The browser that holds this profile (created with exclusive: true) until it is deleted; null when none.' },
+      exclusive_browser_id: { type: ['string', 'null'], description: 'The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back.' },
       created: { type: 'boolean', description: 'Only on a create that named an external_id: true when this create made the profile, false when it already existed.' },
       fingerprint: {
         oneOf: [ref('BrowserProfileMachine'), { type: 'null' }],
@@ -853,7 +891,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       commit_id: { type: 'string' }, sub_paths: { type: 'array', items: { type: 'string' } },
       last_used_at: { type: 'string', format: 'date-time' }, pinned_until: { type: 'string', format: 'date-time' },
-      logical_bytes: { type: 'integer' }, beyond_retention: { type: 'boolean', description: 'True when retention alone would have expired this commit.' },
+      logical_bytes: { type: 'integer' }, beyond_retention: { type: 'boolean', description: 'True when the volume\'s retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire.' },
     },
     required: ['commit_id', 'sub_paths', 'last_used_at', 'pinned_until', 'logical_bytes', 'beyond_retention'],
   },
@@ -1269,6 +1307,20 @@ export const COMPONENTS: Record<string, JSON> = {
     required: ['id', 'name', 'state'],
   },
   // ── Volumes v1 ──
+  VolumeRetention: {
+    description: 'A block volume\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.',
+    oneOf: [
+      { type: 'object', additionalProperties: false, required: ['mode'], properties: {
+        mode: { type: 'string', const: 'never_expire' },
+        max_stored_bytes: { type: ['integer', 'null'], minimum: 1073741824, description: 'A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it.' },
+      } },
+      { type: 'object', additionalProperties: false, required: ['mode', 'days', 'keep_last'], properties: {
+        mode: { type: 'string', const: 'window' },
+        days: { type: 'integer', minimum: 1, maximum: 3650, description: 'Every commit younger than this many days is kept (the head\'s thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message).' },
+        keep_last: { type: 'integer', minimum: 1, maximum: 100000, description: 'The newest this many head commits are kept, however old.' },
+      } },
+    ],
+  },
   Volume: {
     type: 'object',
     description: 'A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.',
@@ -1295,6 +1347,7 @@ export const COMPONENTS: Record<string, JSON> = {
         users: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: ['string', 'null'] }, email: { type: ['string', 'null'] }, image: { type: ['string', 'null'] }, sandboxes: { type: 'integer' } }, required: ['id', 'name', 'email', 'image', 'sandboxes'] } },
       }, required: ['sandboxes', 'read_only', 'user_count', 'users'] },
       source: { oneOf: [ref('VolumeSource'), { type: 'null' }], description: 'The connected bucket, when one is.' },
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention (PATCH); null: the default policy.' },
       durability: { type: 'string', description: 'The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.' },
       durability_effective: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.' },
       durability_fallback_reason: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.' },
@@ -1439,11 +1492,41 @@ export const COMPONENTS: Record<string, JSON> = {
       logical_bytes: { type: 'integer' }, file_count: { type: 'integer' },
       overwritten_count: { type: 'integer' },
       tags: { type: 'array', items: { type: 'string' } },
+      redacted_at: { type: ['string', 'null'], description: 'When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise.' },
       stats: { type: 'object', additionalProperties: true },
       overwritten: { type: 'array', items: ref('PathReport'), description: 'Only on GET …/commits/{ref}.' },
       skipped: { type: 'array', items: ref('PathReport'), description: 'Only on GET …/commits/{ref}.' },
     },
     required: ['id', 'volume_id', 'on_head', 'kind', 'created_at'],
+  },
+  VolumeRedaction: {
+    type: 'object',
+    description: 'One redaction of a block volume\'s versions. Never holds file content: removed_paths are the paths each redacted version added or changed.',
+    properties: {
+      id: { type: 'string' }, volume_id: { type: 'string' },
+      state: { type: 'string', enum: ['running', 'cleaning', 'done', 'failed'], description: 'running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.' },
+      dry_run: { type: 'boolean' },
+      commits: { type: 'array', items: { type: 'string' } },
+      reason: { type: 'string' },
+      requested_by: { type: 'object', properties: { api_key_id: { type: ['string', 'null'] }, user_id: { type: ['string', 'null'] } } },
+      created_at: { type: 'string' }, finished_at: { type: ['string', 'null'] },
+      removed_paths: { type: 'array', items: { type: 'object', properties: { commit_id: { type: 'string' }, paths: { type: 'array', items: { type: 'string' } } } } },
+      plan: {
+        type: 'object',
+        properties: {
+          versions: { type: 'array', items: { type: 'object', properties: { commit_id: { type: 'string' }, base_id: { type: ['string', 'null'], description: 'The version its content is measured against.' }, sub_path: { type: 'string' } } } },
+          holders: { type: 'array', description: 'Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed.', items: { type: 'object', properties: { commit_id: { type: 'string' }, live: { type: 'array', items: { type: 'object', properties: { path: { type: ['string', 'null'] }, owner: { type: 'string', enum: ['file', 'journal', 'metadata'] }, units: { type: 'integer' } } } }, residue_units: { type: 'integer' }, journal_units: { type: 'integer' } } } },
+          scrub: { type: 'array', items: { type: 'string' }, description: 'The holders that get a new image with the units zeroed; every file reads as before.' },
+          units: { type: ['integer', 'null'], description: '4 KiB units of redacted content.' },
+          journal_units: { type: ['integer', 'null'] },
+          forks: { type: 'array', items: { type: 'object', properties: { volume_id: { type: 'string' }, name: { type: 'string' }, commit_id: { type: 'string' } } } },
+          blockers: { type: ['object', 'null'], additionalProperties: true, description: 'mounts, replicas, uploads, merges, unflushed, sub_path_versions.' },
+          refusal: { type: ['object', 'null'], additionalProperties: true, description: 'The refusal the redaction would get (dry run) or got.' },
+        },
+      },
+      error: { type: ['object', 'null'], additionalProperties: true },
+    },
+    required: ['id', 'volume_id', 'state', 'dry_run', 'commits', 'reason', 'created_at', 'plan'],
   },
   CommitResult: {
     type: 'object',
@@ -1541,6 +1624,7 @@ export const COMPONENTS: Record<string, JSON> = {
       max: { type: 'integer', description: 'On a refusal of a limit: the limit.' },
       used: { type: 'integer', description: 'On a refusal of a limit: what is held now, when known.' },
       requested: { type: 'integer', description: 'On a refusal of a limit: what the call would add, when known.' },
+      max_without_max_stored_bytes: { type: 'integer', description: 'On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass.' },
       reason: { type: 'string', description: 'A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting.' },
     },
     required: ['error', 'code'],
@@ -1550,7 +1634,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.',
     properties: {
       size_bytes: { type: 'integer', description: 'The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".' },
-      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".' },
+      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".' },
       sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.' },
       max_file_bytes: { type: 'integer', description: 'One file, at most. Past it an upload plan answers 413 file_too_large.' },
       single_put_max_bytes: { type: 'integer', description: 'One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.' },
@@ -1917,10 +2001,22 @@ const NetworkSpec: JSON = {
       },
     },
     residential_proxy: {
-      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit.',
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. '
+        + 'A targeted exit is looked up through the sandbox\'s own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.',
       oneOf: [
         { type: 'boolean' },
-        { type: 'object', additionalProperties: false, properties: { country: { type: 'string', maxLength: 8 }, bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } } } },
+        {
+          type: 'object', additionalProperties: false,
+          properties: {
+            country: { type: 'string', maxLength: 8 },
+            state: { type: 'string', maxLength: 16, description: 'ISO 3166-2, e.g. US-CA.' },
+            city: { type: 'string', maxLength: 200, description: 'City name; needs a country or a state.' },
+            asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number, e.g. 7922 or "AS7922".' },
+            network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool; residential is the default.' },
+            strict_target: { type: 'boolean', description: 'true: refuse an exit the lookup places outside the state or city. Needs a state or a city.' },
+            bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } },
+          },
+        },
       ],
     },
   },
@@ -2009,6 +2105,8 @@ const messageField: JSON = {
   description: 'Why, recorded as the commit\'s message. Not blank, by the rule of OnBehalfOf\'s fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message.',
 };
 const SMALL_BODY = 'The body is read up to 64 KiB (413 payload_too_large past it).';
+const UPLOAD_BASE_ID_PLAN = 'A commit id: plan only while it is the volume\'s head, and bind the upload to it. Another commit of the volume, or a merge queued or running on it (merge_pending: true), answers 409 head_moved, a value that names no commit of the volume (a tag or "head" included) answers 404 commit_not_found, and nothing is planned. The answer echoes base_id. The plan binds its commit: it lands with that commit as its parent, on the head, or answers 409 head_moved, also when the commit call leaves base_id out; it is never merged with another write. Without base_id the plan is not checked and a commit on a head that moved since is merged, as before.';
+const UPLOAD_BASE_ID_COMMIT = 'A commit id: land only with that commit as the parent, on the head, never merged (outcome fast or noop). The head moved, or a merge is pending (merge_pending: true): 409 head_moved, nothing changed, and the upload is released (upload_released), so plan again; every later call of the upload answers head_moved. An upload planned with base_id is bound to it also when this call leaves base_id out. It must be the commit the upload was planned on (the plan\'s base_id), or 400 base_mismatch and the upload is kept. Without base_id the commit merges with what moved the head, as before.';
 const UPLOAD_PAIR = 'on_behalf_of and message are one pair: the commit call\'s pair when it names either one (the other is then null), else the plan\'s pair.';
 
 export const REQUEST_BODIES: Record<string, JSON> = {
@@ -2024,7 +2122,12 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
-      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (exclusive) answers 409 profile_in_use with that browser\'s `browser_id`.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (persist or exclusive) answers 409 profile_in_use with that browser\'s `browser_id`.' },
+      persist: {
+        type: 'boolean', default: false,
+        description: 'Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile\'s format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. '
+          + 'The browser holds the profile until it is deleted (the profile reads it as exclusive_browser_id): any other create from the profile, or another browser\'s save-profile into it, answers 409 profile_in_use with the holder\'s browser_id.',
+      },
       extensions: {
         type: 'array', maxItems: 5, items: { type: 'string' },
         description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
@@ -2034,7 +2137,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       exclusive: {
         type: 'boolean',
         description: 'true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the '
-          + 'profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+          + 'profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it. persist: true holds the profile the same way, without the grant.',
       },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
@@ -2094,6 +2197,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           share_custom_proxy: { type: 'boolean', default: false, description: 'With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy\'s address and credentials for the solve. Default false. A managed proxy\'s exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit).' },
         },
         required: ['solve'],
+      },
+      mode: {
+        type: 'string', enum: ['auto'],
+        description: 'auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it '
+          + '(a bot manager\'s block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. '
+          + 'It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, '
+          + 'and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. '
+          + '403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life).',
       },
       record: {
         type: 'boolean', default: false,
@@ -2218,6 +2329,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['profile_id'],
   },
+  'POST /v1/browsers/{id}/load-profile': {
+    type: 'object',
+    description: 'Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile\'s directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). '
+      + 'Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. '
+      + '409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.',
+    properties: { profile_id: { type: 'string', description: 'The profile to load (bpf_…).' } },
+    required: ['profile_id'],
+  },
   'POST /v1/browsers/{id}/uploads': {
     type: 'string', format: 'binary',
     description: 'The file\'s bytes, with ?name=. Or multipart/form-data with exactly one file part (curl -F file=@invoice.pdf), '
@@ -2229,6 +2348,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       mode: { type: 'string', enum: ['view', 'control', 'drive'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+      allowed_origins: {
+        type: 'array', items: { type: 'string', maxLength: 300 }, minItems: 1, maxItems: 20,
+        description: 'control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins '
+          + '(e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link\'s own address bar that would leave them is '
+          + 'stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser\'s guest, not by the page. Frames inside an allowed page '
+          + 'are not limited. The agent\'s own CDP connection is not limited. Omitted: no limit.',
+      },
+      allow_subdomains: { type: 'boolean', default: false, description: 'With allowed_origins: allow each origin\'s site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.' },
     },
   },
   'POST /v1/browsers/{id}/handoff': {
@@ -2324,24 +2451,26 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region.' },
       source: ref('VolumeSourceInput'),
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type "sharedfs" it is a 400.' },
     },
   },
   'PUT /v1/volumes/{v}': {
     type: 'object',
-    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has.',
-    properties: { sync_mode: syncMode },
+    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window\'s days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.',
+    properties: { sync_mode: syncMode, retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'For a create: the volume\'s own history retention.' } },
   },
   'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),
   'POST /v1/volumes/sources/test': { type: 'object', properties: { source: ref('VolumeSourceInput') }, required: ['source'] },
   'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: { direction: { type: 'string', enum: ['import', 'export'], default: 'import' } } },
   'PATCH /v1/volumes/{v}': {
     type: 'object',
-    description: 'Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400.',
+    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.',
     minProperties: 1,
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },
       sync_mode: syncMode,
       durability: { type: 'string', enum: ['async', 'fsync'], description: '"fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount\'s next start.' },
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise).' },
     },
   },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
@@ -2353,6 +2482,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' }, command_ids: { type: 'array', items: { type: 'string' }, description: 'Poll the commits a 202 of this volume named instead of starting new ones.' } } },
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
+  'POST /v1/volumes/{v}/redactions': {
+    type: 'object',
+    description: `${SMALL_BODY} Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A named version whose changed files hold only bytes its base already serves in a file is a 422 nothing_to_redact naming it, its base and added_by (the kept version that added that content). A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made. One redaction checks up to 50,000 kept versions and 64 GiB of distinct data, and the host's answer (a new image.json per kept version) must fit in 112 MiB; past either, a 422 redaction_too_large.`,
+    properties: {
+      commits: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100, description: 'Commit ids of the volume. Never the head.' },
+      reason: { type: 'string', minLength: 1, maxLength: 1000, description: 'Why; kept on the record and the audit entry.' },
+      confirm_data_loss: { type: 'boolean', enum: [true], description: 'Required (true) unless dry_run.' },
+      dry_run: { type: 'boolean', description: 'Compute the plan (the versions, the holders to scrub, blockers and forks) and change nothing.' },
+    },
+    required: ['commits', 'reason'],
+  },
   'PUT /v1/volumes/{v}/files/content': { type: 'string', format: 'binary', description: 'The file bytes, at most 64 MiB. Larger files use the upload protocol.' },
   'POST /v1/volumes/{v}/files/upload': {
     type: 'object',
@@ -2374,6 +2514,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         type: 'array', maxItems: 10000, items: { type: 'string' },
         description: 'Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan\'s base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned.',
       },
+      base_id: { type: 'string', description: UPLOAD_BASE_ID_PLAN },
       on_behalf_of: { ...onBehalfOfField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
       message: { ...messageField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
     },
@@ -2382,7 +2523,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     type: 'object',
     description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} Two commit calls of one upload, at the same time or one after the other, make at most one commit. A call of an upload that another call committed records nothing new: it answers that commit, with the pair that commit was recorded with, and the outcome as it stands: fast after fast, merged after merged, queued while the merge has not landed, noop after noop. ${SMALL_BODY}`,
-    properties: { on_behalf_of: onBehalfOfField, message: messageField },
+    properties: { base_id: { type: 'string', description: UPLOAD_BASE_ID_COMMIT }, on_behalf_of: onBehalfOfField, message: messageField },
   },
   'POST /v1/volumes/{v}/files/copy': {
     type: 'object',
@@ -2827,6 +2968,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       },
     },
   },
+  'POST /v1/browsers/{id}/load-profile': { '200': ref('BrowserProfile') },
+  'DELETE /v1/browsers/profiles/{id}/lease': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': {
     '201': ref('BrowserProfile'),
     '200': { ...ref('BrowserProfile'), description: 'The external_id named a profile the organization already has: that profile, as it is, with `created: false`.' },
@@ -3208,7 +3351,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '503': ref('TemplateMaterialization'),
   },
   // ── Volumes v1 ──
-  'POST /v1/volumes': { '201': ref('Volume'), '403': ref('ApiError'), '409': ref('ApiError') },
+  'POST /v1/volumes': { '201': ref('Volume'), '400': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes': {
     '200': {
       type: 'object',
@@ -3246,7 +3389,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['max_volumes', 'max_bytes_per_volume', 'used_volumes', 'sub_path_max_bytes', 'max_file_bytes', 'single_put_max_bytes', 'upload', 'transfer'],
     },
   },
-  'PUT /v1/volumes/{v}': { '200': ref('Volume'), '201': ref('Volume') },
+  'PUT /v1/volumes/{v}': { '200': ref('Volume'), '201': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes/{v}': { '200': ref('VolumeDetail'), '404': ref('ApiError') },
   'GET /v1/volumes/{v}/source': { '200': ref('VolumeSource'), '404': ref('ApiError') },
   'POST /v1/volumes/{v}/source': { '201': ref('VolumeSource'), '400': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError'), '429': ref('ApiError') },
@@ -3255,7 +3398,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/sources/test': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, objects_found: { type: 'integer' }, more: { type: 'boolean' } }, required: ['ok'] }, '400': ref('ApiError'), '403': ref('ApiError'), '429': ref('ApiError') },
   'POST /v1/volumes/{v}/source/sync': { '202': ref('VolumeSourceRun'), '404': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes/{v}/source/runs': { '200': { type: 'object', properties: { runs: { type: 'array', items: ref('VolumeSourceRun') } }, required: ['runs'] } },
-  'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '409': ref('ApiError') },
+  'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
   'POST /v1/volumes/{v}/heartbeat': { '204': { type: 'null' } },
   'GET /v1/volumes/{v}/usage': { '200': { type: 'object', description: 'What the volume holds now. A block volume answers from its head commit; a shared volume counts its files (null with too_large past 20,000 entries).', properties: { used_bytes: { type: ['integer', 'null'] }, file_count: { type: ['integer', 'null'] }, last_change_at: { type: ['string', 'null'], description: 'Block: the last commit. Shared: the newest change time of any file or folder.' }, too_large: { type: 'boolean' } }, required: ['used_bytes', 'file_count', 'last_change_at', 'too_large'] } },
@@ -3311,6 +3454,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/volumes/{v}/tags/{tag}': { '204': { type: 'null' } },
   'POST /v1/volumes/{v}/restore': { '200': ref('VolumeCommit') },
   'POST /v1/volumes/{v}/fork': { '201': ref('Volume') },
+  'POST /v1/volumes/{v}/redactions': {
+    '200': ref('VolumeRedaction'),
+    '202': { ...ref('VolumeRedaction'), description: 'Still running after 600 s: poll GET …/redactions/{id}.' },
+    '400': ref('ApiError'), '404': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'), '422': ref('ApiError'),
+    '502': { ...ref('ApiError'), description: 'redaction_failed: the host could not finish it. Nothing changed; the record is in redaction.' }, '503': ref('ApiError'),
+  },
+  'GET /v1/volumes/{v}/redactions/{id}': { '200': ref('VolumeRedaction'), '404': ref('ApiError') },
   'GET /v1/volumes/{v}/files': {
     '200': {
       type: 'object',
@@ -3346,12 +3496,14 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         reserved_bytes: { type: 'integer', description: 'Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends.' },
         codecs: { type: 'array', items: { type: 'string' }, description: 'Block encodings accepted besides raw (send with x-pt-block-codec).' },
         removes: { type: 'integer', description: 'How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them.' },
+        base_id: { type: 'string', description: 'The base_id the request named, echoed only then: the plan was checked against it. An API that does not check base_id leaves it out: a client that sent base_id and reads none must cancel the plan.' },
       },
       required: ['upload_id', 'missing', 'expires_at'],
     },
     '400': ref('ApiError'),
     '403': { ...ref('ApiError'), description: 'quota_exceeded, limit names which. bytes: the plan\'s files are larger than the volume, or, without overwrite, what the volume holds less what the plan\'s removes free, plus what it writes, is (used, max, requested; the message says what the removes free, "at least" when the gateway\'s count stopped at a bound: 100,000 paths or 262,144 extents). stored_bytes: the volume\'s or the organization\'s stored-bytes budget (scope). organization_suspended: the organization is suspended. Nothing was planned.' } as JSON,
-    '409': { ...ref('ApiError'), description: 'path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them. Nothing was planned.' } as JSON,
+    '404': { ...ref('ApiError'), description: 'commit_not_found: base_id names no commit of this volume (a malformed id, a tag or "head" included; ref names it), as GET /v1/volumes/{v}/commits/{ref} answers. Nothing was planned.' } as JSON,
+    '409': { ...ref('ApiError'), description: 'head_moved: base_id is a commit of this volume but not its head (head_commit_id names the head), or a merge is queued or running on the volume (merge_pending: true). path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them. Nothing was planned.' } as JSON,
     '413': { ...ref('ApiError'), description: 'file_too_large: a file of the plan is larger than the volume (limit file_bytes; path names it). payload_too_large: the request body is over the API\'s cap (max_request_body_bytes in GET /v1/volumes/limits). Nothing was planned.' } as JSON,
     '429': { ...ref('ApiError'), description: 'rate_limited, with Retry-After. The organization holds every upload in progress its volume gateway allows (reason org_uploads; uploads names them; next_lapse_seconds; upload.max_in_progress in GET /v1/volumes/limits), or it is past its volume file request rate (retry_after; file_requests_per_second) or its write request rate (bucket org_mutation). Nothing was planned.' } as JSON,
   },
@@ -3386,8 +3538,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
       message: { type: ['string', 'null'], description: 'Paired with on_behalf_of: read from the same commit.' },
     } }] },
+    '400': { ...ref('ApiError'), description: 'base_mismatch: base_id is not the commit the upload was planned on (base_id and plan_base_id name both); nothing changed and the upload is kept. bad_request: the body or base_id is not valid.' } as JSON,
     '404': ref('ApiError'),
-    '409': { ...ref('ApiError'), description: 'path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes.' } as JSON,
+    '409': { ...ref('ApiError'), description: 'head_moved: the upload is bound to a base (the plan\'s or this call\'s base_id) and the volume\'s head is not that commit (head_commit_id names the head), or a merge is pending (merge_pending: true); nothing changed, upload_released is true, and every later call of the upload answers head_moved. path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes.' } as JSON,
   },
   'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
   'POST /v1/volumes/{v}/files/move': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome moved).' } },

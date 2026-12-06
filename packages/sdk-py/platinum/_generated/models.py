@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
                       conint, constr)
@@ -152,6 +152,9 @@ class BrowserLiveUrl(BaseModel):
     cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
     screen_url: str | None = Field(..., description="wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.")
     expires_at: str
+    allowed_origins: list[str] | None = Field(None, description='Only on a link limited to origins: the origins as you named them, each written as its origin.')
+    allow_subdomains: bool | None = Field(None, description="Only on a link limited to origins: whether each origin's site and its subdomains are allowed.")
+    origin_rules: list[str] | None = Field(None, description='Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).')
 
 
 class BrowserHandoff(BaseModel):
@@ -180,6 +183,31 @@ class Status(Enum):
     resuming = 'resuming'
     failed = 'failed'
     deleted = 'deleted'
+
+
+class LastPersistError(BaseModel):
+    """
+    Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.
+    """
+    code: str
+    message: str
+    at: str
+
+
+class Egress(Enum):
+    direct = 'direct'
+    residential = 'residential'
+    fixed = 'fixed'
+
+
+class Auto(BaseModel):
+    """
+    mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made.
+    """
+    egress: Egress | None = None
+    country: str | None = None
+    direct: list[str] | None = None
+    changes: conint(ge=0) | None = None
 
 
 class Viewport(BaseModel):
@@ -324,6 +352,21 @@ class Type1(Enum):
     managed = 'managed'
 
 
+class Network(Enum):
+    """
+    Managed proxy with targeting only: the exit pool.
+    """
+    residential = 'residential'
+    mobile = 'mobile'
+
+
+class StrictTarget(Enum):
+    """
+    Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.
+    """
+    boolean_True = True
+
+
 class BrowserProxyView(BaseModel):
     type: Type1
     server: str | None = Field(..., description='scheme://host:port of a custom proxy, never with credentials; null for a managed one.')
@@ -332,6 +375,15 @@ class BrowserProxyView(BaseModel):
     country: str | None = Field(..., description='ISO 3166-1 alpha-2 the browser presents as.')
     timezone: str | None = Field(..., description='IANA zone the browser runs in.')
     locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
+    state: str | None = Field(None, description='Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA.')
+    city: str | None = Field(None, description='Managed proxy with targeting only: the city asked for.')
+    asn: int | None = Field(None, description='Managed proxy with targeting only: the autonomous system number asked for.')
+    network: Network | None = Field(None, description='Managed proxy with targeting only: the exit pool.')
+    exit_city: str | None = Field(None, description='Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say.')
+    strict_target: StrictTarget | None = Field(None, description='Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.')
+    exit_region: str | None = Field(None, description='Managed proxy with targeting only: the region (state) the lookup placed the exit in.')
+    exit_asn: int | None = Field(None, description="Managed proxy with targeting only: the autonomous system number of the exit's network, as the lookup named it; null when it did not say.")
+    exit_in_target: bool | None = Field(None, description='Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target).')
 
 
 class Type2(Enum):
@@ -343,7 +395,7 @@ class Type2(Enum):
 
 class BrowserProxy1(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -359,19 +411,32 @@ class Type3(Enum):
     managed = 'managed'
 
 
+class Network1(Enum):
+    """
+    Exit pool: residential (the default) or mobile (exits on mobile carriers).
+    """
+    residential = 'residential'
+    mobile = 'mobile'
+
+
 class BrowserProxy2(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.
     """
     model_config = ConfigDict(
         extra='forbid',
     )
     type: Type3
-    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country, e.g. US. Omitted: any.')
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description="Exit country, e.g. US. Omitted: any (or the state's country).")
+    state: constr(max_length=16) | None = Field(None, description="ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU).")
+    city: constr(max_length=200) | None = Field(None, description='City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.')
+    asn: conint(ge=1, le=4294967295) | constr(max_length=16) | None = Field(None, description='Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".')
+    network: Network1 | None = Field(None, description='Exit pool: residential (the default) or mobile (exits on mobile carriers).')
+    strict_target: bool | None = Field(None, description='true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.')
 
 
 class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
-    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.')
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.')
 
 
 class BrowserCdpUrl(BaseModel):
@@ -888,7 +953,7 @@ class MountImagePinCommit(BaseModel):
     last_used_at: AwareDatetime
     pinned_until: AwareDatetime
     logical_bytes: int
-    beyond_retention: bool = Field(..., description='True when retention alone would have expired this commit.')
+    beyond_retention: bool = Field(..., description="True when the volume's retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire.")
 
 
 class BillingEventResource(BaseModel):
@@ -1217,6 +1282,33 @@ class TemplateInfo(BaseModel):
     state: str
 
 
+class VolumeRetention1(BaseModel):
+    """
+    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    mode: Literal['never_expire']
+    max_stored_bytes: conint(ge=1073741824) | None = Field(None, description='A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it.')
+
+
+class VolumeRetention2(BaseModel):
+    """
+    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    mode: Literal['window']
+    days: conint(ge=1, le=3650) = Field(..., description="Every commit younger than this many days is kept (the head's thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message).")
+    keep_last: conint(ge=1, le=100000) = Field(..., description='The newest this many head commits are kept, however old.')
+
+
+class VolumeRetention(RootModel[VolumeRetention1 | VolumeRetention2]):
+    root: VolumeRetention1 | VolumeRetention2 = Field(..., description="A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.")
+
+
 class Kind(Enum):
     volume = 'volume'
 
@@ -1466,9 +1558,90 @@ class VolumeCommit(BaseModel):
     file_count: int | None = None
     overwritten_count: int | None = None
     tags: list[str] | None = None
+    redacted_at: str | None = Field(None, description='When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise.')
     stats: dict[str, Any] | None = None
     overwritten: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
     skipped: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
+
+
+class State3(Enum):
+    """
+    running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.
+    """
+    running = 'running'
+    cleaning = 'cleaning'
+    done = 'done'
+    failed = 'failed'
+
+
+class RequestedBy(BaseModel):
+    api_key_id: str | None = None
+    user_id: str | None = None
+
+
+class RemovedPath(BaseModel):
+    commit_id: str | None = None
+    paths: list[str] | None = None
+
+
+class Version(BaseModel):
+    commit_id: str | None = None
+    base_id: str | None = Field(None, description='The version its content is measured against.')
+    sub_path: str | None = None
+
+
+class Owner(Enum):
+    file = 'file'
+    journal = 'journal'
+    metadata = 'metadata'
+
+
+class LiveItem(BaseModel):
+    path: str | None = None
+    owner: Owner | None = None
+    units: int | None = None
+
+
+class Holder(BaseModel):
+    commit_id: str | None = None
+    live: list[LiveItem] | None = None
+    residue_units: int | None = None
+    journal_units: int | None = None
+
+
+class Fork(BaseModel):
+    volume_id: str | None = None
+    name: str | None = None
+    commit_id: str | None = None
+
+
+class Plan(BaseModel):
+    versions: list[Version] | None = None
+    holders: list[Holder] | None = Field(None, description='Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed.')
+    scrub: list[str] | None = Field(None, description='The holders that get a new image with the units zeroed; every file reads as before.')
+    units: int | None = Field(None, description='4 KiB units of redacted content.')
+    journal_units: int | None = None
+    forks: list[Fork] | None = None
+    blockers: dict[str, Any] | None = Field(None, description='mounts, replicas, uploads, merges, unflushed, sub_path_versions.')
+    refusal: dict[str, Any] | None = Field(None, description='The refusal the redaction would get (dry run) or got.')
+
+
+class VolumeRedaction(BaseModel):
+    """
+    One redaction of a block volume's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.
+    """
+    id: str
+    volume_id: str
+    state: State3 = Field(..., description='running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.')
+    dry_run: bool
+    commits: list[str]
+    reason: str
+    requested_by: RequestedBy | None = None
+    created_at: str
+    finished_at: str | None = None
+    removed_paths: list[RemovedPath] | None = None
+    plan: Plan
+    error: dict[str, Any] | None = None
 
 
 class Outcome(Enum):
@@ -1507,7 +1680,7 @@ class SharedfsFileWrite(BaseModel):
     path: str = Field(..., description='The folder created, the path moved to, or the path removed.')
 
 
-class State3(Enum):
+class State4(Enum):
     pending = 'pending'
     mounted = 'mounted'
     pulling = 'pulling'
@@ -1552,7 +1725,7 @@ class VolumeMount(BaseModel):
     mount_path: str
     read_only: bool
     subdir: str | None = Field(None, description='"/" for the whole volume.')
-    state: State3
+    state: State4
     generation: int | None = None
     base_commit_id: str | None = None
     mounted_commit_id: str | None = None
@@ -1633,6 +1806,7 @@ class ApiError(BaseModel):
     max: int | None = Field(None, description='On a refusal of a limit: the limit.')
     used: int | None = Field(None, description='On a refusal of a limit: what is held now, when known.')
     requested: int | None = Field(None, description='On a refusal of a limit: what the call would add, when known.')
+    max_without_max_stored_bytes: int | None = Field(None, description='On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass.')
     reason: str | None = Field(None, description='A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting.')
 
 
@@ -1641,7 +1815,7 @@ class VolumeLimitsOfVolume(BaseModel):
     The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.
     """
     size_bytes: int = Field(..., description='The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".')
-    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".')
+    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".')
     sub_path_max_bytes: int = Field(..., description='The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.')
     max_file_bytes: int = Field(..., description='One file, at most. Past it an upload plan answers 413 file_too_large.')
     single_put_max_bytes: int = Field(..., description='One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.')
@@ -1717,7 +1891,7 @@ class VolumeFolderUsage(BaseModel):
     mountable: bool | None = Field(..., description='Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap.')
 
 
-class State4(Enum):
+class State5(Enum):
     ready = 'ready'
 
 
@@ -1731,11 +1905,11 @@ class TemplatePreparationReady(BaseModel):
     """
     template_id: str
     region: str
-    state: State4
+    state: State5
     status: Status4
 
 
-class State5(Enum):
+class State6(Enum):
     absent = 'absent'
     replicating = 'replicating'
     failed = 'failed'
@@ -1753,7 +1927,7 @@ class TemplatePreparationPending(BaseModel):
     """
     template_id: str
     region: str
-    state: State5
+    state: State6
     status: Status5
     retry_after_ms: conint(ge=1)
 
@@ -1800,7 +1974,7 @@ class Health(BaseModel):
     commit: str | None = Field(None, description='The git commit of that build; null when not a git build.')
 
 
-class State6(Enum):
+class State7(Enum):
     resuming = 'resuming'
 
 
@@ -1808,14 +1982,14 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State6
+    state: State7
 
 
 class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State6
+    state: State7
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
 
@@ -1880,7 +2054,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State8(Enum):
+class State9(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -1902,10 +2076,10 @@ class AttachedSecret(BaseModel):
     headers: list[str] | None = Field(None, description='Placeholder mode only: the headers the placeholder may be swapped in.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State8 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State9 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State9(Enum):
+class State10(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -1938,7 +2112,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State9 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State10 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
@@ -1992,7 +2166,13 @@ class Browser(BaseModel):
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
     web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
+    profile_id: str | None = Field(None, description='The saved profile the browser was created from; null without one. load-profile does not change it.')
+    persist: bool | None = Field(None, description='Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted.')
+    last_persist_at: str | None = Field(None, description='When the last save at a stop succeeded; null before the first.')
+    last_persist_error: LastPersistError | None = Field(None, description='Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.')
     captcha: BrowserCaptcha | None = None
+    mode: str | None = Field(None, description='"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.')
+    auto: Auto | None = Field(None, description='mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.')
     solve_captchas: bool = Field(..., description='Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.')
     credential_ids: list[str] | None = Field(None, description="The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.")
     last_error: str | None
@@ -2021,7 +2201,7 @@ class BrowserProfile(BaseModel):
     name: str
     format: Format = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
     archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
-    chromium_restarted: bool | None = Field(None, description='Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.')
+    chromium_restarted: bool | None = Field(None, description='Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.')
     cookie_count: int
     origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
     state_bytes: int = Field(..., description='Size of the stored state JSON.')
@@ -2031,7 +2211,7 @@ class BrowserProfile(BaseModel):
     exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
     external_id: str | None = Field(..., description="Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it.")
-    exclusive_browser_id: str | None = Field(..., description='The browser that holds this profile (created with exclusive: true) until it is deleted; null when none.')
+    exclusive_browser_id: str | None = Field(..., description='The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back.')
     created: bool | None = Field(None, description='Only on a create that named an external_id: true when this create made the profile, false when it already existed.')
     fingerprint: BrowserProfileMachine | None = Field(..., description='The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux.')
 
@@ -2106,6 +2286,7 @@ class Volume(BaseModel):
     mounted_by: list[MountedByItem] | None = Field(None, description='GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.')
     mount_summary: MountSummary | None = Field(None, description="GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.")
     source: VolumeSource | None = Field(None, description='The connected bucket, when one is.')
+    retention: VolumeRetention | None = Field(None, description="The volume's own history retention (PATCH); null: the default policy.")
     durability: str | None = Field(None, description='The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.')
     durability_effective: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.')
     durability_fallback_reason: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.')

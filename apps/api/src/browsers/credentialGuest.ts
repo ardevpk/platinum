@@ -52,15 +52,17 @@
 // covers the requests Chromium's request interception sees: not WebSocket handshakes, not a value
 // in another encoding (base64, or any a script picks), not DNS lookups. A page's own scripts,
 // third-party ones it loads included, can still send what is typed there anywhere, as when a
-// person types there. A window the login's page opens is closed before its first request: it is
-// held from its start, and only this script lets it go (Chromium runs such a window on the first
-// release of any session holding it, so the CDP proxy's own session and the filter, for a client,
-// leave it held). Each value is typed at most once, in order (username, password, then a code
-// right after the password); a code field must say it is one (autocomplete one-time-code or
-// one-time-code wording; never a zip, postal, promo or coupon code). A form is typed into only
-// when the submit Enter makes (the form's first submit button in tree order, shown or not, inside
-// it or tied to it by form=) and the button a click would press both send to this origin, in this
-// window.
+// person types there. A window the login's page opens, or a shared worker it starts, is caught
+// and closed as soon as it appears, before anything is typed: each is held from its start, and
+// only this script lets it go (the CDP proxy's own session, the filter for a client, and another
+// login running at the same time do not). On a loaded machine Chromium does not always hold one
+// from its start, so its first requests can leave before it is caught, as a request of the page's
+// own can (credentials.e2e, the quarantined window tests). Each value is typed at most once, in order
+// (username, password, then a code right after the password); a code field must say it is one
+// (autocomplete one-time-code or one-time-code wording; never a zip, postal, promo or coupon code). A form is
+// typed into only when the submit Enter makes (the form's first submit button in tree order, shown
+// or not, inside it or tied to it by form=) and the button a click would press both send to this
+// origin, in this window.
 //
 // Statuses: logged_in (typed, and no login form is left), no_login_form (nothing to type: the
 // browser is already signed in, or the page needs a click to show its form), login_failed (the
@@ -78,6 +80,13 @@ export const RESTRICTED_MARK = 'pt-private-contexts-v1';
 export const PRIVATE_DIR = '/var/lib/pt-browser-launch/private-contexts';
 /** The most forms one login goes through. */
 export const MAX_STEPS = 5;
+/** The script stops a login at this age (login_timeout), closing its tab as it always does, before the
+ *  control plane's exec timeout kills it (credentials.ts LOGIN_TIMEOUT_MS): a killed script leaves the
+ *  tab to Chromium's dispose with the page's script still on, free to send what was typed as it goes.
+ *  Room below that for close (CLOSE_WAIT_MS three times) and the exit. */
+export const LOGIN_DEADLINE_MS = 100_000;
+/** The longest close() waits on the page's renderers at each step: a page that never yields answers nothing. */
+export const CLOSE_WAIT_MS = 5_000;
 
 export const CREDENTIAL_GUEST_SCRIPT = String.raw`
 'use strict';
@@ -90,6 +99,13 @@ const FILTER_FILE = process.env.PT_CDP_FILTER_FILE || '/var/lib/pt-browser-launc
 const PRIVATE_DIR = process.env.PT_CDP_PRIVATE_DIR || ${JSON.stringify(PRIVATE_DIR)};
 const MARK = ${JSON.stringify(RESTRICTED_MARK)};
 const MAX_STEPS = ${MAX_STEPS};
+/** PT_LOGIN_DEADLINE_MS may only shorten it (tests). */
+const DEADLINE_MS = Math.min(Number(process.env.PT_LOGIN_DEADLINE_MS) || Infinity, ${LOGIN_DEADLINE_MS}), CLOSE_WAIT_MS = ${CLOSE_WAIT_MS};
+const STARTED = Date.now();
+/** Set at the deadline (its Stop): the login's own work, left running while the tab closes, types,
+ *  presses Enter and clicks nothing more. */
+let stopped = null;
+const going = () => { if (stopped) throw stopped; };
 const CALL_MS = 20000, LOAD_MS = 20000, SETTLE_MS = 700, REACT_MS = 2500, AFTER_MS = 10000;
 const WORLD = 'pt-credentials';
 
@@ -237,11 +253,21 @@ function carries(r, values) {
   return values.some((v) => [v, Buffer.from(v, 'utf8').toString('latin1')].some((n) => hay.some((h) => h.includes(n.toLowerCase()))));
 }
 
-/** The login never needs a second window: one its page opens (window.open, a form or link with a
- *  target) is caught paused before it starts (browser-wide auto-attach, waiting for the debugger),
- *  every request of it is refused, and it is closed. Every other new page, the agent's in its own
- *  context, is released at once and left alone. Set once the login's tab exists, so the tab is not
- *  taken for one. */
+/** A context another login named private: a second credential's, on this browser at the same time
+ *  (the lock is per credential). Its windows and shared workers are that login's to let go. */
+function otherLogin(ctx, c) {
+  return c !== ctx && typeof c === 'string' && /^[0-9A-Fa-f]{16,64}$/.test(c) && fs.existsSync(path.join(PRIVATE_DIR, c));
+}
+
+/** The login never needs a second window, nor a shared worker: one its page opens (window.open, a
+ *  form or link with a target) or starts is caught paused before it starts (browser-wide
+ *  auto-attach, waiting for the debugger). A window has every request refused, and is closed. A
+ *  shared worker is closed before it runs (Fetch does not see a shared worker's requests).
+ *  Another login's (otherLogin) is detached without being released: Chromium runs a window on the
+ *  first release of any session holding it, and a shared worker on a release sent as it is
+ *  attached, as below. Every other new page or shared worker, the agent's in its own context, is
+ *  released at once and left alone (a target whose only holder detaches stays held). Set once the
+ *  login's tab exists, so the tab is not taken for one. */
 async function closeNewWindows(cdp, ctx, ours, state) {
   const caught = new Set();
   cdp.handlers.add((m) => {
@@ -252,16 +278,21 @@ async function closeNewWindows(cdp, ctx, ours, state) {
     if (m.method !== 'Target.attachedToTarget' || m.sessionId) return;
     const t = m.params.targetInfo, ps = m.params.sessionId;
     if (t.browserContextId === ctx && t.targetId !== ours) {
+      if (t.type === 'shared_worker') { cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {}); return; }
       caught.add(ps); state.windows++;
       cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, ps).catch(() => {})
         .then(() => cdp.send('Runtime.runIfWaitingForDebugger', {}, ps).catch(() => {}))
         .then(() => cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {}));
       return;
     }
+    if (((t.type === 'page' && t.openerId) || t.type === 'shared_worker') && otherLogin(ctx, t.browserContextId)) {
+      cdp.send('Target.detachFromTarget', { sessionId: ps }).catch(() => {});
+      return;
+    }
     cdp.send('Runtime.runIfWaitingForDebugger', {}, ps).catch(() => {})
       .then(() => cdp.send('Target.detachFromTarget', { sessionId: ps }).catch(() => {}));
   });
-  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'page' }] });
+  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'page' }, { type: 'shared_worker' }] });
 }
 
 // ── the tab ─────────────────────────────────────────────────────────────────
@@ -338,7 +369,25 @@ async function openTab(cdp, ctx, origins) {
       await done; state.loaded = null;
       await sleep(SETTLE_MS);
     },
-    async close() { await cdp.send('Target.closeTarget', { targetId }).catch(() => {}); },
+    // The page runs no more script before it is closed, in none of its frames (sessions: the tab's and
+    // each out-of-process frame's, another renderer the page can hand a value by postMessage): what it
+    // would send as it goes (a timer's tick, a pagehide or unload handler's keepalive request) leaves
+    // once the tab's requests are no longer refused, and a request paused as a session ends goes on.
+    // Then each frame stops loading: loads its document queued that the browser has not been sent are
+    // dropped (a page that floods images had 2-48 with the values out after the close without it, 0
+    // with it). Not a navigation to about:blank: that dropped them too, but unloaded a frame of another
+    // site in its own renderer, which then sent what it held. A round trip to each session's Fetch
+    // after that answers whatever was paused before (Fetch.enable again, as set: the browser answers
+    // it, where a renderer call waits out a pending navigation). A page that never yields answers
+    // nothing and runs nothing more: each step waits at most CLOSE_WAIT_MS.
+    async close() {
+      const all = (method, params) => Promise.race([Promise.all([...sessions].map((x) => cdp.send(method, params, x).catch(() => {}))), sleep(CLOSE_WAIT_MS)]);
+      await all('Emulation.setScriptExecutionDisabled', { value: true });
+      await all('Page.stopLoading', {});
+      await sleep(50);
+      await all('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+    },
   };
 }
 
@@ -508,6 +557,7 @@ async function fill(tab, f, ref, value, keys) {
   tab.state.values.push(value);
   const obj = await evaluate(tab, f.ctx, 'globalThis.__ptLogin.' + ref, false);
   if (!obj || !(await callOn(tab, obj, FOCUS))) throw new Stop('fill_failed', 'the ' + ref + ' field could not be focused');
+  going();
   if (keys) for (const ch of value) { await tab.call('Input.dispatchKeyEvent', KEY('keyDown', ch)); await tab.call('Input.dispatchKeyEvent', KEY('keyUp', ch)); }
   else await tab.call('Input.insertText', { text: value });
   // A split code moves the focus box by box: only a single field is checked for its length.
@@ -515,6 +565,7 @@ async function fill(tab, f, ref, value, keys) {
   return obj;
 }
 async function pressEnter(tab) {
+  going();
   const k = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
   await tab.call('Input.dispatchKeyEvent', { type: 'keyDown', ...k, text: '\r', unmodifiedText: '\r' });
   await tab.call('Input.dispatchKeyEvent', { type: 'keyUp', ...k });
@@ -523,6 +574,7 @@ async function clickSubmit(tab, f) {
   const obj = await evaluate(tab, f.ctx, 'globalThis.__ptLogin.submit', false).catch(() => null);
   const at = obj && await callOn(tab, obj, CENTER).catch(() => null);
   if (!at) return false;
+  going();
   for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
     await tab.call('Input.dispatchMouseEvent', { type, x: at.x, y: at.y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: type === 'mouseMoved' ? 0 : 1 });
   }
@@ -627,9 +679,15 @@ async function login(tab, p) {
     nameContext(ctx);
     await untouched(cdp, ctx, null);
     const tab = await openTab(cdp, ctx, p.origins);
-    let r;
-    try { await proveHidden(tab.targetId, ctx); await untouched(cdp, ctx, tab.targetId); r = await login(tab, p); }
-    finally { await tab.close(); }
+    let r, timer;
+    try {
+      // At DEADLINE_MS the login stops where it is, and its tab is closed below as always.
+      const work = (async () => { await proveHidden(tab.targetId, ctx); await untouched(cdp, ctx, tab.targetId); return login(tab, p); })();
+      work.catch(() => {});
+      r = await Promise.race([work, new Promise((_, stop) => {
+        timer = setTimeout(() => stop(stopped = new Stop('login_timeout', 'the login did not finish in ' + Math.round(DEADLINE_MS / 1000) + ' s; it was stopped and its tab closed')), DEADLINE_MS - (Date.now() - STARTED));
+      })]);
+    } finally { clearTimeout(timer); await tab.close(); }
     p.password = p.username = ''; p.totp = null;
     if (r.status === 'logged_in') r.cookies = await copyCookies(cdp, ctx);
     out({ ok: true, ...r });

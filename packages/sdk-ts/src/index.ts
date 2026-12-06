@@ -246,6 +246,16 @@ export interface NetworkConfig {
 export interface ResidentialProxyConfig {
   /** ISO 3166-1 alpha-2 exit country, e.g. `'us'`. Absent = any country. */
   country?: string;
+  /** ISO 3166-2 exit state or region, e.g. `'US-CA'`. Targeting: off until the deployment turns it on. */
+  state?: string;
+  /** Exit city as commonly spelled in English, e.g. `'New York'`. Needs a country or a state. */
+  city?: string;
+  /** Autonomous system number of the exit's network, e.g. `7922` or `'AS7922'`. */
+  asn?: number | string;
+  /** `'residential'` (the default) or `'mobile'`. */
+  network?: 'residential' | 'mobile';
+  /** `true`: refuse an exit the lookup places outside the state or city (502 `proxy_exit_outside_target`). */
+  strict_target?: boolean;
   /** Hosts dialed directly, exact or `*.wildcard`. Added to the defaults. */
   bypass?: string[];
 }
@@ -924,6 +934,8 @@ export interface SandboxSnapshotRow {
   sandboxId: string;
   sizeBytes?: number;
   createdAt?: string;
+  /** Outlives its sandbox (the organization's durable snapshots setting when it was taken). */
+  durable?: boolean;
   [k: string]: unknown;
 }
 
@@ -1017,8 +1029,22 @@ export interface Browser {
   solve_captchas?: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
+  /** The saved profile it was created from; null without one. */
+  profile_id?: string | null;
+  /** Created with `persist: true`: every stop saves it into `profile_id` first. */
+  persist?: boolean;
+  /** When the last save at a stop succeeded; null before the first. */
+  last_persist_at?: string | null;
+  /** Why the latest save at a stop failed (the stop happened anyway); null once one succeeds. */
+  last_persist_error?: { code: string; message: string; at: string } | null;
   /** CAPTCHA solving: `{ solve: 'off' }`, or the mode and the caps in force. */
   captcha?: BrowserCaptcha;
+  /** `'auto'` for a browser created with `mode: 'auto'`, else null. */
+  mode?: 'auto' | null;
+  /** `mode: 'auto'` only: its egress now (`residential` once a site moved it to the exit; `fixed` when
+   *  created with `proxy`), the exit's country, the hosts it reaches directly while on the exit, and
+   *  the egress changes it made. */
+  auto?: { egress: 'direct' | 'residential' | 'fixed'; country: string; direct: string[]; changes: number } | null;
   /** The login credentials (`bcr_…`) it may sign in with (`browsers.login`). Ids only, never a value. */
   credential_ids?: string[];
   /** Set when `status` is `failed` or `unresponsive`. */
@@ -1101,8 +1127,24 @@ export interface BrowserCustomProxy {
  *  available once the organization has bought credits. */
 export interface BrowserManagedProxy {
   type: 'managed';
-  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country. */
+  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country (or the state's). */
   country?: string;
+  /** ISO 3166-2 state or region, e.g. `US-CA` (or `CA` with country `US`). Sets the browser's
+   *  timezone where the state names one (US, CA, AU). */
+  state?: string;
+  /** City as commonly spelled in English, e.g. `New York`. Needs a country or a state; the
+   *  fingerprint follows the exit the lookup finds. */
+  city?: string;
+  /** Autonomous system number of the exit's network, e.g. `7922` or `"AS7922"`. */
+  asn?: number | string;
+  /** `residential` (the default) or `mobile`: exits on mobile carriers. */
+  network?: 'residential' | 'mobile';
+  /** `true`: fail the create (502 `proxy_exit_outside_target`) when the exit lookup places the
+   *  exit outside the `state` or `city`, instead of reporting it. Needs a state or a city. */
+  strict_target?: boolean;
+  // A combination no residential provider of the deployment serves is refused with
+  // 400 residential_targeting_unsupported, naming each provider's limit. An exit in another
+  // network than `asn` fails the create with 502 proxy_exit_asn_mismatch.
 }
 export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy;
 
@@ -1120,6 +1162,22 @@ export interface BrowserProxyView {
   timezone: string | null;
   /** BCP 47 locale the browser runs in, e.g. `de-DE`. */
   locale: string | null;
+  /** A managed proxy with targeting only: what was asked for. */
+  state?: string | null;
+  city?: string | null;
+  asn?: number | null;
+  network?: 'residential' | 'mobile';
+  /** Present (true) only when the create asked for it. */
+  strict_target?: true;
+  /** A managed proxy with targeting only: where an exit-IP lookup placed the exit. */
+  exit_city?: string | null;
+  exit_region?: string | null;
+  /** The autonomous system number of the exit's network, as the lookup named it. */
+  exit_asn?: number | null;
+  /** True when the lookup placed the exit in the state, city and ASN asked for, false when not,
+   *  null when it did not say. An ASN outside fails the create; a state or city outside only
+   *  with `strict_target`. */
+  exit_in_target?: boolean | null;
 }
 
 /** A live link: the browser's screen for someone who must not hold its CDP URL. The control
@@ -1140,6 +1198,12 @@ export interface BrowserLiveUrl {
   screen_url: string | null;
   /** New connections are refused after this; an open one stays until closed, revoked or rotated. */
   expires_at: string;
+  /** Only on a link limited to origins: the origins as named, each written as its origin. */
+  allowed_origins?: string[];
+  /** Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+  allow_subdomains?: boolean;
+  /** Only on a link limited to origins: what the browser enforces (`https://*.example.com`: the site and every host under it). */
+  origin_rules?: string[];
 }
 
 export interface BrowserLiveUrlOptions {
@@ -1147,6 +1211,12 @@ export interface BrowserLiveUrlOptions {
   mode?: 'view' | 'control' | 'drive';
   /** 60..86400 seconds (server default 3600). */
   ttlSeconds?: number;
+  /** `control` or `drive` only: while this link is connected, every top-level page in the browser stays on these
+   *  http(s) origins (e.g. `https://www.linkedin.com`). Clicks, redirects, form posts, scripts, new tabs and the
+   *  link's own address bar that would leave them are stopped in the browser. The agent's CDP connection is not limited. */
+  allowedOrigins?: string[];
+  /** With `allowedOrigins`: allow each origin's site and every host under it (sign-ins that hop between hosts of one site). */
+  allowSubdomains?: boolean;
 }
 
 /** A person has, or had, the browser. While `active`, connections made with the browser's CDP URL
@@ -1253,6 +1323,10 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** With `profile_id`: every stop (pause, delete, the idle timeout, `max_duration_minutes`) saves
+   *  the browser into the profile first, and the browser holds the profile as `exclusive` does
+   *  (without the grant) until it is deleted. */
+  persist?: boolean;
   /** With `profile_id`: this browser holds the profile until it is deleted, and every other create
    *  from it answers 409 `profile_in_use` with the holder's `browser_id`. Needs the organization's
    *  browserAccounts grant (403 `browser_accounts_not_enabled` without it). */
@@ -1265,8 +1339,8 @@ export interface BrowserCreateOptions {
   fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
   /** Route the browser through a proxy. Its timezone and languages follow the proxy's `country`,
    *  else the exit's country, and WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
-   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`; a managed
-   *  proxy whose exit answers nothing, 502 `proxy_exit_unreachable`. A managed proxy with a `country`
+   *  (400 `proxy_auth_failed`); one that cannot be reached, 500 `proxy_unreachable`; a managed
+   *  proxy whose exit answers nothing, 500 `proxy_exit_unreachable`. A managed proxy with a `country`
    *  serves only from an exit in it: one elsewhere is replaced, up to three, else 502
    *  `proxy_exit_country_mismatch`; one no lookup can place, 503 `proxy_exit_unverified` (temporary). */
   proxy?: BrowserProxy;
@@ -1287,6 +1361,12 @@ export interface BrowserCreateOptions {
   web_bot_auth?: boolean | { key_id: string };
   /** Solve CAPTCHAs (granted per organization). `{ solve: 'auto' }` and the client never sees one. */
   captcha?: BrowserCaptchaOptions;
+  /** `'auto'` (granted per organization), for a browser without `profile_id`: the browser chooses
+   *  what you leave out. It starts on its datacenter address, moves to a checked residential exit in
+   *  `fingerprint.country` (US when none) when a site blocks it, keeps hosts that load directly off the
+   *  exit, goes back after clean loads, solves CAPTCHAs when your organization may, and remembers per
+   *  host what worked. `proxy`, `captcha` and `headful` given beside it are kept as given. */
+  mode?: 'auto';
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
@@ -1414,7 +1494,7 @@ export interface BrowserProfile {
   metadata: Record<string, string>;
   /** Your own id for the profile; null when none was given. */
   external_id: string | null;
-  /** The browser holding the profile (created with `exclusive: true`); null when none. */
+  /** The browser holding the profile (created with `persist: true` or `exclusive: true`); null when none. */
   exclusive_browser_id: string | null;
   /** Only on a create that named an external_id: whether this create made the profile. */
   created?: boolean;
@@ -1733,7 +1813,7 @@ export {
   VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES,
 } from './volumes.js';
 export type {
-  VolumeData, SyncMode, VolumeType, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
+  VolumeData, SyncMode, VolumeType, VolumeRetention, VolumeRedaction, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
   VolumeMount, VolumeShareMode, VolumeShareFallback, VolumeDurability, VolumeTag, VolumeLimits, VolumeHealth, VolumeHealthReason, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
@@ -2078,6 +2158,32 @@ export class Platinum {
       const s = await this.sandboxes.get(id);
       return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null, placedPool: s.placedPool ?? null });
     },
+    /**
+     * A new sandbox from one of your organization's snapshots (POST
+     * /v1/sandboxes/from-snapshot), on the host that holds it. With durable
+     * snapshots on for the organization, this also works after the snapshot's
+     * sandbox was deleted. Waits like create(): with `waitForRunning: true` (or
+     * `waitTimeoutMs`) it resolves only once the sandbox is `running`, or throws.
+     */
+    fromSnapshot: async (
+      snapshotId: string,
+      opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal },
+    ): Promise<Sandbox> => {
+      const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
+      const waitMs = opts?.waitTimeoutMs ?? 60_000;
+      const startedAt = Date.now();
+      const created = await this.request<{ id: string; state: string; snapshot_id: string; snapshot_of: string; api_url?: string }>(
+        'POST', '/v1/sandboxes/from-snapshot', { snapshot_id: snapshotId }, {
+          query: wait ? { wait_for_state: 'running', wait_timeout_ms: waitMs } : undefined,
+          timeoutMs: wait ? waitMs + 30_000 : this.timeoutMs, signal: opts?.signal,
+        },
+      );
+      const sbx = new Sandbox(this.forOrigin(created.api_url), created.id, { state: created.state });
+      if (wait && created.state !== 'running') {
+        await sbx._waitUntil('running', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, signal: opts?.signal, last: created });
+      }
+      return sbx;
+    },
     list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
         query: {
@@ -2125,6 +2231,20 @@ export class Platinum {
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
 
+  /**
+   * Snapshots by their id alone. A durable snapshot (an organization setting)
+   * outlives its sandbox; these find and delete it after the sandbox is gone.
+   * Boot a new sandbox from one with sandboxes.fromSnapshot().
+   */
+  readonly snapshots = {
+    /** GET /v1/sandboxes/snapshots/:id. `sandbox_deleted` says whether its sandbox is gone. */
+    get: async (id: string): Promise<SandboxSnapshotRow & { sandbox_deleted: boolean }> =>
+      this.request('GET', `/v1/sandboxes/snapshots/${resourceIdSegment(id, 'sandbox snapshot id')}`),
+    /** DELETE /v1/sandboxes/snapshots/:id: its row, its bill and its disk on the host. */
+    delete: async (id: string): Promise<{ id: string; deleted: boolean }> =>
+      this.request('DELETE', `/v1/sandboxes/snapshots/${resourceIdSegment(id, 'sandbox snapshot id')}`),
+  };
+
   /** Browsers: Chromium (headless, or headful with `headful: true`) with a persistent profile, driven over CDP
    *  (`chromium.connectOverCDP(cdpUrl)`). Off until the operator enables it;
    *  every call 404s while it is off. */
@@ -2138,6 +2258,7 @@ export class Platinum {
       if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;
       if (opts?.on_expire !== undefined) body.on_expire = opts.on_expire;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.persist !== undefined) body.persist = opts.persist;
       if (opts?.exclusive !== undefined) body.exclusive = opts.exclusive;
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
@@ -2179,15 +2300,18 @@ export class Platinum {
     /** POST /v1/browsers/:id/resume — returns once CDP is ready again, with a fresh `cdp_url`. */
     resume: async (id: string): Promise<BrowserWithCdp> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
-    /** DELETE /v1/browsers/:id — deletes the profile permanently. */
+    /** DELETE /v1/browsers/:id — deletes the profile permanently. A `persist` browser saves into its
+     *  profile first. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
-      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`, undefined, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** POST /v1/browsers/:id/live-url — a link to the browser's screen: `url` to show or embed,
      *  `cdp_url` for a viewer of your own. Rotating the CDP URL revokes every link. */
     liveUrl: async (id: string, opts?: BrowserLiveUrlOptions): Promise<BrowserLiveUrl> => {
       const body: Record<string, unknown> = {};
       if (opts?.mode !== undefined) body.mode = opts.mode;
       if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+      if (opts?.allowedOrigins !== undefined) body.allowed_origins = opts.allowedOrigins;
+      if (opts?.allowSubdomains !== undefined) body.allow_subdomains = opts.allowSubdomains;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url`, body);
     },
     /** DELETE /v1/browsers/:id/live-url/:link — new connections are refused and open ones close. */
@@ -2266,6 +2390,13 @@ export class Platinum {
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, body,
         { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
     },
+    /** POST /v1/browsers/:id/load-profile — load a profile into this running browser, replacing what
+     *  it stores: a state replaces its cookies and localStorage; a full profile its whole profile
+     *  directory, which restarts its Chromium (`chromium_restarted: true`: open tabs close, CDP
+     *  connections drop). A `persist` browser loads only its own profile. */
+    loadProfile: async (id: string, profileId: string): Promise<BrowserProfile & { chromium_restarted: boolean }> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/load-profile`, { profile_id: profileId },
+        { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** What the browser's pages downloaded. The browser sets this up itself: every file a page
      *  downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
      *  directory and stays there through pause and resume until deleted. At most 256 MiB a file,
@@ -2382,6 +2513,10 @@ export class Platinum {
       /** POST /v1/browsers/profiles/:id/rollback — make a kept version the one browsers load. */
       rollback: async (id: string, version: number): Promise<BrowserProfile> =>
         this.request('POST', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/rollback`, { version }),
+      /** DELETE /v1/browsers/profiles/:id/lease — take the profile back from the browser that holds it
+       *  (`exclusive_browser_id`); that browser saves nothing more into it. */
+      releaseLease: async (id: string): Promise<BrowserProfile> =>
+        this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/lease`),
       /** GET /v1/browsers/profiles/:id/usage — what the browsers started from it sent, through the residential
        *  proxy too: this region's, deleted ones included. Needs the organization's browserAccounts grant
        *  (403 `browser_accounts_not_enabled` without it). */
@@ -2862,7 +2997,22 @@ export class Sandbox {
     });
     if (r?.state !== 'stopped') await this.waitState('stopped', { timeoutMs: waitMs });
   }
-  async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
+  /** Resume a paused sandbox (alias of start(): memory and disk come back) and
+   *  return once it is `running`, as pause() returns once it is `stopped`. A
+   *  command sent right after resume() reaches a running sandbox instead of a
+   *  409 `sandbox_not_running`. One budget covers the server's hold and the
+   *  polls after it, as in start(). Restoring an archived sandbox can take
+   *  longer than the 30 s default: pass a larger `waitTimeoutMs`. */
+  async resume(opts?: { waitTimeoutMs?: number }): Promise<void> {
+    const waitMs = opts?.waitTimeoutMs ?? 30_000;
+    const startedAt = Date.now();
+    const r = await this.client.request<{ state: string }>('POST', `/v1/sandboxes/${this.id}/resume`, {}, {
+      query: { wait_for_state: 'running', wait_timeout_ms: waitMs },
+      timeoutMs: waitMs + 30_000,
+    });
+    if (r?.state === 'running') return;
+    await this._waitUntil('running', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, last: r });
+  }
   async fork(): Promise<ForkResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {});
   }
@@ -3011,6 +3161,97 @@ export class Sandbox {
    *  backup (409 when no backup exists). */
   async restoreFromBackup(): Promise<{ id: string; state: string; host_id?: string; prev_host_id?: string | null }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/restore-from-backup`, {});
+  }
+
+  /** One PUT of the whole body (files.write's single-request path). */
+  private async putFileOnce(path: string, body: FileBody, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+    const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
+    try {
+      await this.client.request('PUT', route, undefined,
+        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+    } catch (e) {
+      // The route itself is missing → an older control plane. A genuinely
+      // missing sandbox is also a 404, but it carries `sandbox_not_found` and
+      // keeps its NotFoundError. Neither may read as a successful write.
+      if (opts?.atomic && e instanceof PlatinumError && e.status === 404 && e.code !== 'sandbox_not_found') {
+        throw new AtomicReplaceUnsupportedError(e.status, e.body,
+          `PUT ${route} → 404: this control plane has no atomic-replace endpoint — `
+          + 'upgrade it, or call files.write() without `atomic` and accept an in-place write');
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * files.write() for a body over one request's limit: each part goes to a
+   * hidden file next to `path` (same directory, so the rename stays on one
+   * filesystem), up to four at a time, then one exec joins them and removes the
+   * parts. A plain write joins in place, so an existing file keeps its inode and
+   * mode as a single write does (and, as with a single write, a join that fails
+   * part way leaves the file partly written); `atomic` joins into a temp file,
+   * flushes it and renames it over `path`, so a failure leaves the old file.
+   * The first failed part stops the rest; the parts are removed after any
+   * failure, once nothing is still uploading.
+   */
+  private async writeFileInParts(path: string, body: Exclude<FileBody, string>, size: number, partBytes: number,
+    opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }, retried = false): Promise<void> {
+    const count = Math.ceil(size / partBytes);
+    if (count > FILE_WRITE_MAX_PARTS) {
+      throw new PlatinumError(413, { code: 'payload_too_large', max_bytes: partBytes * FILE_WRITE_MAX_PARTS },
+        `files.write(${path}): ${size} bytes would take ${count} parts of ${partBytes} bytes; the most is ${FILE_WRITE_MAX_PARTS}`,
+        'payload_too_large');
+    }
+    const dir = path.slice(0, path.lastIndexOf('/') + 1);
+    const tag = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const parts = Array.from({ length: count }, (_, i) => `${dir}.pt-part-${tag}-${i}`);
+    const joined = `${dir}.pt-part-${tag}-all`;
+    const removeParts = async () => {
+      await this.exec(['rm', '-f', '--', ...parts, joined], { timeoutMs: 60_000 }).catch(() => undefined);
+    };
+    let next = 0;
+    let stop = false;
+    let failure: unknown;
+    let smallerLimit: number | null = null;
+    const upload = async (): Promise<void> => {
+      while (!stop && next < count) {
+        const i = next++;
+        const start = i * partBytes;
+        try {
+          await this.putFileOnce(parts[i], fileBodySlice(body, start, Math.min(size, start + partBytes)),
+            { timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+        } catch (e) {
+          if (stop) return;
+          stop = true;
+          const limit = writeLimitFrom(e);
+          if (limit !== null && limit < partBytes && !retried) smallerLimit = limit;
+          else failure = e;
+          return;
+        }
+      }
+    };
+    // Every worker settles before anything is removed: a part still uploading
+    // when the parts are removed would be left behind.
+    await Promise.all(Array.from({ length: Math.min(FILE_WRITE_PARTS_IN_FLIGHT, count) }, upload));
+    if (stop) {
+      await removeParts();
+      if (smallerLimit !== null) return this.writeFileInParts(path, body, size, smallerLimit, opts, true);
+      throw failure;
+    }
+    const argv = opts?.atomic
+      ? ['sh', '-c', JOIN_PARTS_ATOMIC_SH, 'sh', path, joined, ...parts]
+      : ['sh', '-c', JOIN_PARTS_SH, 'sh', path, ...parts];
+    let r: ExecResult;
+    try {
+      r = await this.exec(argv, { timeoutMs: MAX_EXEC_TIMEOUT_MS, signal: opts?.signal });
+    } catch (e) {
+      await removeParts();
+      throw e;
+    }
+    if (r.exit_code !== 0) {
+      await removeParts();
+      throw new PlatinumError(500, { stderr: r.stderr, exit_code: r.exit_code },
+        `files.write(${path}): joining ${count} parts failed (exit ${r.exit_code}): ${r.stderr.slice(0, 300)}`, 'file_write_join_failed');
+    }
   }
 
   // ── exec / run-code ──
@@ -3267,22 +3508,27 @@ export class Sandbox {
      *
      *  It is not the default because it swaps the inode: a symlink at `path`
      *  becomes a regular file, hard links keep the old bytes, and the old
-     *  file's ownership and mode are not inherited. */
+     *  file's ownership and mode are not inherited.
+     *
+     *  Any size: a body over `FILE_WRITE_PART_BYTES` (64 MiB; the edge refuses a
+     *  request over 100 MB), or over a control plane's own per-write limit (its
+     *  413 states `max_bytes`), goes up in parts to hidden siblings of `path`
+     *  and one exec joins them. `atomic` still holds: the parts are joined into
+     *  a temp file that is flushed and renamed over `path`. */
     write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
-      const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
+      const sized = sizedFileBody(body);
+      if (sized.size > FILE_WRITE_PART_BYTES) {
+        return this.writeFileInParts(path, sized.body as Exclude<FileBody, string>, sized.size, FILE_WRITE_PART_BYTES, opts);
+      }
       try {
-        await this.client.request('PUT', route, undefined,
-          { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+        await this.putFileOnce(path, sized.body, opts);
       } catch (e) {
-        // The route itself is missing → an older control plane. A genuinely
-        // missing sandbox is also a 404, but it carries `sandbox_not_found` and
-        // keeps its NotFoundError. Neither may read as a successful write.
-        if (opts?.atomic && e instanceof PlatinumError && e.status === 404 && e.code !== 'sandbox_not_found') {
-          throw new AtomicReplaceUnsupportedError(e.status, e.body,
-            `PUT ${route} → 404: this control plane has no atomic-replace endpoint — `
-            + 'upgrade it, or call files.write() without `atomic` and accept an in-place write');
-        }
-        throw e;
+        // A control plane whose per-write limit is below this body says so: send it in parts of that size.
+        const limit = writeLimitFrom(e);
+        if (limit === null || limit >= sized.size) throw e;
+        const bytes = typeof sized.body === 'string' ? new TextEncoder().encode(sized.body) : sized.body;
+        const size = typeof sized.body === 'string' ? (bytes as Uint8Array).byteLength : sized.size;
+        return this.writeFileInParts(path, bytes, size, limit, opts);
       }
     },
     /** `write(path, body, { atomic: true })`, named for what it guarantees.
@@ -3466,6 +3712,53 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
 // re-issuing the POST: a create cannot be re-sent, and re-sending /start after
 // a failure would start the sandbox again.
 const WAIT_CONTINUE_INTERVAL_MS = 1_000;
+
+/**
+ * The largest file body files.write() sends in one request. The edge in front
+ * of the API refuses a request body over 100 MB with an HTML 413 that never
+ * reaches the API, so a larger write goes up in parts of this size and the
+ * guest joins them. A control plane whose per-write limit is lower answers 413
+ * with `max_bytes`, and the write is redone in parts of that size.
+ */
+export const FILE_WRITE_PART_BYTES = 64 * 1024 * 1024;
+const FILE_WRITE_PARTS_IN_FLIGHT = 4;
+/** The most parts one files.write() sends: 16 GiB at 64 MiB each. */
+const FILE_WRITE_MAX_PARTS = 256;
+
+type FileBody = Uint8Array | string | ArrayBuffer | Blob;
+
+/** The body's size in bytes, encoding a string only when it might exceed one part. */
+function sizedFileBody(body: FileBody): { body: FileBody; size: number } {
+  if (typeof body === 'string') {
+    // UTF-8 is at most 3 bytes per UTF-16 unit: a short string fits one part unencoded.
+    if (body.length * 3 <= FILE_WRITE_PART_BYTES) return { body, size: body.length * 3 };
+    const bytes = new TextEncoder().encode(body);
+    return { body: bytes, size: bytes.byteLength };
+  }
+  if (body instanceof Uint8Array) return { body, size: body.byteLength };
+  if (body instanceof ArrayBuffer) return { body, size: body.byteLength };
+  return { body, size: (body as Blob).size };
+}
+
+function fileBodySlice(body: Exclude<FileBody, string>, start: number, end: number): Uint8Array | Blob {
+  if (body instanceof Uint8Array) return body.subarray(start, end);
+  if (body instanceof ArrayBuffer) return new Uint8Array(body, start, end - start);
+  return (body as Blob).slice(start, end);
+}
+
+/** The per-write limit a 413 from the API states (`max_bytes`), or null (the edge's HTML 413 states none). */
+function writeLimitFrom(e: unknown): number | null {
+  if (!(e instanceof PlatinumError) || e.status !== 413) return null;
+  const max = (e.body as { max_bytes?: unknown } | null)?.max_bytes;
+  return typeof max === 'number' && Number.isSafeInteger(max) && max > 0 ? max : null;
+}
+
+/** Joins the parts into the destination in place: an existing file keeps its inode and mode. Every
+ *  part must exist first, so a join missing one never touches the destination. The parts are
+ *  removed whatever happens. */
+const JOIN_PARTS_SH = 'd=$1; shift; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; [ $rc = 0 ] && { cat -- "$@" > "$d"; rc=$?; }; rm -f -- "$@"; exit $rc';
+/** Joins the parts into a sibling temp file, flushes it and renames it over the destination. */
+const JOIN_PARTS_ATOMIC_SH = 'd=$1; t=$2; shift 2; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; [ $rc = 0 ] && { cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; }; rm -f -- "$@" "$t"; exit $rc';
 function safeParse(s: string) { try { return JSON.parse(s); } catch { return undefined; } }
 
 // Declarative image / template builder (E2B Template parity).

@@ -52,6 +52,22 @@ export interface paths {
         patch: operations["patchV1BrowsersProfilesId"];
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersProfilesIdLease"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/signing-keys/{id}": {
         parameters: {
             query?: never;
@@ -1220,6 +1236,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/redactions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVRedactionsId"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/source/runs": {
         parameters: {
             query?: never;
@@ -1438,6 +1470,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersIdLiveurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/load-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLoadprofile"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1924,6 +1972,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/redactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVRedactions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/restore": {
         parameters: {
             query?: never;
@@ -2170,6 +2234,12 @@ export interface components {
             /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization. */
             screen_url: string | null;
             expires_at: string;
+            /** @description Only on a link limited to origins: the origins as you named them, each written as its origin. */
+            allowed_origins?: string[];
+            /** @description Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+            allow_subdomains?: boolean;
+            /** @description Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it). */
+            origin_rules?: string[];
         };
         /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
         BrowserHandoff: {
@@ -2212,7 +2282,29 @@ export interface components {
             web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
+            /** @description The saved profile the browser was created from; null without one. load-profile does not change it. */
+            profile_id?: string | null;
+            /** @description Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted. */
+            persist?: boolean;
+            /** @description When the last save at a stop succeeded; null before the first. */
+            last_persist_at?: string | null;
+            /** @description Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found. */
+            last_persist_error?: {
+                code: string;
+                message: string;
+                at: string;
+            } | null;
             captcha?: components["schemas"]["BrowserCaptcha"];
+            /** @description "auto" for a browser created with mode auto (docs/browsers-auto.md), else null. */
+            mode?: string | null;
+            /** @description mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made. */
+            auto?: {
+                /** @enum {string} */
+                egress?: "direct" | "residential" | "fixed";
+                country?: string;
+                direct?: string[];
+                changes?: number;
+            } | null;
             /** @description Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes. */
             solve_captchas: boolean;
             /** @description The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value. */
@@ -2355,8 +2447,32 @@ export interface components {
             timezone: string | null;
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
+            /** @description Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA. */
+            state?: string | null;
+            /** @description Managed proxy with targeting only: the city asked for. */
+            city?: string | null;
+            /** @description Managed proxy with targeting only: the autonomous system number asked for. */
+            asn?: number | null;
+            /**
+             * @description Managed proxy with targeting only: the exit pool.
+             * @enum {string}
+             */
+            network?: "residential" | "mobile";
+            /** @description Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say. */
+            exit_city?: string | null;
+            /**
+             * @description Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.
+             * @enum {boolean}
+             */
+            strict_target?: true;
+            /** @description Managed proxy with targeting only: the region (state) the lookup placed the exit in. */
+            exit_region?: string | null;
+            /** @description Managed proxy with targeting only: the autonomous system number of the exit's network, as the lookup named it; null when it did not say. */
+            exit_asn?: number | null;
+            /** @description Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target). */
+            exit_in_target?: boolean | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -2373,8 +2489,21 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "managed";
-            /** @description Exit country, e.g. US. Omitted: any. */
+            /** @description Exit country, e.g. US. Omitted: any (or the state's country). */
             country?: string;
+            /** @description ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU). */
+            state?: string;
+            /** @description City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds. */
+            city?: string;
+            /** @description Autonomous system number of the exit's network, e.g. 7922 or "AS7922". */
+            asn?: number | string;
+            /**
+             * @description Exit pool: residential (the default) or mobile (exits on mobile carriers).
+             * @enum {string}
+             */
+            network?: "residential" | "mobile";
+            /** @description true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city. */
+            strict_target?: boolean;
         };
         BrowserCdpUrl: {
             /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
@@ -2404,7 +2533,7 @@ export interface components {
             format: "state" | "full";
             /** @description A full profile's current version; null for a state profile or before the first save. */
             archive: components["schemas"]["BrowserProfileArchive"] | null;
-            /** @description Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed. */
+            /** @description Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped. */
             chromium_restarted?: boolean;
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
@@ -2423,7 +2552,7 @@ export interface components {
             };
             /** @description Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it. */
             external_id: string | null;
-            /** @description The browser that holds this profile (created with exclusive: true) until it is deleted; null when none. */
+            /** @description The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back. */
             exclusive_browser_id: string | null;
             /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
             created?: boolean;
@@ -2827,7 +2956,7 @@ export interface components {
             /** Format: date-time */
             pinned_until: string;
             logical_bytes: number;
-            /** @description True when retention alone would have expired this commit. */
+            /** @description True when the volume's retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire. */
             beyond_retention: boolean;
         };
         /** @description The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day. */
@@ -3278,6 +3407,20 @@ export interface components {
             version?: string;
             state: string;
         };
+        /** @description A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume. */
+        VolumeRetention: {
+            /** @constant */
+            mode: "never_expire";
+            /** @description A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it. */
+            max_stored_bytes?: number | null;
+        } | {
+            /** @constant */
+            mode: "window";
+            /** @description Every commit younger than this many days is kept (the head's thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message). */
+            days: number;
+            /** @description The newest this many head commits are kept, however old. */
+            keep_last: number;
+        };
         /** @description A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed. */
         Volume: {
             /** @description vol_<ulid> */
@@ -3329,6 +3472,8 @@ export interface components {
             };
             /** @description The connected bucket, when one is. */
             source?: components["schemas"]["VolumeSource"] | null;
+            /** @description The volume's own history retention (PATCH); null: the default policy. */
+            retention?: components["schemas"]["VolumeRetention"] | null;
             /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
             durability?: string;
             /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
@@ -3493,6 +3638,8 @@ export interface components {
             file_count?: number;
             overwritten_count?: number;
             tags?: string[];
+            /** @description When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise. */
+            redacted_at?: string | null;
             stats?: {
                 [key: string]: unknown;
             };
@@ -3500,6 +3647,70 @@ export interface components {
             overwritten?: components["schemas"]["PathReport"][];
             /** @description Only on GET …/commits/{ref}. */
             skipped?: components["schemas"]["PathReport"][];
+        };
+        /** @description One redaction of a block volume's versions. Never holds file content: removed_paths are the paths each redacted version added or changed. */
+        VolumeRedaction: {
+            id: string;
+            volume_id: string;
+            /**
+             * @description running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.
+             * @enum {string}
+             */
+            state: "running" | "cleaning" | "done" | "failed";
+            dry_run: boolean;
+            commits: string[];
+            reason: string;
+            requested_by?: {
+                api_key_id?: string | null;
+                user_id?: string | null;
+            };
+            created_at: string;
+            finished_at?: string | null;
+            removed_paths?: {
+                commit_id?: string;
+                paths?: string[];
+            }[];
+            plan: {
+                versions?: {
+                    commit_id?: string;
+                    /** @description The version its content is measured against. */
+                    base_id?: string | null;
+                    sub_path?: string;
+                }[];
+                /** @description Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed. */
+                holders?: {
+                    commit_id?: string;
+                    live?: {
+                        path?: string | null;
+                        /** @enum {string} */
+                        owner?: "file" | "journal" | "metadata";
+                        units?: number;
+                    }[];
+                    residue_units?: number;
+                    journal_units?: number;
+                }[];
+                /** @description The holders that get a new image with the units zeroed; every file reads as before. */
+                scrub?: string[];
+                /** @description 4 KiB units of redacted content. */
+                units?: number | null;
+                journal_units?: number | null;
+                forks?: {
+                    volume_id?: string;
+                    name?: string;
+                    commit_id?: string;
+                }[];
+                /** @description mounts, replicas, uploads, merges, unflushed, sub_path_versions. */
+                blockers?: {
+                    [key: string]: unknown;
+                } | null;
+                /** @description The refusal the redaction would get (dry run) or got. */
+                refusal?: {
+                    [key: string]: unknown;
+                } | null;
+            };
+            error?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** @description The outcome of one commit. `merged`: someone committed first and the changed paths were laid over the new head (per-file last write wins); `overwritten` lists newer paths this commit replaced, `skipped` the deletes that lost. */
         CommitResult: {
@@ -3649,6 +3860,8 @@ export interface components {
             used?: number;
             /** @description On a refusal of a limit: what the call would add, when known. */
             requested?: number;
+            /** @description On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass. */
+            max_without_max_stored_bytes?: number;
             /** @description A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting. */
             reason?: string;
         };
@@ -3656,7 +3869,7 @@ export interface components {
         VolumeLimitsOfVolume: {
             /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
             size_bytes: number;
-            /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
+            /** @description Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes". */
             stored_bytes: number;
             /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts. */
             sub_path_max_bytes: number;
@@ -4223,6 +4436,35 @@ export interface operations {
                 };
             };
         };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersProfilesIdLease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description OK */
             200: {
@@ -5304,6 +5546,8 @@ export interface operations {
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
+                    /** @description For a create: the volume's own history retention. */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -5326,12 +5570,30 @@ export interface operations {
                     "application/json": components["schemas"]["Volume"];
                 };
             };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -5407,6 +5669,8 @@ export interface operations {
                      * @enum {string}
                      */
                     durability?: "async" | "fsync";
+                    /** @description The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise). */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -5418,6 +5682,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -6021,11 +6294,16 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (persist or exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
                     profile_id?: string;
+                    /**
+                     * @description Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile's format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. The browser holds the profile until it is deleted (the profile reads it as exclusive_browser_id): any other create from the profile, or another browser's save-profile into it, answers 409 profile_in_use with the holder's browser_id.
+                     * @default false
+                     */
+                    persist?: boolean;
                     /** @description Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world ("world": "MAIN"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one. */
                     extensions?: string[];
-                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. persist: true holds the profile the same way, without the grant. */
                     exclusive?: boolean;
                     /**
                      * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
@@ -6091,6 +6369,11 @@ export interface operations {
                          */
                         share_custom_proxy?: boolean;
                     };
+                    /**
+                     * @description auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it (a bot manager's block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. 403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life).
+                     * @enum {string}
+                     */
+                    mode?: "auto";
                     /**
                      * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
                      * @default false
@@ -7084,9 +7367,22 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}. */
                         residential_proxy?: boolean | {
                             country?: string;
+                            /** @description ISO 3166-2, e.g. US-CA. */
+                            state?: string;
+                            /** @description City name; needs a country or a state. */
+                            city?: string;
+                            /** @description Autonomous system number, e.g. 7922 or "AS7922". */
+                            asn?: number | string;
+                            /**
+                             * @description Exit pool; residential is the default.
+                             * @enum {string}
+                             */
+                            network?: "residential" | "mobile";
+                            /** @description true: refuse an exit the lookup places outside the state or city. Needs a state or a city. */
+                            strict_target?: boolean;
                             bypass?: string[];
                         };
                     };
@@ -8019,6 +8315,8 @@ export interface operations {
                     /** @description Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region. */
                     region?: string;
                     source?: components["schemas"]["VolumeSourceInput"];
+                    /** @description The volume's own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type "sharedfs" it is a 400. */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -8030,6 +8328,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -8479,6 +8786,8 @@ export interface operations {
                     dirs?: string[];
                     /** @description Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan's base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned. */
                     removes?: string[];
+                    /** @description A commit id: plan only while it is the volume's head, and bind the upload to it. Another commit of the volume, or a merge queued or running on it (merge_pending: true), answers 409 head_moved, a value that names no commit of the volume (a tag or "head" included) answers 404 commit_not_found, and nothing is planned. The answer echoes base_id. The plan binds its commit: it lands with that commit as its parent, on the head, or answers 409 head_moved, also when the commit call leaves base_id out; it is never merged with another write. Without base_id the plan is not checked and a commit on a head that moved since is merged, as before. */
+                    base_id?: string;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
@@ -8503,6 +8812,8 @@ export interface operations {
                         codecs?: string[];
                         /** @description How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them. */
                         removes?: number;
+                        /** @description The base_id the request named, echoed only then: the plan was checked against it. An API that does not check base_id leaves it out: a client that sent base_id and reads none must cancel the plan. */
+                        base_id?: string;
                     };
                 };
             };
@@ -8524,6 +8835,15 @@ export interface operations {
             };
             /** @description OK */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8755,6 +9075,45 @@ export interface operations {
             };
             /** @description OK */
             408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1VolumesVRedactionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9303,6 +9662,13 @@ export interface operations {
                      * @default 3600
                      */
                     ttl_seconds?: number;
+                    /** @description control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins (e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link's own address bar that would leave them is stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser's guest, not by the page. Frames inside an allowed page are not limited. The agent's own CDP connection is not limited. Omitted: no limit. */
+                    allowed_origins?: string[];
+                    /**
+                     * @description With allowed_origins: allow each origin's site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.
+                     * @default false
+                     */
+                    allow_subdomains?: boolean;
                 };
             };
         };
@@ -9314,6 +9680,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserLiveUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdLoadprofile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The profile to load (bpf_…). */
+                    profile_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
                 };
             };
             /** @description Unauthorized */
@@ -9774,9 +10176,22 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}. */
                     residential_proxy?: boolean | {
                         country?: string;
+                        /** @description ISO 3166-2, e.g. US-CA. */
+                        state?: string;
+                        /** @description City name; needs a country or a state. */
+                        city?: string;
+                        /** @description Autonomous system number, e.g. 7922 or "AS7922". */
+                        asn?: number | string;
+                        /**
+                         * @description Exit pool; residential is the default.
+                         * @enum {string}
+                         */
+                        network?: "residential" | "mobile";
+                        /** @description true: refuse an exit the lookup places outside the state or city. Needs a state or a city. */
+                        strict_target?: boolean;
                         bypass?: string[];
                     };
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
@@ -10679,6 +11094,8 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
+                    /** @description A commit id: land only with that commit as the parent, on the head, never merged (outcome fast or noop). The head moved, or a merge is pending (merge_pending: true): 409 head_moved, nothing changed, and the upload is released (upload_released), so plan again; every later call of the upload answers head_moved. An upload planned with base_id is bound to it also when this call leaves base_id out. It must be the commit the upload was planned on (the plan's base_id), or 400 base_mismatch and the upload is kept. Without base_id the commit merges with what moved the head, as before. */
+                    base_id?: string;
                     /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
@@ -10700,6 +11117,15 @@ export interface operations {
                         /** @description Paired with on_behalf_of: read from the same commit. */
                         message?: string | null;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -10792,6 +11218,123 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1VolumesVRedactions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Commit ids of the volume. Never the head. */
+                    commits: string[];
+                    /** @description Why; kept on the record and the audit entry. */
+                    reason: string;
+                    /**
+                     * @description Required (true) unless dry_run.
+                     * @enum {boolean}
+                     */
+                    confirm_data_loss?: true;
+                    /** @description Compute the plan (the versions, the holders to scrub, blockers and forks) and change nothing. */
+                    dry_run?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

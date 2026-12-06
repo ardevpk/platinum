@@ -45,6 +45,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',
+  // what an org's auto browsers learned per site: used by its browsers in every region.
+  // Through dbGlobal (browsers/auto.ts).
+  'browser_site_routes',
   // an org's own Web Bot Auth signing keys: used by its browsers in any region and
   // served in its public key directory from any region. Through dbGlobal
   // (browsers/signingKeys.ts).
@@ -158,7 +161,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // Volumes v1: commit chain, mounts, write intents, the merge FIFO and derived
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
-  'volume_drive_log', 'volume_retention_marks',
+  'volume_drive_log', 'volume_retention_marks', 'volume_commit_redactions',
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_pending_commits', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
   // A volume's connected bucket, its per-object sync records and its sync runs.
   'volume_sources', 'volume_source_objects', 'volume_source_runs',

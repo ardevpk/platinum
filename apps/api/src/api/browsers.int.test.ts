@@ -241,6 +241,7 @@ const { flushAudit } = await import('../audit');
 const { GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL, DOH_PROBE_URLS } = await import('../browsers/proxy');
 const { writeDohPolicyCmd } = await import('../browsers/image');
 const { profileExitStateKey } = await import('../browsers/exitSession');
+const { targetOf } = await import('../residentialTargeting');
 const { K, loadConfig, resetConfig, setConfig } = await import('../config');
 
 function appAs(orgId: string, scopes?: string[], role = 'org') {
@@ -352,6 +353,39 @@ dbTest('browsers that read like a person\'s: PT_BROWSER_HUMAN only for an org gr
     expect(await humanOf('human-flag')).toBe('1');
   } finally {
     await setConfig(K.BROWSER_HUMAN_LIKE, false, 'browsers.int.test');
+    await overrides({}); await loadConfig();
+  }
+});
+
+dbTest('browser action speed: PT_BROWSER_ACTION_SPEED only for an org granted it (override, else flags.browser_action_speed), in the sum', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  const speedOf = async (name: string, body: Record<string, unknown> = {}) => {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', { name, ...body });
+    expect(r.status).toBe(201);
+    const env = calls[0].body.envVars;
+    const { PT_BROWSER_SUM: _sum, ...rest } = env;
+    expect(withEnvSum(rest).PT_BROWSER_SUM).toBe(env.PT_BROWSER_SUM);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    return env.PT_BROWSER_ACTION_SPEED;
+  };
+  try {
+    // Default: off.
+    expect(await speedOf('speed-default')).toBeUndefined();
+    // The org's grant, a restricted browser's too (its filter reads the same env through the proxy).
+    await overrides({ [orgA]: { browserActionSpeed: true } }); await loadConfig();
+    expect(await speedOf('speed-granted')).toBe('1');
+    expect(await speedOf('speed-granted-restricted', { cdp_access: 'restricted' })).toBe('1');
+    // The global flag, and an org switched off under it.
+    await setConfig(K.BROWSER_ACTION_SPEED, true, 'browsers.int.test');
+    await overrides({ [orgA]: { browserActionSpeed: false } }); await loadConfig();
+    expect(await speedOf('speed-refused')).toBeUndefined();
+    await overrides({}); await loadConfig();
+    expect(await speedOf('speed-flag')).toBe('1');
+  } finally {
+    await setConfig(K.BROWSER_ACTION_SPEED, false, 'browsers.int.test');
     await overrides({}); await loadConfig();
   }
 });
@@ -2142,10 +2176,27 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     expect(sbx.metadata.residentialExitKey).toMatch(/^[0-9a-f]{16}$/);
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 
+    // An untargeted race's answer (Cloudflare's trace) names no zone: the winner's own session is looked up
+    // once, and the page runs that zone (Dev 2026-12-06: with the race the zone matched the exit 4 of 11
+    // times). America/Phoenix is no zone the US draw makes, so only the exit's lookup can have put it there.
+    guestCalls.length = 0; calls.length = 0;
+    const zoneAsked: string[] = [];
+    exitRaceSeams.race = async (c) => ({ win: { key: c[0]!.key, index: 0, ms: 410, ip: '198.51.100.62', country: 'US', wrongCountry: false }, tried: 2, seen: ['a', 'b'], ms: 410 });
+    exitRaceSeams.zone = async (url) => { zoneAsked.push(url); return { ms: 80, ip: '198.51.100.62', country: 'US', timezone: 'America/Phoenix', city: 'Phoenix', region: 'Arizona' }; };
+    const us = await call(orgA, 'POST', '/v1/browsers', { name: 'raced-us', proxy: { type: 'managed', country: 'US' } });
+    expect(us.status).toBe(201);
+    expect(zoneAsked).toHaveLength(1);
+    expect(us.body.proxy.exit_ip).toBe('198.51.100.62');
+    expect(us.body.proxy.timezone).toBe('America/Phoenix');
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !String(g.path).includes('/dns-query'))).toEqual([]);
+    exitRaceSeams.zone = undefined;
+    await call(orgA, 'DELETE', `/v1/browsers/${us.body.id}`);
+
     guestCalls.length = 0; calls.length = 0;
     exitRaceSeams.race = async () => ({ win: null, tried: 4, seen: ['no answer within 4000 ms after 4000 ms', 'the proxy answered 502 after 900 ms'], ms: EXIT_RACE_BUDGET_MS });
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'no-exit', proxy: { type: 'managed', country: 'ME' } });
-    expect([dead.status, dead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    // A coded 500, never a 502: the edge swaps a 502's body for its own page (Dev 2026-12-06).
+    expect([dead.status, dead.body.code]).toEqual([500, 'proxy_exit_unreachable']);
     expect(dead.body.error).toContain(`no residential exit in ME answered within ${EXIT_RACE_BUDGET_MS} ms (4 tried`);
     expect(dead.body.error).toContain('the proxy answered 502');
     expect(guestCalls.filter((g) => g.op === 'proxy-probe')).toEqual([]);
@@ -2165,7 +2216,7 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     await call(orgA, 'DELETE', `/v1/browsers/${pr.body.id}`);
     await call(orgA, 'DELETE', `/v1/browsers/profiles/${p.body.id}`);
   } finally {
-    delete exitRaceSeams.race; delete exitRaceSeams.allowed; delete exitRaceSeams.candidates;
+    delete exitRaceSeams.race; delete exitRaceSeams.allowed; delete exitRaceSeams.candidates; delete exitRaceSeams.zone;
     await setConfig(K.ORG_OVERRIDES, before, 'browsers.int.test');
     await loadConfig();
   }
@@ -2850,10 +2901,10 @@ dbTest('a template still being copied to the region: 409 with its state and Retr
 }, 30_000);
 
 const profileRecord = async (profileId: string, country: string) =>
-  ((await pg`SELECT value->'n' AS n FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.n ?? null) as number | null;
+  ((await pg`SELECT value->'n' AS n FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, targetOf({ country: country.toLowerCase() }))}`)[0]?.n ?? null) as number | null;
 /** The profile's record as { n, u } (u: unplaced refusals in a row on n), or null. */
 const profileState = async (profileId: string, country: string) => {
-  const v = (await pg`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.value;
+  const v = (await pg`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, targetOf({ country: country.toLowerCase() }))}`)[0]?.value;
   return v ? { n: v.n ?? null, u: v.u ?? 0 } : null;
 };
 const UNPLACED_LOOKUP = '{"ok":true,"status":429,"body":null}';
@@ -3011,3 +3062,15 @@ dbTest('a resume whose sandbox fails to start answers browser_failed and the bro
     await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
   }
 }, 120_000);
+
+dbTest('the CAPTCHA report of a deleted browser is still read, as its GET is (the docs read it after a trial); a solve on it is not', async () => {
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'captcha-report-after-delete' });
+  expect(r.status).toBe(201);
+  expect((await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`)).status).toBe(200);
+  // Dev 2026-12-06: 404 once deleted, while GET /v1/browsers/:id still answered 200 with its usage.
+  const rep = await call(orgA, 'GET', `/v1/browsers/${r.body.id}/captcha`);
+  expect(rep.status).toBe(200);
+  expect(rep.body.totals).toMatchObject({ solved: 0, failed: 0, spend_usd: 0 });
+  expect((await call(orgB, 'GET', `/v1/browsers/${r.body.id}/captcha`)).status).toBe(404);
+  expect((await call(orgA, 'POST', `/v1/browsers/${r.body.id}/captcha/solve`, {})).status).toBe(404);
+});

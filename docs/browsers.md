@@ -163,6 +163,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `start_url` | none | An http(s) URL the start tab opens before `create` returns. See [Open a page at create](#open-a-page-at-create). |
 | `region` | the platform's choice | The [region](regions.md) to run in. |
 | `profile_id` | none | A [saved profile](browsers-profiles.md) to start from, already signed in. |
+| `persist` | `false` | With `profile_id`: every stop the API makes saves the browser into the profile first, and it holds the profile until it is deleted. See [Keep a profile up to date](browsers-profiles.md#keep-a-profile-up-to-date). |
 | `exclusive` | `false` | With `profile_id`: this browser holds the profile until it is deleted, and any other create from it answers 409 `profile_in_use`. Enabled per organization. See [Run one profile per user account](browsers-profiles.md#run-one-profile-per-user-account). |
 | `extensions` | none | Up to 5 Chrome extensions from your organization's store, loaded before `create` returns. See [Extensions](browsers-extensions.md). |
 | `fingerprint` | on | The desktop the browser presents. See [Fingerprint and proxies](browsers-identity.md). |
@@ -227,6 +228,12 @@ With it on, a page sees what it would see in Chrome, so some things wait for a u
 - Pages get the WebMCP interfaces (`ModelContext`, `WebMCPEvent`) only with Chrome's origin trial token. The `WebMCP` CDP domain still answers your client.
 
 Some things stay the guest's own, whatever the [fingerprint](browsers-identity.md): `navigator.gpu.requestAdapter()` resolves `null`, and with a `windows` or `mac` fingerprint the CSS system colors are Linux's (`ActiveText` is red, where Windows uses its link color).
+
+Camouflage wave 4 adds two more, also off by default and turned on per organization. It includes everything in wave 3.
+
+- Code your client runs in a page carries none of its library's names. A page that reads a stack from inside your `evaluate` sees no `UtilityScript` (Playwright) and no `pptr:` script URL (Puppeteer). Your code runs as you sent it.
+- With a `windows` or `mac` fingerprint, a page's `CompressionStream("gzip")` names that system in its header, as Chrome there does.
+
 ### Open a page at create
 
 Pass `start_url` to `create` to get the browser back already on a page. You skip the `connectOverCDP` and `goto` you would run before handing the browser to an agent or a person, for example a sign-in page behind a [live link](browsers-manage.md#share-a-live-view).
@@ -254,11 +261,6 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 - The start tab is the browser's first page, the one that was `about:blank`. A 404 or 500 page commits like any page.
 - `start_url` takes `http` and `https` URLs of up to 4096 characters. With `cdp_access: "restricted"` it takes public web addresses only: not a loopback, private, link-local or `localhost` address, and not Chromium's DevTools port. Anything else is a 400 before any browser is made.
 - A navigation that fails (a name that does not resolve, a refused connection, a TLS error, a download) or does not commit within 30 seconds fails the create with `start_url_failed` and Chromium's reason, such as `net::ERR_NAME_NOT_RESOLVED`. No browser is left behind.
-
-Camouflage wave 4 adds two more, also off by default and turned on per organization. It includes everything in wave 3.
-
-- Code your client runs in a page carries none of its library's names. A page that reads a stack from inside your `evaluate` sees no `UtilityScript` (Playwright) and no `pptr:` script URL (Puppeteer). Your code runs as you sent it.
-- With a `windows` or `mac` fingerprint, a page's `CompressionStream("gzip")` names that system in its header, as Chrome there does.
 
 ### Console events
 
@@ -333,7 +335,7 @@ A restricted browser refuses:
 - The `Cookie`, `Set-Cookie` and `Authorization` headers, and request bodies, in network events.
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
 - The browser's own files, file uploads by path, and `file://` pages. A page can still take [files you uploaded](browsers-files.md#upload-a-file-to-a-page).
-- `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL.
+- `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL. Chromium cannot open a connection to the browser's own loopback or address at all, so a public name that resolves to `127.0.0.1`, or a redirect to it, loads nothing.
 - A browser context with a proxy or network access of its own. Playwright's `browser.newContext({ proxy })` and Puppeteer's `createBrowserContext({ proxyServer })` fail. Without a proxy they work. Local network access permissions are not granted.
 - Turning certificate checks off, such as `Security.setIgnoreCertificateErrors`, and getting past a certificate warning page. A proxy or network between the browser and a site cannot read its HTTPS traffic or the cookies sent with it.
 - An intercepted `https` request sent on as `http`. Playwright's `route.continue({ url })` works within one scheme.
