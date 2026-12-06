@@ -432,7 +432,13 @@ class QueueOrder(unittest.TestCase):
         saved, w.GATES_ONLY = w.GATES_ONLY, os.path.join(self.gres, "gates-only")
         try:
             open(w.GATES_ONLY, "w").close()
-            self.assertEqual(self.drain(), [("gate", g)])
+            asked = []
+            saved_settled, w.settled_without_lane = w.settled_without_lane, lambda *a, **k: asked.append(a) or False
+            try:
+                self.assertEqual(self.drain(), [("gate", g)])
+            finally:
+                w.settled_without_lane = saved_settled
+            self.assertEqual(asked, [])                                          # no head was even triaged
             self.assertTrue(os.path.exists(os.path.join(self.q, f"3145-{a}")))   # still queued, untouched
             os.unlink(w.GATES_ONLY)
             self.assertEqual(self.drain(), [("gate", g), ("pr", 3145, a)])

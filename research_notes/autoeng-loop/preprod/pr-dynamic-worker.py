@@ -1447,11 +1447,12 @@ def one_pass():
     # A regress head that has waited REGRESS_MAX_WAIT_S goes with the features, oldest first: features kept
     # arriving all evening 2026-11-09 and #3162/#3171/#3173 sat queued from 13:10-14:10 for 7 h.
     now = time.time()
-    heads = sorted(pr_heads(), key=lambda h: (not prio_of(h[3]),
-                                              mode_of(h[3]) == "regress" and now - h[0] < REGRESS_MAX_WAIT_S, h[0]))
-    heads = [h for h in heads if not settled_without_lane(h[1], h[2], h[3], now=now)]
     if os.path.exists(GATES_ONLY):
-        heads = []
+        heads = []      # nor triaged: asking GitHub about 27 queued heads held a gate ~3 min (2026-12-06 17:52)
+    else:
+        heads = sorted(pr_heads(), key=lambda h: (not prio_of(h[3]),
+                                                  mode_of(h[3]) == "regress" and now - h[0] < REGRESS_MAX_WAIT_S, h[0]))
+        heads = [h for h in heads if not settled_without_lane(h[1], h[2], h[3], now=now)]
     gates = gate_queued()
     if heads and gates and TAKE_TURNS:
         last = last_kind()
