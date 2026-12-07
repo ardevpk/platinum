@@ -417,6 +417,7 @@ dbTest('with the transport\'s single write raised to 128 MiB (the load lane), a 
   const part = 16 * 2 ** 20;
   const big = noise(part + 4 * 2 ** 20);
   let firstPartWhileReceiving = false;
+  const joinsBefore = joins.length;
   writeMax = 128 * 2 ** 20 - 4096;
   try {
     const body = heldBody(big, part, () => (firstPartWhileReceiving = partFiles.size > 0));
@@ -425,6 +426,8 @@ dbTest('with the transport\'s single write raised to 128 MiB (the load lane), a 
     expect(await res.json()).toMatchObject({ name: 'wide.bin', size: big.length, sha256: sha(big) });
     expect(sha(disk(b.sandbox_id).uploads.get('wide.bin')!)).toBe(sha(big));
     expect(firstPartWhileReceiving).toBe(true);
+    // This upload's own join, of its two 16 MiB-at-most parts.
+    expect(joins.length).toBe(joinsBefore + 1);
     expect(joins.at(-1)).toBe(2);
     expect(partFiles.size).toBe(0);
   } finally { writeMax = null; }

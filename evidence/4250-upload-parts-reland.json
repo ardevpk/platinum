@@ -3,28 +3,8 @@
   "feature": "upload-parts-reland",
   "pr": 4250,
   "commit": "f480c1f1b324876e0574595fe0ef26219a356d0e",
-  "claim": "A raw browser upload over 16 MiB goes to the guest in 16 MiB parts while it arrives on a 128 MiB transport too: 100 MB at 64 MiB/s, 5806 to 2249 ms p50 (local model).",
+  "claim": "On a 128 MiB transport (the load lane, production) a raw upload over 16 MiB now goes to the guest in 16 MiB parts while it arrives, as on Dev: 100 MB from Europe on Dev 3540 to 2230 ms p50.",
   "metrics": [
-    {
-      "name": "100 MB raw upload, 128 MiB transport (the load lane's), body 64 MiB/s, guest writes 25 MiB/s each",
-      "unit": "ms p50",
-      "before": 5806,
-      "after": 2249,
-      "n_before": 5,
-      "n_after": 5,
-      "where": "local",
-      "source": "cp ~/.cache/brw-merge/kortix-e2e/tools/upload-measure2.int.test.ts apps/api/src/api/zz-measure.int.test.ts && cd apps/api && WRITE_MAX=134213632 BODY_MB_S=64 GUEST_MB_S=25 N=5 bun test src/api/zz-measure.int.test.ts (real route and spool, guest faked; before 7d23cb65d = #4245, after this branch): before 5756 5806 5741 5899 5825, after 2246 2249 2250 2240 2255"
-    },
-    {
-      "name": "100 MB raw upload, 128 MiB transport, body 1000 MiB/s, guest writes 25 MiB/s each",
-      "unit": "ms p50",
-      "before": 4473,
-      "after": 1562,
-      "n_before": 5,
-      "n_after": 5,
-      "where": "local",
-      "source": "cp ~/.cache/brw-merge/kortix-e2e/tools/upload-measure2.int.test.ts apps/api/src/api/zz-measure.int.test.ts && cd apps/api && WRITE_MAX=134213632 BODY_MB_S=1000 GUEST_MB_S=25 N=5 bun test src/api/zz-measure.int.test.ts (real route and spool, guest faked; before 7d23cb65d = #4245, after this branch): before 4437 4473 4522 4415 4521, after 1606 1555 1582 1534 1562"
-    },
     {
       "name": "100 MB raw upload from a client in Europe, replacing the same name (Dev, 16 MiB transport)",
       "unit": "ms p50",
@@ -56,7 +36,7 @@
     {
       "id": "verify/giga/checks_browser_large_upload.py::browsers.files_large_upload",
       "kind": "giga",
-      "command": "python3 giga.py run --target dev --check browsers.files_large_upload on Dev 88212ac9c (#4245, the path this PR keeps on a 16 MiB transport): PASS, cut_body_part_in_guest true, upload_40mb 845 ms. The lane run on this head comes before merge",
+      "command": "Dev 88212ac9c (#4245; Dev's 16 MiB transport takes the same path with or without this fix): PASS, cut_body_part_in_guest true. On a 128 MiB transport it runs alone on the idle load lane against this head before merge",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "load lane, gate run 6fbc33093ace-20261207T051815Z (#4245 on a 128 MiB transport): FAIL, no part of the cut 40 MB body reached the guest in 20 s"
@@ -73,8 +53,12 @@
   ],
   "not_measured": [
     {
-      "what": "browsers.files_large_upload alone on the idle load lane against this head",
-      "why": "the lane owner runs it before merge; its result and upload_40mb are added here then"
+      "what": "browsers.files_large_upload alone on the idle load lane against this head, and its upload_40mb against the gate's 374 ms",
+      "why": "required before merge: the lane owner runs it; this is the first change that sends a 128 MiB transport's uploads over 16 MiB through parts and a join"
+    },
+    {
+      "what": "a 100 MB upload on a 128 MiB transport with a real guest disk",
+      "why": "no such target reachable from a development agent; during the join the guest holds the parts and the joined file, twice the upload's size"
     },
     {
       "what": "a pre-prod gate run with this change",
