@@ -36,6 +36,31 @@ export type SyncMode = 'drive' | 'git';
  */
 export type VolumeType = 'sharedfs' | 'block';
 
+/** A volume's latest move onto a shared volume (`Volume.convert`, `Volume.conversion`). */
+export type VolumeConvertRun = {
+  /** vcr_…; absent when state is `none`. */
+  id?: string;
+  volume_id: string;
+  to?: 'shared';
+  /** none: never asked. running. done: see result. interrupted: the control plane running it stopped; convert again to resume. */
+  state: 'none' | 'running' | 'done' | 'interrupted';
+  /** converted | already | blocked | busy | failed; null while running. busy: a sandbox held the mount; convert again once it is stopped. */
+  result?: 'converted' | 'already' | 'blocked' | 'busy' | 'failed' | null;
+  step?: string | null;
+  detail?: string | null;
+  /** Running sandboxes switched without a restart. */
+  live_mounts?: number | null;
+  /** How long writes under the mount path were refused while the mounts switched. */
+  pause_ms?: number | null;
+  started_at?: string;
+  finished_at?: string | null;
+  /** The volume's type now (`conversion()` only). */
+  type?: VolumeType;
+};
+
+/** `convert('shared', { dryRun: true })`: the checks passed; nothing started. */
+export type VolumeConvertCheck = { dry_run: true; volume_id: string; to: 'shared'; eligible: true; logical_bytes: number; file_count: number };
+
 /**
  * A block volume's own history retention, in place of the default policy (the
  * newest 50 commits and every commit of the last 7 days, thinned to one per 10
@@ -1195,6 +1220,27 @@ export class Volume {
     const c = await this.client.request<VolumeCommit>('POST', `${this.base}/restore`, { to: ref });
     this._data = { ...this._data, head_commit_id: c.id };
     return c;
+  }
+
+  /**
+   * Move this block drive onto a shared volume, live and in place: the same id, name, size and mount paths;
+   * running sandboxes are switched without a restart. Returns the run (`state: 'running'`): read it with
+   * `conversion()`. `dryRun: true` runs the checks and starts nothing. Refusals throw with their code:
+   * 409 `already_shared`, `not_drive_mode` (switch with `update({ sync_mode: 'drive' })` first), `temporary_volume`,
+   * `own_retention` (set `retention: null` first), `root_disk`, `exclusive_mount`, `guest_cannot_share`,
+   * `host_cannot_share`, `convert_in_progress`; 503 `sharedfs_unavailable`, `volume_not_ready`.
+   */
+  async convert(to: 'shared', opts: { dryRun: true }): Promise<VolumeConvertCheck>;
+  async convert(to: 'shared', opts?: { dryRun?: false }): Promise<VolumeConvertRun>;
+  async convert(to: 'shared', opts?: { dryRun?: boolean }): Promise<VolumeConvertRun | VolumeConvertCheck> {
+    return this.client.request('POST', `${this.base}/convert`, { to, ...(opts?.dryRun ? { dry_run: true } : {}) });
+  }
+
+  /** The latest move of this volume onto a shared volume (`state: 'none'` when never asked), with the volume's `type` now. */
+  async conversion(): Promise<VolumeConvertRun> {
+    const r = await this.client.request<VolumeConvertRun>('GET', `${this.base}/convert`);
+    if (r.type) this._data = { ...this._data, type: r.type };
+    return r;
   }
 
   /**

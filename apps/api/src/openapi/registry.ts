@@ -1587,6 +1587,25 @@ export const COMPONENTS: Record<string, JSON> = {
     required: ['kind', 'id', 'label'],
     additionalProperties: false,
   },
+  VolumeConvertRun: {
+    type: 'object',
+    description: 'A volume\'s latest move onto a shared volume (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.',
+    properties: {
+      id: { type: 'string', description: 'vcr_…; absent when state is none.' },
+      volume_id: { type: 'string' },
+      to: { type: 'string', enum: ['shared'] },
+      state: { type: 'string', enum: ['none', 'running', 'done', 'interrupted'], description: 'none: never asked. running: being moved. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says sharedfs, and a new POST resumes the copy.' },
+      result: { type: ['string', 'null'], enum: ['converted', 'already', 'blocked', 'busy', 'failed', null], description: 'converted: shared now. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed block and moves on a later POST, once that sandbox is stopped. blocked or failed: stayed block, detail says why. null while running.' },
+      step: { type: ['string', 'null'], description: 'Where it stopped: check, copy, seal, fence, settle, final, flip, attach.' },
+      detail: { type: ['string', 'null'] },
+      live_mounts: { type: ['integer', 'null'], description: 'Running sandboxes switched to the shared volume without a restart.' },
+      pause_ms: { type: ['integer', 'null'], description: 'How long writes under the mount path were refused (EPERM) while the mounts were switched.' },
+      started_at: { type: 'string', format: 'date-time' },
+      finished_at: { type: ['string', 'null'], format: 'date-time' },
+      type: { type: 'string', enum: ['block', 'sharedfs'], description: 'The volume\'s type now (GET only).' },
+    },
+    required: ['volume_id', 'state'],
+  },
   VolumeCommit: {
     type: 'object',
     properties: {
@@ -2595,6 +2614,15 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
   },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
+  'POST /v1/volumes/{v}/convert': {
+    type: 'object',
+    description: `${SMALL_BODY} Moves a block volume in drive sync mode onto a shared volume, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. Refused, starting nothing: 409 already_shared, not_drive_mode (switch it with PATCH sync_mode "drive" first), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
+    properties: {
+      to: { type: 'string', enum: ['shared'] },
+      dry_run: { type: 'boolean', description: 'Run the checks and start nothing: 200 eligible, or the refusal.' },
+    },
+    required: ['to'],
+  },
   'POST /v1/volumes/{v}/restore': {
     type: 'object',
     description: SMALL_BODY,
@@ -3588,6 +3616,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/{v}/tags': { '200': { type: 'object', properties: { tags: { type: 'array', items: ref('VolumeTag') } }, required: ['tags'] } },
   'PUT /v1/volumes/{v}/tags/{tag}': { '200': ref('VolumeTag') },
   'DELETE /v1/volumes/{v}/tags/{tag}': { '204': { type: 'null' } },
+  'POST /v1/volumes/{v}/convert': {
+    '200': { type: 'object', description: 'dry_run: the volume can be moved.', properties: { dry_run: { type: 'boolean' }, volume_id: { type: 'string' }, to: { type: 'string' }, eligible: { type: 'boolean' }, logical_bytes: { type: 'integer' }, file_count: { type: 'integer' } }, required: ['dry_run', 'volume_id', 'eligible'] },
+    '202': ref('VolumeConvertRun'),
+    '409': ref('ApiError'),
+    '503': ref('ApiError'),
+  },
+  'GET /v1/volumes/{v}/convert': { '200': ref('VolumeConvertRun') },
   'POST /v1/volumes/{v}/restore': { '200': ref('VolumeCommit') },
   'POST /v1/volumes/{v}/fork': { '201': ref('Volume') },
   'POST /v1/volumes/{v}/redactions': {

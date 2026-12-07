@@ -781,6 +781,33 @@ export function driveBlocker(v: Pick<VolumeRecord, 'syncMode' | 'mountPath' | 'd
   return null;
 }
 
+/** Why a move of this block volume would stop at its check: `code` names the rule, `detail` says it. */
+export type DriveCheck = { code: string; detail: string };
+
+/**
+ * The move's check, before any write: the volume (driveBlocker), shared
+ * volumes served here, and its live mounts (no exclusive mount, every guest
+ * can mount a share, every running mount's host serves shared volumes).
+ * null: a move of it goes on to the copy. A dry run asks it too
+ * (api/volumes.ts POST /:v/convert), so it answers what a run would.
+ */
+export async function driveCheck(vol: VolumeRecord): Promise<DriveCheck | null> {
+  const why = driveBlocker(vol);
+  if (why) return { code: why, detail: why };
+  if (!sharedfsFilesConfigured()) return { code: 'sharedfs_unavailable', detail: 'this control plane has no shared volume file API (PT_SHAREDFS_FILES_URL)' };
+  if (!(await sharedfsServed(db))) return { code: 'sharedfs_unavailable', detail: 'no live host serves shared volumes' };
+  const rows0 = await liveRows(vol.id);
+  if (rows0.some((r) => r.exclusive)) return { code: 'exclusive_mount', detail: 'an exclusive mount holds it' };
+  const { moves, old } = await oldGuests(vol.id);
+  const why0 = moves ? `no ${GUEST_SHARE_CAP} or ${GUEST_UPGRADE_CAP}` : `no ${GUEST_SHARE_CAP}, and a host serving shared volumes is below sharedfsV ${SHAREDFS_V_MOVES_AGENT}`;
+  if (old.length) return { code: 'guest_cannot_share', detail: `a sandbox's guest cannot mount a shared volume (${why0}): ${old.slice(0, 5).join(', ')}${old.length > 5 ? ` and ${old.length - 5} more` : ''}` };
+  for (const r of rows0.filter(switchable)) {
+    const [h] = await db.execute(sql`SELECT metadata FROM hosts WHERE id = ${r.host_id}`) as any[];
+    if (hostSharedfsV(h) < 1) return { code: 'host_cannot_share', detail: `host ${r.host_id} (sandbox ${r.sandbox_id}) does not serve shared volumes` };
+  }
+  return null;
+}
+
 /**
  * Move one drive to a shared volume. Idempotent; a rerun resumes at the copy
  * (which skips what matches). One move of a volume at a time, across control
@@ -826,19 +853,8 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   };
   if (!vol) return stop('blocked', 'check', 'no such volume');
   if (vol.fsType === 'sharedfs') return { ...out, result: 'already', totalMs: Date.now() - t0 };
-  const why = driveBlocker(vol);
-  if (why) return stop('blocked', 'check', why);
-  if (!sharedfsFilesConfigured()) return stop('blocked', 'check', 'this control plane has no shared volume file API (PT_SHAREDFS_FILES_URL)');
-  if (!(await sharedfsServed(db))) return stop('blocked', 'check', 'no live host serves shared volumes');
-  const rows0 = await liveRows(volumeId);
-  if (rows0.some((r) => r.exclusive)) return stop('blocked', 'check', 'an exclusive mount holds it');
-  const { moves, old } = await oldGuests(volumeId);
-  const why0 = moves ? `no ${GUEST_SHARE_CAP} or ${GUEST_UPGRADE_CAP}` : `no ${GUEST_SHARE_CAP}, and a host serving shared volumes is below sharedfsV ${SHAREDFS_V_MOVES_AGENT}`;
-  if (old.length) return stop('blocked', 'check', `a sandbox's guest cannot mount a shared volume (${why0}): ${old.slice(0, 5).join(', ')}${old.length > 5 ? ` and ${old.length - 5} more` : ''}`);
-  for (const r of rows0.filter(switchable)) {
-    const [h] = await db.execute(sql`SELECT metadata FROM hosts WHERE id = ${r.host_id}`) as any[];
-    if (hostSharedfsV(h) < 1) return stop('blocked', 'check', `host ${r.host_id} (sandbox ${r.sandbox_id}) does not serve shared volumes`);
-  }
+  const blocked = await driveCheck(vol);
+  if (blocked) return stop('blocked', 'check', blocked.detail);
 
   // The volume's org before the first byte, so the copy's chunks land in the
   // org's store (metad orgstore.go), as a new shared volume's do

@@ -1837,6 +1837,30 @@ export const volumeSourceRuns = pgTable('volume_source_runs', {
   source: index('volume_source_runs_source_idx').on(t.sourceId, t.createdAt),
 }));
 
+// A volume's latest move onto a shared volume that its org asked for
+// (POST /v1/volumes/{v}/convert, vol/convertVolume.ts). One row per volume,
+// replaced by the next run, so the table never holds more rows than there are
+// volumes. Kept here, not in the process that runs it, so GET reads it from
+// any control plane and after a restart: a 'running' row whose heartbeat_at
+// stopped moving lost its process, and reads as interrupted.
+export const volumeConvertRuns = pgTable('volume_convert_runs', {
+  volumeId: text('volume_id').primaryKey().references(() => volumes.id, { onDelete: 'cascade' }),
+  id: text('id').notNull(), // vcr_<ulid>
+  orgId: text('org_id').notNull(),
+  target: text('target').notNull(), // shared
+  state: text('state').notNull(), // running|done
+  // vol/driveToShared.ts D2sOutcome: converted|already|blocked|busy|failed|rolled_back; null while running.
+  result: text('result'),
+  step: text('step'),
+  detail: text('detail'),
+  liveMounts: integer('live_mounts'),
+  pauseMs: integer('pause_ms'),
+  createdBy: text('created_by'),
+  startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+  heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }).defaultNow().notNull(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+});
+
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),

@@ -2212,6 +2212,43 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     } catch (e) { return errResult(e); }
   });
 
+  if (canVolumeRegister('manage')) server.registerTool('volume_convert', {
+    title: 'Move volume onto a shared volume',
+    description:
+      'Move a block volume in drive sync mode onto a shared volume, live and in place: the same id, name, size '
+      + 'and mount paths; running sandboxes are switched without a restart (writes under the mount path are '
+      + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
+      + 'dry_run=true only checks. Refused with a code: not_drive_mode (switch sync_mode to drive first), '
+      + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, exclusive_mount, '
+      + 'guest_cannot_share, host_cannot_share, convert_in_progress, sharedfs_unavailable. result "busy": a '
+      + 'sandbox held the mount; run it again once that sandbox is stopped.',
+    inputSchema: {
+      volume: volumeRef,
+      dry_run: z.boolean().default(false).describe('Check only; start nothing.'),
+      status: z.boolean().default(false).describe('Read the latest move instead of starting one.'),
+    },
+    outputSchema: {
+      volume: z.string(), state: z.string(), result: z.string().nullable(), detail: z.string().nullable(),
+      eligible: z.boolean().optional(), type: z.string().optional(),
+    },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume, dry_run, status }) => {
+    try {
+      const v = await openVol(volume);
+      if (status) {
+        const r = await v.conversion();
+        const line = r.state === 'done' ? `${r.result}${r.detail && r.result !== 'converted' ? `: ${r.detail}` : ''}` : r.state;
+        return { content: [text(`${volume}: ${line} (type ${r.type ?? '?'})`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null, ...(r.type ? { type: r.type } : {}) } };
+      }
+      if (dry_run) {
+        await v.convert('shared', { dryRun: true });
+        return { content: [text(`${volume} can move onto a shared volume (nothing started)`)], structuredContent: { volume, state: 'none', result: null, detail: null, eligible: true } };
+      }
+      const r = await v.convert('shared');
+      return { content: [text(`moving ${volume} onto a shared volume (${r.id}); read it with status=true`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null } };
+    } catch (e) { return errResult(e); }
+  });
+
   const mountPathSchema = z.string().min(2).max(255).regex(/^\//, 'absolute mount path').describe('Where the volume is mounted in the sandbox, e.g. /data.');
   // Address the mount by its vm_ id: a path is a percent-encoded URL segment,
   // which the API refuses from a scoped (confined) key.

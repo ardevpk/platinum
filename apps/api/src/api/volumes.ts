@@ -1051,6 +1051,43 @@ export const volumesRoute = new Hono<Env>()
     return c.json(serializeCommit(row));
   }))
 
+  // POST /:v/convert {"to": "shared", "dry_run"?}: move a block drive onto a
+  // shared volume, live and in place (vol/convertVolume.ts, the admin's
+  // drive-to-shared engine): same id, name, size and mount paths. 202 with
+  // the run; GET reads it. A volume the move would refuse answers its code
+  // here, before anything runs. dry_run answers the same checks and starts nothing.
+  .post('/:v/convert', wrap(async (c) => {
+    const auth = c.get('auth') as AuthCtx;
+    const vol = await loadVolume(c);
+    const body = await jsonObjectBody(cappedText(c.req.raw));
+    if (body.to !== 'shared') {
+      return err(c, 400, 'bad_request', body.to === 'block'
+        ? 'a shared volume cannot be moved back to block from the API'
+        : 'to must be "shared"');
+    }
+    const dryRun = boolField(body.dry_run, 'dry_run');
+    const { convertRefusal, startConvertRun } = await import('../vol/convertVolume');
+    const refused = await convertRefusal(vol);
+    if (refused) {
+      if (!dryRun) await audit(c, 'volume.convert', { resourceType: 'volume', resourceId: vol.id, status: 'denied', metadata: { to: 'shared', code: refused.code } });
+      throw refused;
+    }
+    if (dryRun) {
+      return c.json({ dry_run: true, volume_id: vol.id, to: 'shared', eligible: true, logical_bytes: Number(vol.logicalBytes), file_count: Number(vol.fileCount) });
+    }
+    const run = await startConvertRun(vol, { createdBy: actorId(auth) });
+    await audit(c, 'volume.convert', { resourceType: 'volume', resourceId: vol.id, metadata: { to: 'shared', run_id: run.id }, sync: true });
+    return c.json(run, 202);
+  }))
+
+  .get('/:v/convert', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    // type: the volume's type now ("sharedfs" once a move flipped it).
+    const { readConvertRun, volumeTypeNow } = await import('../vol/convertVolume');
+    const [run, type] = await Promise.all([readConvertRun(vol), volumeTypeNow(vol.id)]);
+    return c.json({ ...(run ?? { volume_id: vol.id, state: 'none' }), type });
+  }))
+
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
     let vol = await loadVolume(c);

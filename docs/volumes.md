@@ -220,6 +220,51 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
 
 When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
 
+## Move a block volume onto a shared volume
+
+A block volume in `drive` sync mode can become a shared volume in place. It keeps its id, name, size and mount paths, and running sandboxes switch to the shared volume without a restart. Its history stays: earlier commits still read, restore and fork.
+
+The move runs in the background. Check first with a dry run, then start it and read its state:
+
+```ts
+const vol = await client.volumes.get("data");
+await vol.convert("shared", { dryRun: true });
+await vol.convert("shared");
+const run = await vol.conversion(); // { state: "running" | "done" | "interrupted", result, detail, type }
+```
+```python
+vol = client.volumes.get("data")
+vol.convert("shared", dry_run=True)
+vol.convert("shared")
+run = vol.conversion()  # {"state": "running" | "done" | "interrupted", "result", "detail", "type"}
+```
+```bash
+pt vol convert data shared --dry-run
+pt vol convert data shared --wait
+pt vol convert data            # the latest move
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/data/convert" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{"to": "shared"}'
+curl "$PT_API_URL/v1/volumes/data/convert" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+When `state` is `done`, `result` says how it ended:
+
+| `result` | Meaning |
+| --- | --- |
+| `converted` | The volume is shared now. `live_mounts` sandboxes switched; `pause_ms` is how long writes under the mount path were refused (`EPERM`) during the switch. No write is lost. |
+| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there. The volume is still block. Start the move again once that sandbox is stopped. |
+| `blocked`, `failed` | The volume is still block. `detail` says why. |
+
+`interrupted` means the control plane running the move stopped. The volume is unchanged; start the move again and it carries on from what it already copied.
+
+A shared volume cannot be moved back to block. After the move:
+
+- The volume follows the shared volume rules above, such as the writer limit.
+- It bills at the same rate on what the shared volume stores. The history kept from its block days is not billed.
+- A volume with its own `retention` cannot move: shared volumes keep history on the default policy.
+
 ## Delete a volume
 
 Delete a volume by name. Detach it from every sandbox first.
@@ -271,6 +316,15 @@ A full volume behaves like a full disk inside the sandbox. The limits of the fil
 | `quota_exceeded` | 403 | A limit was hit. `limit` names it, with `max` and `used`. |
 | `sharedfs_unsupported` | 422 | The call works on block volumes only. |
 | `sharedfs_unavailable` | 503 | Shared volumes are unavailable now. Retry, or create a block volume. |
+| `already_shared` | 409 | Move to shared: the volume is already shared. |
+| `not_drive_mode` | 409 | Move to shared: only a `drive` sync mode volume moves. Set `sync_mode` to `drive` with `PATCH` first. |
+| `own_retention` | 409 | Move to shared: the volume has its own `retention`. Set it to `null` with `PATCH` first. |
+| `temporary_volume` | 409 | Move to shared: a temporary volume cannot move. |
+| `root_disk` | 409 | Move to shared: a sandbox's root disk cannot move. |
+| `exclusive_mount` | 409 | Move to shared: an exclusive mount holds the volume. Detach it first. |
+| `guest_cannot_share`, `host_cannot_share` | 409 | Move to shared: a sandbox mounting the volume runs a template or host that cannot mount a shared volume. `error` names it. |
+| `convert_in_progress` | 409 | Move to shared: a move of this volume is running. Read it with `GET …/convert`. |
+| `volume_not_ready` | 503 | Move to shared: the volume is still being created. Retry. |
 
 The SDKs raise a matching error class, such as `VolumeBusyError` and `QuotaExceededError`.
 

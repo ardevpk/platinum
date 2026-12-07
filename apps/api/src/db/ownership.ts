@@ -171,6 +171,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_pending_commits', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
   // A volume's connected bucket, its per-object sync records and its sync runs.
   'volume_sources', 'volume_source_objects', 'volume_source_runs',
+  // A volume's latest move onto a shared volume asked through the API.
+  'volume_convert_runs',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks', 'volume_chunk_refs', 'volume_chunk_copy',
   // metering, produced where the sandboxes run; settled into the global ledger

@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, type Volume, type CommitResult, type VolumeFileEntry, type VolumeSourceInput } from '@platinum-dev/sdk';
+import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, type Volume, type VolumeConvertRun, type CommitResult, type VolumeFileEntry, type VolumeSourceInput } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, promptHidden, sdk, spinner, viaSdk, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
@@ -876,6 +876,50 @@ const restore = defineCommand({
   }, { resourceIds: false }),
 });
 
+const convert = defineCommand({
+  meta: { name: 'convert', description: 'Move a block drive onto a shared volume, live and in place (same name, id and mount paths). Without a target: show the latest move.' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id' },
+    to: { type: 'positional', required: false, description: 'Target type: shared' },
+    'dry-run': { type: 'boolean', description: 'Run the checks only; start nothing' },
+    wait: { type: 'boolean', description: 'Wait until the move ends and print its outcome' },
+  },
+  run: handler(async (ctx, args) => {
+    const v = await vol(ctx, volumeArg(args.name));
+    if (!args.to) return emitRun(ctx, v.name, await call(() => v.conversion()));
+    if (String(args.to) !== 'shared') throw new CliError('target must be "shared"', 'a volume moves onto a shared volume; moving back to block is not offered');
+    if (args['dry-run']) {
+      const r = await call(() => v.convert('shared', { dryRun: true }));
+      note(ctx, paint.green('✓') + ` ${v.name} can move onto a shared volume (nothing started)`);
+      return emit(ctx, r);
+    }
+    let run = await call(() => v.convert('shared'));
+    note(ctx, paint.green('✓') + ` moving ${v.name} onto a shared volume (${run.id})`);
+    if (!args.wait) {
+      note(ctx, paint.dim(`  follow it with \`pt vol convert ${v.name}\``));
+      return emit(ctx, run);
+    }
+    const until = Date.now() + 6 * 60 * 60_000;
+    while (run.state === 'running' && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 2000));
+      run = await call(() => v.conversion());
+    }
+    emitRun(ctx, v.name, run);
+    if (run.state !== 'done' || (run.result !== 'converted' && run.result !== 'already')) process.exitCode = 1;
+  }, { resourceIds: false }),
+});
+
+function emitRun(ctx: Ctx, name: string, r: VolumeConvertRun) {
+  const how = r.state === 'none' ? 'never moved'
+    : r.state === 'running' ? 'moving onto a shared volume'
+    : r.state === 'interrupted' ? 'move interrupted; run `pt vol convert ' + name + ' shared` again to resume'
+    : r.result === 'converted' || r.result === 'already' ? `shared${r.live_mounts ? ` (${r.live_mounts} running sandbox${r.live_mounts === 1 ? '' : 'es'} switched, writes paused ${r.pause_ms ?? 0} ms)` : ''}`
+    : `not moved: ${r.result}${r.step ? ` at ${r.step}` : ''}`;
+  note(ctx, `${name}: ${how}${r.detail && r.result !== 'converted' ? paint.dim(`\n  ${r.detail}`) : ''}`);
+  emit(ctx, r);
+}
+
 const fork = defineCommand({
   meta: { name: 'fork', description: 'Create a new volume from a commit (default head). No bytes are copied.' },
   args: {
@@ -1035,7 +1079,7 @@ export const volumeCommand = defineCommand({
     create, list, info, mounts, delete: del, rename, mode, limits, source,
     ls, cat, stat, du, cp, mv, rm,
     attach, detach, publish, wait,
-    log, diff, tag, restore, fork,
+    log, diff, tag, restore, fork, convert,
     commit: mountOp('commit', 'Commit a mount now and wait until durable (inside a sandbox).'),
     pull: mountOp('pull', 'Commit, then switch a mount to the latest head (inside a sandbox).'),
     status: mountOp('status', "Show a mount's state and dirty bytes (inside a sandbox)."),
