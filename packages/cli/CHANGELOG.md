@@ -3,11 +3,23 @@
 ## Unreleased
 
 ### Added
+- `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
+  `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
+  (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
+  `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
+- `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
+  from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
+- `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
+  one, counted from now.
 - `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS
   client, no kernel extension), and `pt vol unmount DIR` unmounts it once pending writes are saved. A shared volume
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
+
+### Fixed
+- A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
+  became part of the command.
 
 ## 0.10.0
 
