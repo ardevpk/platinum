@@ -1,0 +1,90 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "upload-parts-reland",
+  "pr": 4250,
+  "commit": "f480c1f1b324876e0574595fe0ef26219a356d0e",
+  "claim": "A raw browser upload over 16 MiB goes to the guest in 16 MiB parts while it arrives on a 128 MiB transport too: 100 MB at 64 MiB/s, 5806 to 2249 ms p50 (local model).",
+  "metrics": [
+    {
+      "name": "100 MB raw upload, 128 MiB transport (the load lane's), body 64 MiB/s, guest writes 25 MiB/s each",
+      "unit": "ms p50",
+      "before": 5806,
+      "after": 2249,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "cp ~/.cache/brw-merge/kortix-e2e/tools/upload-measure2.int.test.ts apps/api/src/api/zz-measure.int.test.ts && cd apps/api && WRITE_MAX=134213632 BODY_MB_S=64 GUEST_MB_S=25 N=5 bun test src/api/zz-measure.int.test.ts (real route and spool, guest faked; before 7d23cb65d = #4245, after this branch): before 5756 5806 5741 5899 5825, after 2246 2249 2250 2240 2255"
+    },
+    {
+      "name": "100 MB raw upload, 128 MiB transport, body 1000 MiB/s, guest writes 25 MiB/s each",
+      "unit": "ms p50",
+      "before": 4473,
+      "after": 1562,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "cp ~/.cache/brw-merge/kortix-e2e/tools/upload-measure2.int.test.ts apps/api/src/api/zz-measure.int.test.ts && cd apps/api && WRITE_MAX=134213632 BODY_MB_S=1000 GUEST_MB_S=25 N=5 bun test src/api/zz-measure.int.test.ts (real route and spool, guest faked; before 7d23cb65d = #4245, after this branch): before 4437 4473 4522 4415 4521, after 1606 1555 1582 1534 1562"
+    },
+    {
+      "name": "100 MB raw upload from a client in Europe, replacing the same name (Dev, 16 MiB transport)",
+      "unit": "ms p50",
+      "before": 3540,
+      "after": 2230,
+      "n_before": 9,
+      "n_after": 9,
+      "where": "dev",
+      "source": "python3 ~/.cache/brw-merge/kortix-e2e/tools/upl-proof.py https://api-dev.platinum.dev 3, key on stdin: before a86afb48b (04:31Z), after 88212ac9c = #4245 (05:05Z), whose path on Dev's 16 MiB transport this PR keeps"
+    },
+    {
+      "name": "browsers.files_large_upload upload_40mb on the load lane, one write after the whole body (#4245 on a 128 MiB transport)",
+      "unit": "ms",
+      "before": 374,
+      "n_before": 1,
+      "where": "lane",
+      "source": "pre-prod gate run 6fbc33093ace-20261207T051815Z, giga-full.jsonl on the bench: timings.upload_40mb [374.5], cut_body_part_in_guest false"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browserFiles.int.test.ts::with the transport's single write raised to 128 MiB (the load lane), a raw upload over 16 MiB still sends a 16 MiB part to the guest while the rest of the body arrives",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/kx_files_test bun test src/api/browserFiles.int.test.ts (bun 1.4.2): 12 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "browserFiles.ts and files.ts from 7d23cb65d (#4245): 11 pass, 1 fail; the guest got no part during the 3 s hold, the 20 MiB body went as one write after it ended"
+    },
+    {
+      "id": "verify/giga/checks_browser_large_upload.py::browsers.files_large_upload",
+      "kind": "giga",
+      "command": "python3 giga.py run --target dev --check browsers.files_large_upload on Dev 88212ac9c (#4245, the path this PR keeps on a 16 MiB transport): PASS, cut_body_part_in_guest true, upload_40mb 845 ms. The lane run on this head comes before merge",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "load lane, gate run 6fbc33093ace-20261207T051815Z (#4245 on a 128 MiB transport): FAIL, no part of the cut 40 MB body reached the guest in 20 s"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "88212ac9cc33c78a92df92637363f801a142a3fb",
+      "result": "pass",
+      "detail": "Dev on #4245's path (16 MiB transport, unchanged here): 36/36 100 MB uploads 201 with the bytes' sha256; browsers.files_large_upload PASS with a part in the guest before the cut",
+      "source": "https://github.com/kortix-ai/platinum/pull/4245#issuecomment-7472400872"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "browsers.files_large_upload alone on the idle load lane against this head",
+      "why": "the lane owner runs it before merge; its result and upload_40mb are added here then"
+    },
+    {
+      "what": "a pre-prod gate run with this change",
+      "why": "the gate runs on the release that carries the merge; a development agent does not dispatch it"
+    }
+  ],
+  "rollback": "Revert this PR: a raw upload on a 128 MiB transport goes back to one write after its whole body; Dev goes back to #4249's state.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4245",
+    "https://github.com/kortix-ai/platinum/pull/4249",
+    "apps/api/src/browsers/files.ts"
+  ]
+}
