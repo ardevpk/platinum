@@ -1,15 +1,16 @@
-"""A browser's large upload: a raw body over 16 MiB goes into the guest in 16 MiB parts, joined at the end.
+"""A browser's large upload: a raw body over 16 MiB is written to the guest while it still arrives.
 
-browsers.files_large_upload: a fresh restricted browser's first upload is 40 MB raw, the multi-part path
-(apps/api/src/browsers/files.ts writeInParts and joinPartsCmd) into an uploads folder that does not exist yet
-(#4243: that answered 502). Parts are 16 MiB whatever larger single write the target's transport allows (the
-load lane: 128 MiB), so the check takes the same path on every target. It must answer 201 with the bytes'
-sha256; the guest's file must hash the same and be listed, and no part may be left. Then a 40 MB body that
-stops half way: the parts of a large raw upload go to the guest while its body still arrives (#4245), so the
-check holds the connection open until a part is in the guest, then closes it. Within 30 s nothing of that body
-may be in the guest (no part, no file), it may not be listed, and that must still hold 3 s later. On a target
-reached directly (http://, the PR and load lanes) a part must reach the guest before the cut; behind an edge
-that buffers request bodies none can, which is noted and not a failure. Measured: the 40 MB upload.
+browsers.files_large_upload: a fresh restricted browser's first upload is 40 MB raw, into an uploads folder that
+does not exist yet (#4243: that answered 502). On a transport whose single write is 16 MiB (Dev) the body goes up in
+16 MiB parts joined at the end (apps/api/src/browsers/files.ts writeInParts, joinPartsCmd); on one that takes it in
+one write (the load lane, production: 128 MiB) it is one write that follows the body, renamed into place
+(writeWhileArriving, movePartCmd). Either way the guest's file appears in the parts folder while the body arrives.
+It must answer 201 with the bytes' sha256; the guest's file must hash the same and be listed, and nothing may be
+left in the parts folder. Then a 40 MB body that stops half way: the check holds the connection open until the
+guest has a file of it in the parts folder, then closes it. Within 30 s nothing of that body may be in the guest
+(no part, no file), it may not be listed, and that must still hold 3 s later. On a target reached directly
+(http://, the PR and load lanes) a part must reach the guest before the cut; behind an edge that buffers request
+bodies none can, which is noted and not a failure. Measured: the 40 MB upload.
 """
 import hashlib
 import http.client
@@ -114,7 +115,7 @@ def _large_upload(ctx):
         if not seen:
             if urllib.parse.urlsplit(ctx.t.api).scheme == "http":
                 raise Fail(f"no part of a 40 MB body reached the guest within {PART_WAIT_S} s of its first 20 MB arriving:"
-                           " the API writes a raw upload's 16 MiB parts only after its whole body")
+                           " the API writes a raw upload over 16 MiB to the guest only after its whole body")
             ctx.note(f"no part reached the guest within {PART_WAIT_S} s of the first 20 MB being sent; this target is"
                      " reached through an edge, which may hold a request body back, so only a direct target requires one")
         t0, state = clock(), None

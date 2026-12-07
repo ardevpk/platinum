@@ -10,6 +10,7 @@
 //   DELETE /:id/uploads/:name
 
 import { createReadStream } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { Hono } from 'hono';
 import { audit } from '../audit';
@@ -32,6 +33,41 @@ import * as files from '../browsers/files';
 export function fileRange(path: string, start: number, end: number): ReadableStream<Uint8Array> {
   if (end <= start) return new Blob([]).stream();
   return Readable.toWeb(createReadStream(path, { start, end: end - 1 })) as unknown as ReadableStream<Uint8Array>;
+}
+
+/** How much of a spool still being written one read of followRange waits for. */
+const FOLLOW_CHUNK = 2 ** 20;
+
+/**
+ * [start, end) of a spool still being written, as it arrives: each 1 MiB chunk is read once the spool holds it
+ * (`waitFor(n)` answers the spool's path once it holds n bytes, and rejects with the body's error).
+ */
+export function followRange(waitFor: (n: number) => Promise<string>, start: number, end: number): ReadableStream<Uint8Array> {
+  let pos = start;
+  let fh: FileHandle | null = null;
+  const close = async () => { const f = fh; fh = null; await f?.close().catch(() => {}); };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (pos >= end) { await close(); controller.close(); return; }
+        const upto = Math.min(end, pos + FOLLOW_CHUNK);
+        const path = await waitFor(upto);
+        fh ??= await open(path, 'r');
+        const chunk = new Uint8Array(upto - pos);
+        for (let got = 0; got < chunk.length;) {
+          const { bytesRead } = await fh.read(chunk, got, chunk.length - got, pos + got);
+          if (bytesRead === 0) throw new Error(`the spool ended at byte ${pos + got}, before ${upto}`);
+          got += bytesRead;
+        }
+        controller.enqueue(chunk);
+        pos = upto;
+      } catch (e) {
+        await close();
+        controller.error(e);
+      }
+    },
+    async cancel() { await close(); },
+  });
 }
 
 /** Room for a multipart body's delimiters and part headers around the file. */
@@ -197,7 +233,8 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const sha256 = spooling.then((whole) => sha256Of(fileRange(whole.path, 0, whole.size)));
         sha256.catch(() => {});
         const signal = AbortSignal.any([c.req.raw.signal, bodyFailed.signal]);
-        const writing = files.putUpload(auth, id, asked!, declared, sha256, async (a, b) => fileRange(await progress.waitFor(b), a, b), signal, partBytes);
+        const writing = files.putUpload(auth, id, asked!, declared, sha256, async (a, b) => fileRange(await progress.waitFor(b), a, b), signal, partBytes,
+          (a, b) => followRange(progress.waitFor, a, b));
         const [spooled, written] = await Promise.allSettled([spooling, writing]);
         if (spooled.status === 'fulfilled') spool = spooled.value;
         // The body's own failure (a disconnect, a length mismatch) is the answer, not what it did to the parts.

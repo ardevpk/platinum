@@ -65,6 +65,9 @@ const partFiles = new Map<string, Uint8Array>();
 /** Part writes the guest has begun (each reads its whole range first, then takes `writeMs`). */
 let partWritesStarted = 0;
 const joins: number[] = [];
+/** Whole-body parts renamed into place (files.ts writeWhileArriving), and streamed whole-body writes to fail. */
+const moves: string[] = [];
+let failWholeWrites = 0;
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const answer = (o: object) => ({ ok: true, exit_code: (o as any).ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
 const realInvm = await import('../invmAgent');
@@ -105,6 +108,15 @@ mock.module('../invmAgent', () => ({
       disk(sandboxId).uploads.set(dest!.slice(dest!.lastIndexOf('/') + 1), Buffer.concat(bufs as Uint8Array[]));
       return answer({ ok: true });
     }
+    if (cmd[0] === 'sh' && cmd[3] === 'move') {
+      const [dest, part] = cmd.slice(4);
+      const b = partFiles.get(part!);
+      partFiles.delete(part!);
+      if (!b) return answer({ ok: false, code: 'move_failed', error: 'exit 1' });
+      moves.push(part!);
+      disk(sandboxId).uploads.set(dest!.slice(dest!.lastIndexOf('/') + 1), b);
+      return answer({ ok: true });
+    }
     if (cmd[0] === 'rm') { for (const n of cmd.slice(3)) partFiles.delete(n); return { ok: true, exit_code: 0, stdout: '' }; }
     // Whether the guest holds the restricted CDP filter (files.ts refuseSealedFullAccess).
     if (cmd[0] === 'test' && cmd[2] === CDP_FILTER_FILE) return { ok: true, exit_code: restricted.has(sandboxId) ? 0 : 1, stdout: '' };
@@ -117,6 +129,7 @@ mock.module('../invmAgent', () => ({
   },
   writeFileStream: async (sid: string, path: string, body: ReadableStream<Uint8Array>, size: number) => {
     if (path.startsWith('/var/lib/pt-browser-files/parts/')) partWritesStarted++;
+    if (path.endsWith('-whole') && failWholeWrites > 0) { failWholeWrites--; await body.cancel(); throw new Error('write_file: no ack'); }
     const b = new Uint8Array(await new Response(body).arrayBuffer());
     await Bun.sleep(writeMs);
     expect(b.length).toBe(size);
@@ -412,25 +425,56 @@ dbTest('a raw upload over one transport write sends its first part to the guest 
   expect(partFiles.size).toBe(0);
 }, 60_000);
 
-dbTest('with the transport\'s single write raised to 128 MiB (the load lane), a raw upload over 16 MiB still sends a 16 MiB part to the guest while the rest of the body arrives', async () => {
+/** A 20 MiB body behind a 128 MiB transport (the load lane, production): over one 16 MiB part, inside one write. */
+const wide = () => noise(16 * 2 ** 20 + 4 * 2 ** 20);
+
+dbTest('with the transport\'s single write raised to 128 MiB (the load lane), a raw upload over 16 MiB is one guest write that starts while the body still arrives, renamed into place with no join', async () => {
   const b = await newBrowser({ name: 'files-overlap-wide' });
-  const part = 16 * 2 ** 20;
-  const big = noise(part + 4 * 2 ** 20);
-  let firstPartWhileReceiving = false;
-  const joinsBefore = joins.length;
+  const big = wide();
+  const started = partWritesStarted;
+  const [joinsBefore, movesBefore] = [joins.length, moves.length];
+  let writingWhileReceiving = false;
   writeMax = 128 * 2 ** 20 - 4096;
   try {
-    const body = heldBody(big, part, () => (firstPartWhileReceiving = partFiles.size > 0));
+    const body = heldBody(big, 16 * 2 ** 20, () => (writingWhileReceiving = partWritesStarted > started));
     const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=wide.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
     expect(res.status).toBe(201);
     expect(await res.json()).toMatchObject({ name: 'wide.bin', size: big.length, sha256: sha(big) });
     expect(sha(disk(b.sandbox_id).uploads.get('wide.bin')!)).toBe(sha(big));
-    expect(firstPartWhileReceiving).toBe(true);
-    // This upload's own join, of its two 16 MiB-at-most parts.
-    expect(joins.length).toBe(joinsBefore + 1);
-    expect(joins.at(-1)).toBe(2);
+    expect(writingWhileReceiving).toBe(true);
+    // One write, renamed: nothing joined, nothing left in the parts directory.
+    expect(partWritesStarted).toBe(started + 1);
+    expect(joins.length).toBe(joinsBefore);
+    expect(moves.length).toBe(movesBefore + 1);
     expect(partFiles.size).toBe(0);
   } finally { writeMax = null; }
+}, 60_000);
+
+dbTest('behind a 128 MiB transport, a body that ends short is a length mismatch and leaves no part and no file; a streamed write that fails while the body is fine is written again from the whole body', async () => {
+  const b = await newBrowser({ name: 'files-wide-short' });
+  const big = wide();
+  writeMax = 128 * 2 ** 20 - 4096;
+  try {
+    const started = partWritesStarted;
+    const short = heldBody(big, 16 * 2 ** 20, () => partWritesStarted > started, 16 * 2 ** 20);
+    const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=short.bin`, { body: short, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
+    expect(res.status).toBe(400);
+    expect((await res.json() as { code: string }).code).toBe('content_length_mismatch');
+    await Bun.sleep(200);
+    expect(disk(b.sandbox_id).uploads.has('short.bin')).toBe(false);
+    expect(partFiles.size).toBe(0);
+
+    // The transport gives up on the streamed write (its 300 s ceiling, a slow client): the whole body is written again.
+    failWholeWrites = 1;
+    const movesBefore = moves.length;
+    const again = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=again.bin`, { body: big, headers: { 'content-length': String(big.length) } });
+    expect(again.status).toBe(201);
+    expect(await again.json()).toMatchObject({ name: 'again.bin', size: big.length, sha256: sha(big) });
+    expect(sha(disk(b.sandbox_id).uploads.get('again.bin')!)).toBe(sha(big));
+    expect(failWholeWrites).toBe(0);
+    expect(moves.length).toBe(movesBefore + 1);
+    expect(partFiles.size).toBe(0);
+  } finally { writeMax = null; failWholeWrites = 0; }
 }, 60_000);
 
 dbTest('a raw upload over one transport write whose body ends short is a length mismatch, and no part is left behind, not even one still being written', async () => {

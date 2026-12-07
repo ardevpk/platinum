@@ -230,6 +230,47 @@ export function joinPartsCmd(dest: string, joined: string, parts: string[]): str
 }
 
 /** Write `size` bytes as parts no larger than one transport write, then join them into `dest` in the guest. */
+/** The guest step that renames one whole-body part into `dest` (one filesystem: no copy), its folder made first. */
+export function movePartCmd(dest: string, part: string): string[] {
+  const script = 'dest=$1; part=$2; '
+    + 'if mkdir -p -m 0755 -- "$(dirname -- "$dest")" && chmod 0644 -- "$part" && mv -f -- "$part" "$dest"; '
+    + 'then echo \'{"ok":true}\'; else rc=$?; rm -f -- "$part"; echo "{\\"ok\\":false,\\"code\\":\\"move_failed\\",\\"error\\":\\"exit $rc\\"}"; fi';
+  return ['sh', '-c', script, 'move', dest, part];
+}
+
+/**
+ * A body over one part that still fits one transport write (a 128 MiB transport: the load lane, production),
+ * written while it arrives: one write into PARTS_DIR that follows the spool, renamed into place once the whole
+ * body is in and checked. Unlike a join it copies nothing in the guest. A streamed write that fails while the
+ * body is fine (the transport's 300 s ceiling on a slow client) is written again from the whole spool.
+ */
+async function writeWhileArriving(
+  sid: string, dest: string, size: number, follow: (start: number, end: number) => ReadableStream<Uint8Array>,
+  body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal: AbortSignal | undefined,
+  checked: string | Promise<string>,
+): Promise<string> {
+  const part = `${PARTS_DIR}/${ulid().toLowerCase()}-whole`;
+  let sha256: string;
+  try {
+    await step(sid, ['sh', '-c', 'mkdir -p -m 0700 -- "$1" && echo \'{"ok":true}\'', 'mkdir', PARTS_DIR]);
+    let streamed = true;
+    try {
+      await writeFileStream(sid, part, follow(0, size), size, 0o600, 120_000, signal);
+    } catch (e) {
+      // The body failed (the route aborts `signal` with its error) or the caller left: nothing more is written.
+      if (signal?.aborted) throw e;
+      streamed = false;
+    }
+    sha256 = await checked;
+    if (!streamed) await writeFileStream(sid, part, await body(0, size), size, 0o600, 120_000, signal);
+  } catch (e) {
+    await execInvm(sid, ['rm', '-f', '--', part], STEP_TIMEOUT_MS).catch(() => {});
+    throw e;
+  }
+  await step(sid, movePartCmd(dest, part), STEP_TIMEOUT_MS);
+  return sha256;
+}
+
 async function writeInParts(
   sid: string, dest: string, size: number, partBytes: number,
   body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal: AbortSignal | undefined,
@@ -280,6 +321,8 @@ export async function putUpload(
   body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal?: AbortSignal,
   /** Parts of at most this size (a body written while it arrives: receivingPartBytes()); default one transport write. */
   partBytes?: number,
+  /** The body as it still arrives: given, a body that fits one transport write is written by writeWhileArriving. */
+  follow?: (start: number, end: number) => ReadableStream<Uint8Array>,
 ): Promise<BrowserUpload> {
   const name = fileName(rawName);
   if (!name) throw badName();
@@ -297,11 +340,16 @@ export async function putUpload(
         + 'Delete some first (DELETE /v1/browsers/:id/uploads/:name).');
     }
     const path = `${UPLOAD_DIR}/${name}`;
-    const one = Math.min(maxWriteFilePayloadBytes(), partBytes ?? Infinity);
+    const max = maxWriteFilePayloadBytes();
+    const one = Math.min(max, partBytes ?? Infinity);
     // `sha256` settles once the whole body is in and checked: no file becomes the browser's before that.
     if (size <= one) {
       const checked = await sha256;
       await writeFileStream(sid, path, await body(0, size), size, 0o644, 120_000, signal);
+      return { name, path, size, sha256: checked, mime: mimeOf(name), created_at: new Date().toISOString() };
+    }
+    if (follow && size <= max) {
+      const checked = await writeWhileArriving(sid, path, size, follow, body, signal, sha256);
       return { name, path, size, sha256: checked, mime: mimeOf(name), created_at: new Date().toISOString() };
     }
     const checked = await writeInParts(sid, path, size, one, body, signal, sha256);

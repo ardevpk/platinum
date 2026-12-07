@@ -95,6 +95,32 @@ test('an upload over one transport write splits into parts no larger than one wr
   expect(() => partRanges(10, 0)).toThrow();
 });
 
+test('the move step: a whole-body part is renamed over the file (same inode, nothing copied) into a folder it makes; a failed move keeps the old file', async () => {
+  const { movePartCmd } = await import('./files');
+  const dir = mkdtempSync(join(tmpdir(), 'pt-move-'));
+  try {
+    const run = (argv: string[]) => JSON.parse(Bun.spawnSync(argv, { stdout: 'pipe', stderr: 'pipe' }).stdout.toString().trim().split('\n').pop()!);
+    const inode = (f: string) => Bun.spawnSync(['stat', '-c', '%i', f]).stdout.toString().trim();
+    // A browser's first upload: no upload has made its directory yet.
+    const dest = join(dir, 'uploads', 'up loaded "x".bin');
+    const part = join(dir, 'w-whole');
+    writeFileSync(part, 'WHOLE');
+    const before = inode(part);
+    expect(run(movePartCmd(dest, part))).toEqual({ ok: true });
+    expect(readFileSync(dest, 'utf8')).toBe('WHOLE');
+    expect(inode(dest)).toBe(before);
+    expect(Bun.spawnSync(['stat', '-c', '%a', dest]).stdout.toString().trim()).toBe('644');
+    expect(Bun.spawnSync(['stat', '-c', '%a', join(dir, 'uploads')]).stdout.toString().trim()).toBe('755');
+    expect(await Bun.file(part).exists()).toBe(false);
+
+    const failed = run(movePartCmd(dest, join(dir, 'missing-whole')));
+    expect(failed).toMatchObject({ ok: false, code: 'move_failed' });
+    expect(readFileSync(dest, 'utf8')).toBe('WHOLE');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('the join step: parts in order replace the file whole, then are removed; a failed join keeps the old file and removes the parts', async () => {
   const { joinPartsCmd } = await import('./files');
   const dir = mkdtempSync(join(tmpdir(), 'pt-join-'));
