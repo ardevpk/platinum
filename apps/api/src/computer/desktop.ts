@@ -18,7 +18,7 @@
 // what keeps a PNG small), bounded to DESKTOP_MIN..DESKTOP_MAX. Not a stateful
 // template: the display starts at boot, after the create's env is in place.
 
-import { DESKTOP_DISPLAY, DESKTOP_TEMPLATE_NAME } from './actions';
+import { DESKTOP_DISPLAY, DESKTOP_READY, DESKTOP_RUN_DIR, DESKTOP_TEMPLATE_NAME } from './actions';
 
 /** Debian 12 (bookworm) slim, by digest (pulled 2026-12-07). */
 const DESKTOP_BASE_IMAGE = 'docker.io/library/debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e';
@@ -38,7 +38,7 @@ export const DESKTOP_PACKAGES = [
   // apps: a terminal and a browser (with its setuid sandbox helper)
   'xterm', 'chromium', 'chromium-sandbox',
   // fonts, certificates, sudo, a D-Bus session for desktop apps
-  'fonts-dejavu-core', 'fonts-liberation2', 'fonts-noto-color-emoji', 'ca-certificates', 'sudo', 'dbus-x11',
+  'fonts-dejavu-core', 'fonts-liberation2', 'fonts-noto-color-emoji', 'fonts-noto-cjk', 'ca-certificates', 'sudo', 'dbus-x11',
 ] as const;
 
 const SESSION_PATH = '/usr/local/bin/pt-desktop-session';
@@ -62,7 +62,7 @@ if [ "$W" -lt ${DESKTOP_MIN.width} ] || [ "$W" -gt ${DESKTOP_MAX.width} ] || [ "
 fi
 as_user() { setpriv --reuid=$U --regid=$U --init-groups env HOME=/home/$U USER=$U LOGNAME=$U SHELL=/bin/bash DISPLAY=${DESKTOP_DISPLAY} "$@"; }
 wait_x() { until [ -S $X/X${X_N} ]; do sleep 0.1; done; }
-mkdir -p -m 1777 $X
+mkdir -p -m 1777 $X && rm -rf ${DESKTOP_RUN_DIR} && mkdir -p -m 755 ${DESKTOP_RUN_DIR}
 (while :; do
   rm -f $X/X${X_N} /tmp/.X${X_N}-lock
   as_user Xtigervnc ${DESKTOP_DISPLAY} -geometry \${W}x\${H} -depth 24 -dpi 96 -ac -nolisten tcp -rfbport -1 -SecurityTypes None -desktop desktop
@@ -78,6 +78,11 @@ done) &
   echo "[pt-desktop] the taskbar exited ($?); starting it again"; sleep 1
 done) &
 wait_x && echo "[pt-desktop] display ${DESKTOP_DISPLAY} up at \${W}x\${H}"
+# Ready once the window manager answers and the taskbar is mapped, plus a second for
+# the taskbar's launchers: computer/actions.ts waits for this mark before any action.
+n=0
+until { as_user xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; } && as_user xdotool search --onlyvisible --class tint2 >/dev/null 2>&1 || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
+sleep 1; : >${DESKTOP_READY}; echo "[pt-desktop] ready"
 wait
 `;
 

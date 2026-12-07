@@ -1842,6 +1842,7 @@ export type { VolumeHolder } from './errors.js';
 // The value import is one-way: process.ts imports Platinum as a TYPE only, so
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
+import { SandboxComputer } from './computer.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
 import { RegionalRoutes, createRegion, isBareResource, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
@@ -1895,6 +1896,8 @@ export type {
   VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
+export { SandboxComputer } from './computer.js';
+export type { ComputerAction, ComputerActionName, ComputerResult, ComputerCallOptions } from './computer.js';
 export type {
   ManagedProcess, ProcessLogs, ProcessStreamEvent, ProcessSignal, ProcessSignalName,
   ProcessStartSpec, ProcessStartOptions, ProcessCallOptions, ProcessLogsOptions,
@@ -3101,6 +3104,14 @@ export class Sandbox {
    */
   readonly volumes: SandboxVolumes;
 
+  /** The desktop of a sandbox made from the `pt-desktop` template: screenshot, mouse
+   *  and keyboard, in the shape computer-use models call them:
+   *
+   *      const r = await sbx.computer.action({ action: 'left_click', coordinate: [640, 400] });
+   *      r.screenshot?.data;   // PNG after the click, base64
+   */
+  readonly computer: SandboxComputer;
+
   constructor(public readonly client: Platinum, id: string, init: SandboxInit = {}) {
     this.id = resourceIdSegment(id, 'sandbox id');
     this.name = init.name ?? null;
@@ -3108,6 +3119,7 @@ export class Sandbox {
     this.placedPool = init.placedPool ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
     this.process = new SandboxProcesses(client, this.id);
+    this.computer = new SandboxComputer(client, this.id);
     this.volumes = new SandboxVolumes(client, this.id);
   }
 

@@ -262,7 +262,7 @@ export function planAction(b: ComputerAction): ComputerPlan {
   }
 
   if (mode !== 'shot') settleMs = b.action === 'wait' ? settleMs : 0;
-  const timeoutMs = 5_000 + actionMs + settleMs + (mode === 'shot' ? 5_000 : 0);
+  const timeoutMs = 5_000 + READY_WAIT_S * 1000 + actionMs + settleMs + (mode === 'shot' ? 5_000 : 0);
   return {
     argv: ['sh', '-c', GUEST_SCRIPT, 'pt-computer', mode, seconds(settleMs), ...x],
     mode,
@@ -283,6 +283,15 @@ export const EXIT_NO_TOOLS = 91;
 export const EXIT_ACTION_FAILED = 92;
 export const EXIT_SCREENSHOT_FAILED = 93;
 
+/** The desktop template's session directory and the mark it writes once the window
+ *  manager and the taskbar are up (computer/desktop.ts). A taskbar that has just started
+ *  drops clicks (measured on prod: a click 1 s after tint2 started opened nothing, the
+ *  same click 6 s later opened the terminal), so the script waits for the mark, at most
+ *  READY_WAIT_S, when the directory exists. A display without it is driven at once. */
+export const DESKTOP_RUN_DIR = '/run/pt-desktop';
+export const DESKTOP_READY = `${DESKTOP_RUN_DIR}/ready`;
+export const READY_WAIT_S = 10;
+
 /**
  * Run by the guest as `sh -c GUEST_SCRIPT pt-computer <mode> <settle> <xdotool args...>`.
  * Fixed text: nothing a caller sends is part of it. Prints, by mode:
@@ -294,6 +303,7 @@ export const GUEST_SCRIPT = [
   `export DISPLAY=${DESKTOP_DISPLAY}`,
   `[ -S /tmp/.X11-unix/X${DESKTOP_DISPLAY.slice(1)} ] || { echo 'no X display ${DESKTOP_DISPLAY}' >&2; exit ${EXIT_NO_DISPLAY}; }`,
   `command -v xdotool >/dev/null 2>&1 && command -v scrot >/dev/null 2>&1 || { echo 'xdotool or scrot is missing' >&2; exit ${EXIT_NO_TOOLS}; }`,
+  `if [ -d ${DESKTOP_RUN_DIR} ]; then n=0; until [ -f ${DESKTOP_READY} ] || [ $n -ge ${READY_WAIT_S * 10} ]; do sleep 0.1; n=$((n+1)); done; fi`,
   'm=$1 s=$2; shift 2',
   `if [ $# -gt 0 ]; then xdotool "$@" || exit ${EXIT_ACTION_FAILED}; fi`,
   '[ "$m" = none ] && exit 0',

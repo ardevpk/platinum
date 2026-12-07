@@ -108,10 +108,10 @@ test('validation errors are ComputerInputError, so the route answers 400 with th
 });
 
 test('timeouts cover the action and the screenshot', () => {
-  expect(planAction({ action: 'left_click', screenshot: false }).timeoutMs).toBe(5_000);
-  expect(planAction({ action: 'left_click' }).timeoutMs).toBe(5_000 + 300 + 5_000);
-  expect(planAction({ action: 'wait', duration: 10 }).timeoutMs).toBe(5_000 + 10_000 + 10_000 + 5_000);
-  expect(planAction({ action: 'type', text: 'x'.repeat(MAX_TYPE_CHARS), screenshot: false }).timeoutMs).toBe(5_000 + MAX_TYPE_CHARS * 16);
+  expect(planAction({ action: 'left_click', screenshot: false }).timeoutMs).toBe(15_000);
+  expect(planAction({ action: 'left_click' }).timeoutMs).toBe(15_000 + 300 + 5_000);
+  expect(planAction({ action: 'wait', duration: 10 }).timeoutMs).toBe(15_000 + 10_000 + 10_000 + 5_000);
+  expect(planAction({ action: 'type', text: 'x'.repeat(MAX_TYPE_CHARS), screenshot: false }).timeoutMs).toBe(15_000 + MAX_TYPE_CHARS * 16);
 });
 
 const PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x66, 0x61, 0x6b, 0x65]).toString('base64');
