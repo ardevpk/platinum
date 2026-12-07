@@ -1,5 +1,24 @@
 # @platinum-dev/sdk changelog
 
+## 0.10.2
+
+### Changed
+- Regional routing for the 0.10 line (the same change as on main after 0.12.0). A call about a sandbox or browser goes straight to the API host of
+  the region it lives in (`https://us-east.api.platinum.dev` for us-east) instead of through
+  `https://api.platinum.dev`, which forwards it: measured from a US caller, the forward cost +180 ms per
+  create, +390 ms per delete and about 70 ms per other call. A create that names a region with a host
+  of its own goes there directly; a create naming no region, lists, templates and everything else stay
+  on the default host. Resources are remembered per process from create, get and list answers (their
+  `api_url`, else their `region`), so a client made per call still routes a sandbox another client created.
+- On only for the default API URL. Any other `apiUrl` keeps every call on it; `regionalRouting: false`
+  or `PLATINUM_REGIONAL_ROUTING=0` turns it off (sandbox handles still pin to `api_url`, as in 0.10.1).
+- A regional host that cannot serve a call hands it to the default host once: a connection that never
+  opened (any call; the host is then skipped for 5 minutes), a dropped connection or 5xx (GET, HEAD,
+  OPTIONS, DELETE only), a 404 for the sandbox or browser itself, or a create refused with
+  `cross_region_in_process`. A client-side timeout is not resent.
+- `RegionInfo.api_url`: the API host serving each region, read from `GET /v1/regions` where the server
+  sends it. `KNOWN_REGIONAL_HOSTS` is exported.
+
 ## 0.10.1
 
 ### Fixed
