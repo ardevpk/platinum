@@ -32,6 +32,18 @@ class FeaturesGate(unittest.TestCase):
             self.assertEqual(bool(r.FEATURE_TITLE.match(t)), want, t)
 
 
+    def test_a_reverted_feature_leaves_the_release(self):
+        # 2026-12-07: #4245 reverted after its check failed the gate; the revert's own release must not need it.
+        subjects = ['Revert "perf(browsers): a large upload\'s parts go to the guest while its body still arrives (#4245)" (#4251)',
+                    "perf(browsers): a large upload's parts go to the guest while its body still arrives (#4245)",
+                    "feat(api): z (#4300)"]
+        self.assertEqual(r.reverted_prs(subjects), {4245})
+        # git's own revert subject before a squash adds the PR number
+        self.assertEqual(r.reverted_prs(['Revert "feat: x (#12)"']), {12})
+        # a revert of a revert, a plain fix and a feature title revert nothing
+        self.assertEqual(r.reverted_prs(['Revert "Revert \"feat: x (#12)\" (#13)" (#14)', "fix: y (#15)", "feat: Revert something (#16)"]), {13})
+        self.assertFalse(r.FEATURE_TITLE.match(subjects[0]))
+
 
 class FeatureOrgChecks(unittest.TestCase):
     """A release feature's check that needs lane org B runs again as lane-ns; its result stands (37c92f358 gate)."""

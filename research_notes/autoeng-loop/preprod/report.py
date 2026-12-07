@@ -27,6 +27,22 @@ PR_REF = re.compile(r"\(#(\d+)\)\s*$")
 # dynamic test and pass it here: no grandfathering by PR number (#3047 was opened before the rule and
 # merged after it, with a waiver, 2026-11-08), no waiver.
 FEATURE_TITLE = re.compile(r"^(feat|perf)(\(|:|!)")
+# A revert in the release takes its PR's feature out: git titles a revert `Revert "<subject>"`, and a squash-merged
+# revert PR adds its own " (#M)". The reverted code does not ship, so its dynamic test is not the release's to pass
+# (its check and evidence leave with it). 2026-12-07: #4245 was reverted after its check failed the gate on
+# 6fbc33093; without this the release carrying the revert failed "#4245 no evidence".
+REVERT_OF = re.compile(r'^Revert "(.*)"(?:\s*\(#\d+\))?\s*$')
+
+
+def reverted_prs(subjects):
+    """PR numbers whose own commit a later `Revert "... (#N)"` subject in this list takes back."""
+    out = set()
+    for line in subjects:
+        m = REVERT_OF.match(line.strip())
+        inner = m and PR_REF.search(m.group(1))
+        if inner:
+            out.add(int(inner.group(1)))
+    return out
 
 # Regression limits: a value is a regression only past BOTH the ratio and the absolute margin,
 # so noise on a fast step (a 4 ms pickup going to 6 ms) never fails a release.
@@ -95,7 +111,8 @@ def release_features(repo, base, head):
     if log.returncode != 0:
         return None
     titled = {int(m.group(1)): line for line in log.stdout.splitlines() for m in [PR_REF.search(line)] if m}
-    prs = list(titled)
+    reverted = reverted_prs(log.stdout.splitlines())
+    prs = [pr for pr in titled if pr not in reverted]
     files = git("ls-tree", "--name-only", head, "evidence/").stdout.split()
     out = {}
     for pr in prs:
