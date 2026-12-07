@@ -8,16 +8,19 @@
   `https://api.platinum.dev`, which forwards it: measured from a US caller, the forward cost +180 ms per
   create, +390 ms per delete and about 70 ms per other call. A create that names a region with a host
   of its own goes there directly; a create naming no region, lists, templates and everything else stay
-  on the default host. Resources are remembered per process from create, get and list answers (their
-  `api_url`, else their `region`), so a client made per call still routes a sandbox another client created.
+  on the default host. Where a resource lives is learned per process from the rows the API builds (a
+  create's answer, a list's rows, GET or PATCH of the resource: its `api_url`, else its `region`), so a
+  client made per call still routes a sandbox another client created. Answers from inside a sandbox
+  (files, processes, exec) teach nothing.
+- Hosts come only from `GET /v1/regions` (`RegionInfo.api_url`) and a seed, `KNOWN_REGIONAL_HOSTS`
+  (exported): the default host or a name under it. A row's `api_url` only picks among those.
 - On only for the default API URL. Any other `apiUrl` keeps every call on it; `regionalRouting: false`
   or `PLATINUM_REGIONAL_ROUTING=0` turns it off (sandbox handles still pin to `api_url`, as in 0.10.1).
-- A regional host that cannot serve a call hands it to the default host once: a connection that never
-  opened (any call; the host is then skipped for 5 minutes), a dropped connection or 5xx (GET, HEAD,
-  OPTIONS, DELETE only), a 404 for the sandbox or browser itself, or a create refused with
-  `cross_region_in_process`. A client-side timeout is not resent.
-- `RegionInfo.api_url`: the API host serving each region, read from `GET /v1/regions` where the server
-  sends it. `KNOWN_REGIONAL_HOSTS` is exported.
+- A call a regional host cannot serve goes to the default host once, within the call's deadline: a
+  transport failure (the host is then skipped for 5 minutes; the call is resent only if it never reached
+  the server or is idempotent), a 5xx without a Platinum error code on an idempotent call unless the
+  answer said not to retry, or a 404 saying the sandbox or browser is not on a host the SDK picked from
+  its map. A create's 404, a handle's 404 and a client-side timeout stand.
 
 ## 0.10.1
 
