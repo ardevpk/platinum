@@ -148,7 +148,7 @@
    "why": "no model API key on the build box"
   }
  ],
- "rollback": "Unset computerUse for the org (or keep flags.computer_use false, the default): the routes answer 403 and nothing else changes. Or revert this PR; the global pt-desktop template, if built, is deleted with DELETE /v1/templates/:id.",
+ "rollback": "Revert this PR: the /computer routes, the SDK and MCP methods go with it, and nothing else depends on them. A global pt-desktop template, if built, is removed with DELETE /v1/templates/:id; without that template no sandbox has a desktop to drive (409 desktop_unavailable).",
  "links": [
   "https://github.com/kortix-ai/platinum/pull/4323",
   "apps/api/src/computer/actions.ts",

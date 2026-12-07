@@ -1401,7 +1401,7 @@ export const COMPONENTS: Record<string, JSON> = {
   // Computer use (computer/actions.ts).
   ComputerResult: {
     type: 'object',
-    description: 'The state after the action. 403 computer_use_not_enabled while the organization does not have computer use; 409 desktop_unavailable when the sandbox has no X display (not created from the pt-desktop template); 422 computer_action_failed when xdotool refused the action; 502 screenshot_failed or exec_failed when the guest did not answer.',
+    description: 'The state after the action. 409 desktop_unavailable when the sandbox has no X display (not created from the pt-desktop template); 422 computer_action_failed when xdotool refused the action; 502 screenshot_failed or exec_failed when the guest did not answer.',
     properties: {
       action: { type: 'string', enum: [...COMPUTER_ACTIONS] },
       cursor: { type: 'object', properties: { x: { type: 'integer' }, y: { type: 'integer' } }, required: ['x', 'y'], description: 'The pointer, in screen pixels.' },
@@ -3288,8 +3288,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
-  'POST /v1/sandboxes/{id}/computer/action': { '200': ref('ComputerResult'), '400': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError'), '422': ref('ApiError'), '502': ref('ApiError') },
-  'POST /v1/sandboxes/{id}/computer/screenshot': { '200': ref('ComputerResult'), '403': ref('ApiError'), '409': ref('ApiError'), '502': ref('ApiError') },
+  'POST /v1/sandboxes/{id}/computer/action': { '200': ref('ComputerResult'), '400': ref('ApiError'), '409': ref('ApiError'), '422': ref('ApiError'), '502': ref('ApiError') },
+  'POST /v1/sandboxes/{id}/computer/screenshot': { '200': ref('ComputerResult'), '409': ref('ApiError'), '502': ref('ApiError') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
     '201': {
