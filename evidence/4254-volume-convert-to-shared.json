@@ -3,7 +3,7 @@
   "feature": "volume-convert-to-shared",
   "pr": 4254,
   "commit": "46cbd8186df464a03178754971e25188fe6a9835",
-  "claim": "An org moves its own block drive onto a shared volume from POST /v1/volumes/{v}/convert: an eligible drive answers 202 (404 on main) with a run read back from Postgres; 9 refusal cases answer their own code.",
+  "claim": "Users move their own block drive onto a shared volume via POST /v1/volumes/{v}/convert: 202 with a run kept in Postgres (404 on main); 9 refusals answer their own code.",
   "metrics": [
     {
       "name": "POST /v1/volumes/{v}/convert {\"to\":\"shared\"} on an eligible block drive",
@@ -16,14 +16,14 @@
       "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55491/pt bun test src/api/volumes.convert.int.test.ts (bun 1.3.14, scratch Postgres 16 migrated with bun run db:migrate), test 'an eligible drive: 202 running ...'; before: the same file with src/api/volumes.ts from origin/main 2b722c6b1"
     },
     {
-      "name": "refusal cases that answer their own code before any run starts (already_shared, not_drive_mode, temporary_volume, own_retention, root_disk, volume_not_ready, sharedfs_unavailable, convert_in_progress from a live run, convert_in_progress from an admin move lease)",
+      "name": "refusal cases answering their own code before any run starts",
       "unit": "cases",
       "before": 0,
       "after": 9,
       "n_before": 9,
       "n_after": 9,
       "where": "local",
-      "source": "same command and file; before: every case answered 404 with src/api/volumes.ts from origin/main 2b722c6b1"
+      "source": "same command and file (already_shared, not_drive_mode, temporary_volume, own_retention, root_disk, volume_not_ready, sharedfs_unavailable, convert_in_progress from a live run and from an admin move lease); before: every case answered 404 with src/api/volumes.ts from origin/main 2b722c6b1"
     }
   ],
   "tests": [
