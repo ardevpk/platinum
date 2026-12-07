@@ -134,7 +134,7 @@ describe('first-page block recovery, through the guest routes', () => {
 
     // The org's next browser blocked on the same host: the remembered exit, looked at alone, first.
     const fx2 = await fixture({ orgId: fx.orgId });
-    const r2 = await api(fx2)('/recover', { url: YELP, signal: 'datadome_challenge', status: 403, whole: true });
+    const r2 = await api(fx2)('/recover', { url: YELP, signal: 'datadome_banned', status: 403, whole: true });
     expect(r2.body).toMatchObject({ action: 'reload', route: 'residential', remembered: true });
     expect(net.raced[1]).toEqual([key]);
   });

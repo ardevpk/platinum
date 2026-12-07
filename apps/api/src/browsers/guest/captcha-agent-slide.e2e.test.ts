@@ -215,33 +215,28 @@ describe.skipIf(!chrome)('slide rung: DataDome\'s "slide right" CAPTCHA, dragged
     await tab.close();
   }, 60_000);
 
-  test('with first-page recovery: a DataDome CAPTCHA with no frame to slide (a first-party, in-process one) is switched at once', async () => {
+  test('with first-page recovery: a DataDome CAPTCHA with no frame to slide (a first-party, in-process one) is no exit switch', async () => {
     const ws = await launch();
     const { seen } = await agentOn(ws, { slide: true, recover: true });
-    const t0 = Date.now();
     const tab = await open(ws, '/?noframe=1');
-    const end = Date.now() + 15_000;
-    while (!seen.recovers.length && Date.now() < end) await Bun.sleep(200);
-    expect(seen.recovers.map((b) => b.signal)).toEqual(['datadome_challenge']);
-    // No wait on a slide that cannot come (the slide rung's SLIDE_SHOW_MS is 20 s).
-    expect(Date.now() - t0).toBeLessThan(10_000);
+    await Bun.sleep(12_000);
+    // DataDome's CAPTCHA is the site letting this exit through a check: never a switch.
+    expect(seen.recovers).toEqual([]);
     expect(seen.events.filter((e) => e.type === 'datadome')).toEqual([]);
     await tab.close();
   }, 30_000);
 
-  test('with first-page recovery: a slide DataDome rejects is reported, then the exit switch is asked for', async () => {
+  test('with first-page recovery: a slide DataDome rejects is reported, and no exit switch follows', async () => {
     const ws = await launch();
     const { seen } = await agentOn(ws, { slide: true, recover: true });
     const tab = await open(ws, '/?reject=1');
     const end = Date.now() + 40_000;
-    while (!seen.recovers.length && Date.now() < end) await Bun.sleep(300);
+    while (!seen.events.some((e) => e.code === 'slide_rejected') && Date.now() < end) await Bun.sleep(300);
+    await Bun.sleep(8000);
     const s = await tab.read();
     expect(s.dd.map((x: any) => x.ok)).toEqual([false]);
     expect(seen.events.filter((e) => e.event === 'captcha.failed').map((e) => [e.type, e.code])).toEqual([['datadome', 'slide_rejected']]);
-    expect(seen.recovers.map((b) => b.signal)).toEqual(['datadome_challenge']);
-    // The drag came first: the rejection was reported before the switch was asked for.
-    const failedAt = seen.events.find((e) => e.code === 'slide_rejected')!.at;
-    expect(failedAt).toBeLessThanOrEqual(seen.recovers[0].at);
+    expect(seen.recovers).toEqual([]);
     await tab.close();
-  }, 60_000);
+  }, 70_000);
 });

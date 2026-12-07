@@ -68,9 +68,9 @@ const site = { posted: false };
 const html = (title: string, body: string, status = 200, headers: Record<string, string> = {}) =>
   new Response(`<!doctype html><html><head><title>${title}</title></head><body>${body}</body></html>`, { status, headers: { 'content-type': 'text/html', ...headers } });
 const content = () => html('results', '<h1 id="ok">the results</h1>');
-const server = Bun.serve({
+const server: ReturnType<typeof Bun.serve> = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch(req) {
+  fetch(req): Response {
     const u = new URL(req.url);
     // eBay's answer through a refused exit (headers and text as recorded), the page once switched.
     if (u.pathname === '/akamai') {
@@ -97,6 +97,16 @@ const server = Bun.serve({
       return cp.switched ? content() : html('site', `<p id="cmsg">Please enable JS and disable any ad blocker</p><script>var dd={'rt':'c','cid':'AHrl','hsh':'3BD2','t':'bv','s':46977,'host':'geo.captcha-delivery.com'}</script>`,
         403, { server: 'DataDome', 'x-datadome': 'protected' });
     }
+    // DataDome's device check as Yelp's 403 starts (rt=i, its interstitial frame), here one that never clears; and
+    // DataDome's CAPTCHA (t=fe) with no slide. `/ddban-check`: a ban (t=bv) through the refused exit, then, through
+    // the new one, the device check.
+    const ddPage = (dd: string): Response => html('site', `<p id="cmsg">Please enable JS and disable any ad blocker</p><script>var dd=${dd}</script>
+      <iframe src="http://localhost:${server.port}/interstitial/?cid=x" width="400" height="300"></iframe>`, 403, { server: 'DataDome', 'x-datadome': 'protected' });
+    const DD_CHECK = `{'rt':'i','cid':'AHrl','hsh':'3BD2','b':1,'s':46977,'e':'e','host':'geo.captcha-delivery.com'}`;
+    if (u.pathname === '/ddcheck') return ddPage(DD_CHECK);
+    if (u.pathname === '/ddcaptcha') return ddPage(`{'rt':'c','cid':'AHrl','hsh':'3BD2','t':'fe','s':46977,'host':'geo.captcha-delivery.com'}`);
+    if (u.pathname === '/ddban-check') return cp.switched ? ddPage(DD_CHECK) : ddPage(`{'rt':'c','cid':'AHrl','hsh':'3BD2','t':'bv','s':46977,'host':'geo.captcha-delivery.com'}`);
+    if (u.pathname === '/interstitial/') return html('check', '<p>checking your device</p>');
     // Reddit's shape: a CAPTCHA page whose form post answers 429 (Retry-After: 0) the first time; the
     // page loads once it was posted.
     if (u.pathname === '/prove' && req.method === 'POST') {
@@ -203,6 +213,37 @@ suite('first-page block recovery in a real Chromium, with zero client calls', ()
     const r = await visit(c, at('/datadome'), OK, 20_000);
     expect(r.value).toBe('the results');
     expect(cp.recovers).toEqual([{ url: at('/datadome'), signal: 'datadome_banned', status: 403, whole: true }]);
+    c.close();
+  }, 90_000);
+
+  // Yelp on Dev (2026-12-07): an exit moved ~32 s into DataDome's device check met Yelp's own 403 and the slider
+  // never came. The check and the CAPTCHA are passable on the exit the page came on: never a switch.
+  test('DataDome\'s device check (rt=i) that does not clear: no exit switch, past where one used to come (15 s)', async () => {
+    reset();
+    const c = await launch();
+    const r = await visit(c, at('/ddcheck'), OK, 22_000);
+    expect(r.value).toBeNull();
+    expect(cp.recovers).toEqual([]);
+    expect(cp.switches).toBe(0);
+    c.close();
+  }, 90_000);
+
+  test('DataDome\'s CAPTCHA (t=fe), with no slide rung to pass it: no exit switch', async () => {
+    reset();
+    const c = await launch();
+    const r = await visit(c, at('/ddcaptcha'), OK, 12_000);
+    expect(r.value).toBeNull();
+    expect(cp.recovers).toEqual([]);
+    c.close();
+  }, 90_000);
+
+  test('the exit ladder: a ban (t=bv) switched, then DataDome\'s device check on the new exit is not its refusal (no second rung)', async () => {
+    reset();
+    const c = await launch({ recover_switches: 3, recover_budget_ms: 8000 });
+    await visit(c, at('/ddban-check'), OK, 22_000);
+    expect(cp.recovers.map((b) => [b.signal, b.attempt])).toEqual([['datadome_banned', 1]]);
+    expect(cp.switches).toBe(1);
+    expect(cp.results).toEqual([]);
     c.close();
   }, 90_000);
 

@@ -80,6 +80,10 @@ import type { ProxyView } from './proxy';
 export const RECOVER_SIGNALS = ['datadome_banned', 'datadome_challenge', 'datadome_interstitial', 'akamai_edge', 'perimeterx_block'] as const;
 /** Classes only an org with the exit ladder switches for. */
 const LADDER_SIGNALS: ReadonlySet<RecoverSignal> = new Set<RecoverSignal>(['perimeterx_block']);
+/** DataDome's device check (rt=i) and its CAPTCHA (t=fe): the site letting the exit through a check, never a switch
+ *  (an agent of this release never asks for one; an older browser's agent may). Moving the exit mid-check trades it
+ *  for a hard block: on Yelp (Dev, 2026-12-07) the new exit met Yelp's own 403 and the slider never came. */
+export const PASSABLE_SIGNALS: ReadonlySet<RecoverSignal> = new Set<RecoverSignal>(['datadome_challenge', 'datadome_interstitial']);
 export type RecoverSignal = (typeof RECOVER_SIGNALS)[number];
 const httpUrl = z.string().max(4096).refine((u) => /^https?:\/\/[^\s]+$/.test(u), 'url must be an http(s) URL');
 /** POST /v1/browser-captcha/recover. `whole`: the blocked page is the browser's first site. */
@@ -410,6 +414,7 @@ export async function recoverFromBlock(b: RecoverBrowser, body: z.infer<typeof R
   const host = hostKey(body.url);
   if (!host) return none('bad_request', 'url names no host');
   if (!blockRecoveryEnabled(b.orgId)) return none('recovery_off', 'first-page block recovery is not enabled for this organization');
+  if (PASSABLE_SIGNALS.has(body.signal)) return none('passable_check', `${body.signal} is a check the page can pass on this exit: no switch`);
   if (b.proxy?.type !== 'managed' || !b.sandboxId) return none('exit_not_movable', 'only a browser on a managed proxy has an exit Platinum can switch');
   const sbx = await deps.sandbox(b.sandboxId);
   if (!sbx) return none('browser_not_ready', 'the browser\'s sandbox is gone');

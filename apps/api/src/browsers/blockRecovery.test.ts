@@ -176,6 +176,16 @@ describe('a switch', () => {
     expect(seen.moves + seen.races + seen.pushed.length).toBe(0);
   });
 
+  test('DataDome\'s device check (rt=i) and its CAPTCHA (t=fe) are passable: no switch, nothing raced or pushed', async () => {
+    grant({ browserBlockRecovery: true, browserBlockLadder: true });
+    const seen = harness();
+    for (const signal of ['datadome_interstitial', 'datadome_challenge'] as const) {
+      expect(await recoverFromBlock(BROWSER, { ...body, signal })).toMatchObject({ action: 'none', code: 'passable_check' });
+      expect(await recoverFromBlock(BROWSER, { ...body, signal, attempt: 2, budget_ms: 4000 })).toMatchObject({ action: 'none', code: 'passable_check' });
+    }
+    expect(seen.moves + seen.races + seen.pushed.length + seen.recorded.length).toBe(0);
+  });
+
   test('only a managed browser, never a saved profile\'s', async () => {
     grant({ browserBlockRecovery: true });
     let seen = harness();

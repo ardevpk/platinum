@@ -73,9 +73,12 @@
 //     exit once (a new checked residential session, or the host direct where the org allows it), the
 //     old exit's bot-management cookies are dropped and the page loaded again. A whole-browser switch
 //     only on the browser's first site: every clearance a site gave the old exit is bound to it;
-//   - a challenge a solve can pass (DataDome t=fe, Cloudflare's challenge page): the CAPTCHA ladder's.
-//     DataDome has no solve here (and a managed exit is never given to the solver), so its challenge
-//     falls through to the one switch; DataDome's device check is given RECOVER_DD_WAIT_MS first;
+//   - a challenge a solve can pass (DataDome t=fe, Cloudflare's challenge page): the CAPTCHA ladder's,
+//     never a switch. DataDome's device check (rt=i, its interstitial frame) and its CAPTCHA (t=fe, the slide
+//     rung's) are the site letting the exit through a check: the page is watched until the check clears, turns
+//     into the CAPTCHA or into a ban (t=bv, a switch), never switched for. A switch there trades the passable
+//     check for a hard block: on Yelp (Dev, 2026-12-07) the exit moved ~32 s into the device check met Yelp's own
+//     403, and the slider never came. Nor does the exit ladder count either as the new exit's refusal;
 //   - a 429 right after a solve on the site: Retry-After (at least RETRY_MIN_MS) on the same exit,
 //     then the page the solve was for, once; and no second solve there for RATE_HOLD_MS.
 // With the exit ladder (config.recover_switches > 1, the org's browserBlockLadder grant) a site that refuses the
@@ -885,8 +888,8 @@ const STATE_EVERY_MS = 30_000;
 const CLEAN_TO_ASK = 5;
 /** Chromium's connections are ended at most this often: a page cannot make the guest reset them in a loop. */
 const RESET_EVERY_MS = 15_000;
-/** First-page recovery: how long DataDome's device check is given to clear by itself. On Yelp (Dev,
- *  2026-12-06, managed US) it turned into DataDome's CAPTCHA frame (t=fe) 6-7 s after the load. */
+/** How long DataDome's device check takes, at most as seen: on Yelp (Dev, 2026-12-06, managed US) it turned into
+ *  DataDome's CAPTCHA frame (t=fe) 6-7 s after the load. Recovery never switches during it (classifyBlock 'wait'). */
 const RECOVER_DD_WAIT_MS = 15_000;
 /** How long after a switch's answer was cut the agent asks again: the push (at most ~3 s with its waits)
  *  and the control plane's record of the switch are in by then. */
@@ -936,7 +939,7 @@ class Agent {
     // `slide`: the slide rung on DataDome's "slide right" CAPTCHA (the control plane's captcha.slide).
     this.slide = !!slide;
     this.slides = []; // { t, site }: the slides of the last hour
-    this.slid = new Set(); // sites the slide rung is done with (slid, or left): recovery may switch for them
+    this.slid = new Set(); // sites the slide rung is done with (slid, or left)
     this.slideHeld = new Map(); // site → until: DataDome rejected a slide there, none again before then
     this.pointer = new Map(); // page session → where its CDP pointer is
     // `solving`: CAPTCHAs are worked on by this agent (captcha auto, or a manual pass).
@@ -1174,11 +1177,10 @@ class Agent {
       if (was) { this.recovering.delete(host); this.reportRecoverResult({ url: facts.url, ok: true }).catch((e) => this.log('recover: result not sent:', e.message)); }
       return false;
     }
-    // DataDome's device check: it may clear by itself (the page then navigates).
-    if (c.action === 'wait' && Date.now() - t.navAt < RECOVER_DD_WAIT_MS) return false;
-    // DataDome's CAPTCHA goes to the slide rung first, where it is on and DataDome's own frame is under the page (a
-    // first-party CAPTCHA host, or an in-process frame, never is): the switch once the rung is done with the site.
-    if (c.signal === 'datadome_challenge' && this.slidePending(sessionId, t, facts, site)) return false;
+    // DataDome's device check (rt=i) and its CAPTCHA (t=fe) are passable: no switch, and no refusal of an exit the
+    // page came after (the exit ladder's). The page is looked at again until the check clears (the page navigates),
+    // becomes the CAPTCHA (the slide rung's, where it is on) or a ban (t=bv: the switch then).
+    if (c.action === 'wait' || c.signal === 'datadome_challenge') return false;
     t.recovered = nav;
     if (was && c.action !== 'retry') {
       // Blocked again after the switch: the route did not pass, and is reported so before any next rung (the
@@ -1463,20 +1465,11 @@ class Agent {
     return out;
   }
 
-  /** Whether recovery should leave a DataDome CAPTCHA to the slide rung for now: the rung is on and not done with the
-   *  site, and DataDome's own frame (its device check or its CAPTCHA, on the host the page names) is under the page,
-   *  within the device check's wait and the slider's show from the page's start. */
-  slidePending(sessionId, t, facts, site) {
-    if (!this.slide || !this.solving || this.slid.has(site) || !facts || !facts.dd || !facts.dd.host) return false;
-    if (Date.now() - t.navAt > RECOVER_DD_WAIT_MS + SLIDE_SHOW_MS) return false;
-    return this.ddFrames(sessionId, DD_FRAME_PATH).some((f) => slideFrameOf(f.url, facts.dd.host, facts.url, DD_FRAME_PATH));
-  }
-
   /**
    * The slide rung on one page target: its top document DataDome's block (a status of 400 or more and its `dd`), a
    * frame of it showing DataDome's slider on the host the `dd` names, dragged once. True when it dragged (the look ends
    * there: the page loads again on a pass). A page it cannot slide (banned, a picture, no slider in SLIDE_SHOW_MS, the
-   * hour's budget used) is left, and its site with it (this.slid): recovery may switch then.
+   * hour's budget used) is left, and its site with it (this.slid): recovery switches only on a ban (t=bv).
    */
   async slideRung(sessionId) {
     const t = this.targets.get(sessionId);
