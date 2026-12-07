@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"runtime/debug"
@@ -65,6 +66,7 @@ type flight struct {
 	keys  []ckey
 	done  chan struct{}
 	lease uint64 // OBatch: its lease dir (0 = not a batch)
+	at    time.Time
 }
 
 // mustWait: does a request (sess, keys, lease) arriving now wait for
@@ -87,9 +89,18 @@ type flight struct {
 //     recall of A. Batches of different leases commute (a batch may only
 //     touch its own leased subtree, and leases are disjoint), so a client
 //     flushing many leases gets one batch in flight per lease.
-//   - a shared-mode mutation waits for every earlier batch and release (they
-//     never wait for recalls, so this is bounded by a commit) and for earlier
-//     shared requests whose keys conflict.
+//   - a shared-mode mutation waits for earlier shared requests whose keys
+//     conflict and, from a client that does not order its own (selfOrdered),
+//     for every earlier batch and release (they never wait for recalls, so
+//     this is bounded by a commit). A client that sets ReqL.SO sends a
+//     mutation only once every lease covering the dirs and inode it names
+//     has committed what it queued (client2 shared: it waits for the batch
+//     answers, not just their sending), so none of its in-flight batches can
+//     be one the mutation depends on: batches of different leases touch
+//     disjoint subtrees, the ones it follows are answered already, and an
+//     op still queued in the client was never ordered by metad anyway.
+//     Waiting for all of them put every create of a host's sandboxes behind
+//     the slowest group commit of any of its hundreds of leases.
 //   - a client READ (lookup, getattr, readdir, getchunks, getxattrs, statfs)
 //     waits only for earlier shared requests whose keys conflict, never for
 //     the session's lease batches: a host client keeps a batch of one of its
@@ -102,9 +113,11 @@ type flight struct {
 //     dir not loaded) first waits in the client until that lease has no
 //     unacknowledged op (client2 readBarrier).
 //
-// read: a client read whose sender keeps read-your-writes itself
-// (readUnordered); any other read is ordered like a plain op.
-func mustWait(sess string, keys []ckey, lease uint64, read bool, f *flight) bool {
+// free: a client read whose sender keeps read-your-writes itself
+// (readUnordered) or a mutation whose sender orders it after the leases it
+// depends on (selfOrdered); any other request waits for the session's
+// in-flight batches.
+func mustWait(sess string, keys []ckey, lease uint64, free bool, f *flight) bool {
 	if f.sess != sess {
 		return false
 	}
@@ -112,7 +125,7 @@ func mustWait(sess string, keys []ckey, lease uint64, read bool, f *flight) bool
 	case lease != 0:
 		return f.lease == lease
 	case f.lease != 0:
-		return !read
+		return !free
 	}
 	return keysConflict(f.keys, keys)
 }
@@ -196,12 +209,22 @@ func (s *Server) serveConn(nc net.Conn) {
 	c := &conn{srv: s, nc: nc, wakeC: make(chan struct{}, 1), closed: make(chan struct{}),
 		sem: make(chan struct{}, maxInflight)}
 	ok, err := c.handshake()
+	if errors.Is(err, io.EOF) {
+		// Closed before a single byte: a reachability probe (the host agent's
+		// sharedfsMetadUp dials and hangs up), not a client that failed.
+		c.close()
+		return
+	}
 	if err != nil {
 		log.Printf("metad conn %s hello_failed: %v", nc.RemoteAddr(), err)
 		nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		em := wire.ErrorMsg{Error: err.Error()}
 		if errors.Is(err, errVolumeDropped) {
 			em.Code = wire2.CodeVolumeDeleted
+		}
+		if errors.Is(err, errStoreMismatch) {
+			em.Code = wire2.CodeStoreMismatch
+			c.srv.stats.storeRefused.Add(1)
 		}
 		wire.WriteFrame(nc, wire2.FError, em)
 		c.close() // releases a writer admission and a subscription taken before the error
@@ -242,7 +265,15 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 	if err := c.checkHello(&c.hello); err != nil {
 		return nil, err
 	}
-	v, root, err := c.srv.volumeOpt(c.hello.Volume, c.hello.Create, c.hello.NoHistory)
+	if c.hello.Store != "" && c.hello.Store != c.srv.storeID {
+		return nil, fmt.Errorf("%w: the client was served store %s, this metad serves store %s", errStoreMismatch, c.hello.Store, c.srv.storeID)
+	}
+	// a client resuming from a position has read this volume: it is never
+	// created for it (a store without it is not the one the client read)
+	v, root, err := c.srv.volumeOpt(c.hello.Volume, c.hello.Create && c.hello.FromStamp == "", c.hello.NoHistory)
+	if errors.Is(err, errNoVolume) && c.hello.FromStamp != "" {
+		return nil, fmt.Errorf("%w: the client resumes volume %s from %s, this store (%s) has no such volume", errStoreMismatch, c.hello.Volume, c.hello.FromStamp, c.srv.storeID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +304,7 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 			return nil, err
 		}
 		org, _ := v.org()
-		return &wire2.HelloOK{Head: stampHex(c.at), Root: *r, Org: org}, nil
+		return &wire2.HelloOK{Head: stampHex(c.at), Root: *r, Org: org, Store: c.srv.storeID}, nil
 	}
 	if c.hello.Subscribe && !c.hello.Catchup && !c.hello.Mux {
 		if err := c.srv.writers.admit(c.hello.Volume, c.hello.ClientID); err != nil {
@@ -288,8 +319,33 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkResume(c.hello.FromStamp, h); err != nil {
+		return nil, fmt.Errorf("volume %s (store %s): %w", v.name, c.srv.storeID, err)
+	}
 	org, _ = v.org()
-	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org}, nil
+	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org, Store: c.srv.storeID, ChunkWait: !c.hello.Mux, LockDeleg: !c.hello.Mux}, nil
+}
+
+// errStoreMismatch: a hello refused because this store is not the one the
+// client has read (storeid.go).
+var errStoreMismatch = errors.New("store mismatch")
+
+// checkResume refuses a resume position above the volume's head: every
+// stamp a client holds came from a head or an event of this store at or
+// below its head then, and a store's heads only grow (FoundationDB: commit
+// versionstamps; Postgres: the group sequence, or the snapshot's xmin in
+// xid mode; a store copy writes heads at or above every stamp it copied).
+// A head below it is another store, or this one gone back in time.
+// Unparseable positions are left to the stream (it starts at the head).
+func checkResume(from string, head []byte) error {
+	fs, err := parseStamp(from)
+	if err != nil || fs == nil {
+		return nil
+	}
+	if compareStamp(fs, head) > 0 {
+		return fmt.Errorf("%w: the client has applied the volume up to %s, the store's head is %s: the store is behind what this client read (a wrong, wiped or partly copied store); refusing it", errStoreMismatch, from, stampHex(head))
+	}
+	return nil
 }
 
 func (c *conn) close() {
@@ -434,13 +490,14 @@ func (c *conn) reader() {
 			lease = reqL.Ino
 			keys = []ckey{{"L" + strconv.FormatUint(lease, 10), 'W'}}
 		}
-		me := &flight{sess: sess, keys: keys, done: make(chan struct{}), lease: lease}
-		read := readUnordered(reqL)
+		now := time.Now()
+		me := &flight{sess: sess, keys: keys, done: make(chan struct{}), lease: lease, at: now}
 		var waits []chan struct{}
 		c.smu.Lock()
+		free := readUnordered(reqL) || (selfOrdered(reqL) && mayOvertake(sess, c.inflight, now))
 		if len(keys) > 0 {
 			for _, f := range c.inflight {
-				if mustWait(sess, keys, lease, read, f) {
+				if mustWait(sess, keys, lease, free, f) {
 					waits = append(waits, f.done)
 				}
 			}
@@ -505,8 +562,9 @@ func (c *conn) writer(ok *wire2.HelloOK) {
 				if hb, _ := parseStamp(ok.Head); compareStamp(fs, hb) <= 0 {
 					cursor = fs
 					// the log before the trim floor is gone: the client
-					// cannot replay from there and must resync
-					if fl := c.v.logFloor(); fl != nil && compareStamp(fs, fl) < 0 {
+					// cannot replay from there and must resync (unless it
+					// is at the head: it missed nothing)
+					if fl := c.v.logFloor(); fl != nil && logTrimmedPast(fs, hb, fl) {
 						cursor, resync = hb, true
 					}
 				}
@@ -690,3 +748,37 @@ func (c *conn) endSession(cid, ep string) {
 // readBarrier). A read from an older client, which relied on metad's
 // ordering for read-your-writes during a lease release, is ordered as before.
 func readUnordered(r *wire2.ReqL) bool { return r.RB && isClientRead(r.Op) }
+
+// soOvertakeAge, soOvertakeMax: a self-ordered mutation overtakes its
+// session's lease batches only while the oldest of them in flight is younger
+// than soOvertakeAge and fewer than soOvertakeMax are in flight; otherwise
+// it waits for them as an older client's does. Overtaking is what makes a
+// shared create fast, but unbounded it starved the batches it skipped: at
+// 8 ms to the database, batch p99 rose from 3.6-9.5 s to ~11.7 s and
+// clients' pip and venv runs timed out. Only ever more ordering than
+// required, so correctness is that of selfOrdered.
+var (
+	soOvertakeAge = time.Duration(envInt("SFS_SO_OVERTAKE_MS", 1000)) * time.Millisecond
+	soOvertakeMax = envInt("SFS_SO_OVERTAKE_BATCHES", 32)
+)
+
+// mayOvertake: may a self-ordered mutation of sess arriving at now skip the
+// session's in-flight batches in fs? (c.smu held)
+func mayOvertake(sess string, fs []*flight, now time.Time) bool {
+	n := 0
+	for _, f := range fs {
+		if f.sess != sess || f.lease == 0 {
+			continue
+		}
+		if n++; n >= soOvertakeMax || now.Sub(f.at) >= soOvertakeAge {
+			return false
+		}
+	}
+	return true
+}
+
+// selfOrdered: a shared-mode mutation that need not wait for the session's
+// lease batches: the sender says it sends one only after the leases it
+// depends on committed (ReqL.SO, client2 shared). A mutation from an older
+// client is ordered as before.
+func selfOrdered(r *wire2.ReqL) bool { return r.SO && isMutation(r.Op) }

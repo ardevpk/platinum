@@ -154,19 +154,41 @@ func (a *API) startWriter(vol string) (*client2.Client, error) {
 	return c, nil
 }
 
-// reap closes clients idle for longer than idle.
+// reap closes clients idle for longer than idle, and drops each one's data
+// cache.
 func (a *API) reap(idle time.Duration) {
 	a.w.mu.Lock()
-	var done []*client2.Client
+	done := map[string]*client2.Client{}
 	for v, w := range a.w.vols {
 		if w.c != nil && w.refs == 0 && time.Since(w.last) > idle {
-			done = append(done, w.c)
+			done[v] = w.c
 			delete(a.w.vols, v)
 		}
 	}
 	a.w.mu.Unlock()
-	for _, c := range done {
+	for v, c := range done {
 		c.Close()
+		a.dropDataCache(v)
+	}
+}
+
+// dropDataCache removes a closed writer's data cache (<cache>/<vol>/data).
+// The writer runs without leases, so everything it wrote is published, and
+// the cache only serves reads while the writer is open. A writer's start
+// throws away what an earlier one left there (client2 New), but a volume
+// that is not written again kept its cache for good: the file API's cache
+// grew by every byte ever written through it. Nothing is dropped while a
+// writer of the volume is open or opening (the check and the rename hold
+// a.w.mu, under which a new writer is registered before it starts).
+func (a *API) dropDataCache(vol string) {
+	dir := filepath.Join(a.cfg.Cache, vol, "data")
+	old := fmt.Sprintf("%s.old.%d", dir, time.Now().UnixNano())
+	a.w.mu.Lock()
+	_, open := a.w.vols[vol]
+	moved := !open && os.Rename(dir, old) == nil
+	a.w.mu.Unlock()
+	if moved {
+		os.RemoveAll(old)
 	}
 }
 
@@ -254,6 +276,10 @@ func checkIf(cond string, cur *wire2.Inode, path string) error {
 	switch {
 	case cond == "":
 		return nil
+	case cond == "*":
+		if cur == nil {
+			return aerr(412, "precondition_failed", path+" does not exist", map[string]any{"current": nil})
+		}
 	case cond == "absent":
 		if cur != nil {
 			e := entryOf(path, cur)
@@ -312,51 +338,55 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if mode == 0 {
 		mode = 0o644
 	}
-	ino, e := c.LibCreate(dir, tmp, mode)
-	if e != 0 {
-		return Entry{}, errnoError(e, path)
-	}
+	// a small body goes with the create and its mtime: one transaction
+	ino, n, e := c.LibCreateFrom(dir, tmp, mode, max(o.MtimeMs, 0)*1e6, body)
 	ok := false
 	defer func() {
-		if !ok {
+		if !ok && ino != 0 {
 			c.LibUnlink(dir, tmp)
 		}
 	}()
-	n, e := c.LibWriteFrom(ino, body)
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
 	if o.Size >= 0 && n != o.Size {
 		return Entry{}, aerr(400, "bad_request", fmt.Sprintf("the body was %d bytes, not the %d declared", n, o.Size))
 	}
-	if o.MtimeMs > 0 {
-		if _, e := c.LibSetMtime(ino, o.MtimeMs*1e6); e != 0 {
-			return Entry{}, errnoError(e, path)
-		}
-	}
+	// the condition is checked in the rename's own transaction: "absent"
+	// as RENAME_NOREPLACE, "*" or a fingerprint as the target's
+	// precondition (IfDest), so two writers from one version cannot both
+	// land
 	var flags uint32
 	if o.If == "absent" {
 		flags = 1 // RENAME_NOREPLACE
-	} else if o.If != "" {
-		// the window between this check and the rename is one round trip;
-		// a write that lands in it is still in the file's history
-		cur, e := c.LibServerLookup(dir, name)
-		if e != 0 {
-			cur = nil
-		}
-		if err := checkIf(o.If, cur, path); err != nil {
-			return Entry{}, err
-		}
 	}
-	if e := c.LibRenameFlags(dir, tmp, dir, name, flags); e != 0 {
+	if o.If != "" && o.If != "absent" {
+		e = c.LibRenameIf(dir, tmp, dir, name, o.If)
+	} else {
+		e = c.LibRenameFlags(dir, tmp, dir, name, flags)
+	}
+	if e != 0 {
 		if flags == 1 && isErr(e, wire2.EEXIST, syscall.EEXIST) {
 			cur, _ := c.LibServerLookup(dir, name)
 			return Entry{}, checkIf("absent", cur, path)
 		}
+		if flags == 0 && o.If != "" && isErr(e, wire2.ESTALE, syscall.ESTALE) {
+			cur, le := c.LibServerLookup(dir, name)
+			if le != 0 {
+				cur = nil
+			}
+			if err := checkIf(o.If, cur, path); err != nil {
+				return Entry{}, err
+			}
+			return Entry{}, aerr(412, "precondition_failed", path+" changed", map[string]any{"current": entryOf(path, cur)})
+		}
 		return Entry{}, errnoError(e, path)
 	}
 	ok = true
-	in, e := c.LibServerLookup(dir, name)
+	// the version this write installed (the name may already be another
+	// writer's): its own inode, which the rename moved into place
+	in, e := c.LibGetattr(ino)
+	c.LibForget(ino) // published: the writer's cache need not keep it
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}

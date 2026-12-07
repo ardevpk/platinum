@@ -268,7 +268,10 @@ def _crud(ctx, vols):
     raise_bad(bad)
 
 
-@check("volume.deep.create_refused_leaves_nothing", "volume", needs=("fleet",))
+# serial: used_volumes is the whole org's count, and VOLUME_LOCK holds only this process. The lane runs
+# the volume checks in three giga processes at once (steps.sh "3 rounds at once"); another round's
+# create or delete in this check's window moved the count (lane run of #3923 12-05, #4017 3/3).
+@check("volume.deep.create_refused_leaves_nothing", "volume", needs=("fleet",), serial=True)
 def create_refused_leaves_nothing(ctx):
     """A refused create leaves no volume behind. Always: a create onto a name the org already uses
     is refused 409 volume_exists, alone and ten at once, and used_volumes does not move. When the
@@ -732,7 +735,10 @@ def _history(ctx, vols, v):
     raise_bad(bad)
 
 
-@check("volume.deep.fork_refused_leaves_nothing", "volume", needs=("fleet",))
+# serial: used_volumes is the whole org's count, and VOLUME_LOCK holds only this process. The lane runs
+# the volume checks in three giga processes at once (steps.sh "3 rounds at once"); another round's
+# create or delete in this check's window moved the count (lane run of #3923 12-05, #4017 3/3).
+@check("volume.deep.fork_refused_leaves_nothing", "volume", needs=("fleet",), serial=True)
 def fork_refused_leaves_nothing(ctx):
     """A refused fork leaves no volume behind and is answered without the fork's copies. Always:
     a fork onto a name the org already uses is refused 409 volume_exists, alone and ten at once,
@@ -1419,8 +1425,11 @@ def folder_cap_limits_the_file_api(ctx):
 def _folder_cap(ctx, v, cap):
     must_put(ctx, v, "/held/readme.txt", b"held")
     a, _ = ctx.create(volumes={"/m": {"volume": v, "subdir": "/held"}})
-    n = cap + (1 << 30)
-    blocks = [hashlib.sha256(b"x").hexdigest()] * ((n + (1 << 20) - 1) // (1 << 20))
+    # Whole 1 MiB blocks that each really hash to their name. The org's store is shared by every
+    # check, and a sha it holds must be planned at its stored length: a made-up name such as
+    # sha256(b"x") is refused 400 once any check has stored the 1-byte file "x".
+    n = (cap >> 20) * MIB + (1 << 30) + MIB
+    blocks = [hashlib.sha256(b"\x01" * MIB).hexdigest()] * (n // MIB)
     plan = lambda p: ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"overwrite": True, "files": [{"path": p, "size": n, "blocks": blocks}]}, timeout=60)
     code, b, _ = plan("/held/huge.bin")
     if code != 422 or not isinstance(b, dict) or b.get("code") != "sub_path_too_large" or int(b.get("max", -1)) != cap or b.get("path") != "/held":
@@ -1665,19 +1674,21 @@ def override_size_class_1tib(ctx):
     if not g.admin_token(ctx):
         raise Skip("no admin token for this target")
     org = ctx.req("GET", "/v1/me")[1].get("orgId")
-    detail = admin_req(ctx, "GET", f"/internal/admin/orgs/{g.q(org)}/volume-limits")
-    if not isinstance(detail, dict) or "effective" not in detail:
-        raise Fail(f"volume-limits -> {str(detail)[:200]}")
     fields = ("volMaxGiB", "volMaxStoredGiB")
-    was = {f: (detail.get("override") or {}).get(f) for f in fields}
-    # The org's budget now, written explicitly (0 = unlimited): the check raises the size, never the budget.
-    stored = detail["effective"].get("volMaxStoredGiB") or 0
 
     def patch(body):
         r = admin_req(ctx, "PATCH", f"/internal/admin/org-overrides/{g.q(org)}", body)
         return isinstance(r, dict) and r.get("ok") is True, r
 
     with _VOL:
+        # Read the override under the lock: volume.big_class_mount_commit_cold_read holds it while
+        # the org is at the 10 PiB class, and a value read then would be put back as the org's own.
+        detail = admin_req(ctx, "GET", f"/internal/admin/orgs/{g.q(org)}/volume-limits")
+        if not isinstance(detail, dict) or "effective" not in detail:
+            raise Fail(f"volume-limits -> {str(detail)[:200]}")
+        was = {f: (detail.get("override") or {}).get(f) for f in fields}
+        # The org's budget now, written explicitly (0 = unlimited): the check raises the size, never the budget.
+        stored = detail["effective"].get("volMaxStoredGiB") or 0
         vols = Vols(ctx)
         try:
             bad = []

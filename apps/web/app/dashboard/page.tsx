@@ -12,6 +12,7 @@
 import { PlatinumSelect } from '@/components/platinum-select';
 import { ToneBadge } from '@/components/tone-badge';
 import { reportPageError } from '@/lib/page-error';
+import { envPairsFrom, mergeEnvPairs } from '@/lib/dotenv';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
@@ -28,7 +29,7 @@ import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
-import { RunnersTab, RunnersNav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
+import { RunnersTab, RunnersSubnav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
@@ -42,18 +43,20 @@ import { GoogleIcon } from '@/components/icons/google';
 import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup, Textarea as UiTextarea } from '@/components/ui/field';
 import { Frame as UiFrame } from '@/components/ui/data';
 import {
-  ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, GithubLogo, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
+  ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Eraser, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
   EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown,
 } from '@phosphor-icons/react';
+import { GithubMark } from '@/components/github-mark';
 import '@/components/ui/ui.css';
 import './login.css';
 import './shell.css';
 import { Rail, TopBar, CommandMenu, useCommandShortcut, useRailExpanded } from './shell';
 import { AccountTab } from './AccountTab';
+import { AgentGuide } from './agent-guide';
 import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
-import { Dialog as UiDialog, DialogContent as UiDialogContent } from '@/components/ui/overlay';
+import { Dialog as UiDialog, DialogContent as UiDialogContent, Tooltip as UiTooltip } from '@/components/ui/overlay';
 import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import { CodeTabs } from '@/components/ui/code-tabs';
 // Local-only dev tools: importing it patches fetch in `next dev` on localhost (devtools.tsx). Inert in production.
@@ -508,9 +511,9 @@ function ConfirmHost() {
     subtitle: opts.subtitle,
     onClose: () => { if (!busy) close(false); },
     footer: h(React.Fragment, null,
-      h(UiButton, { variant: 'ghost', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
+      h(UiButton, { variant: 'secondary', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
       h(UiButton, {
-        variant: danger ? 'danger' : 'primary',
+        variant: danger ? 'danger' : 'accent',
         disabled: !wordOk || !inputOk || busy,
         onClick: onConfirm,
       }, h(BusyLabel, { busy: busy, idle: opts.confirmLabel || (danger ? 'Delete' : 'Confirm'), working: '…' })),
@@ -564,12 +567,12 @@ function ConfirmHost() {
   );
 }
 
-// `primary`: the page's main action (the referral link), a solid button with the CopySimple icon.
+// `primary`: the page's main action (the referral link), an accent button with the CopySimple icon.
 function CopyButton({ value, label = 'copy', primary = false }) {
   const [hit, setHit] = useState(false);
   return h(UiButton, {
     onClick: async () => { if (await copyToClipboard(value)) { setHit(true); setTimeout(() => setHit(false), 1200); } },
-    variant: primary ? 'primary' : 'ghost', size: primary ? 'md' : 'sm', className: primary ? 'shrink-0' : undefined,
+    variant: primary ? 'accent' : 'ghost', size: primary ? 'md' : 'sm', className: primary ? 'shrink-0' : undefined,
     title: 'copy to clipboard',
   }, primary && h(hit ? Check : Copy, { size: 14, 'aria-hidden': true }), hit ? (primary ? 'Copied' : '✓ copied') : label);
 }
@@ -618,14 +621,14 @@ const fmtCost = (usd) => usd === 0 ? '$0' : usd < 0.01 ? '$' + usd.toFixed(6).re
 // for every org by default.
 function InferenceOff() {
   return h(UiFrame, { className: 'max-w-3xl p-6' },
-    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'Inference is turned off for this organization'),
+    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'AI Gateway is turned off for this organization'),
     h('p', { className: 'text-[13px] text-zinc-400 leading-relaxed mb-4 max-w-xl' },
       'Contact us to turn it back on.'),
     h('a', { href: '/contact', className: 'btn-primary inline-block' }, 'Contact us'),
   );
 }
 
-const INFERENCE_402 = 'Add credits to use Inference.';
+const INFERENCE_402 = 'Add credits to use the AI Gateway.';
 // ⌘ on Apple platforms, Ctrl elsewhere (read at render; the playground only renders client-side after data loads).
 const isMacPlatform = () => typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent);
 
@@ -780,7 +783,7 @@ console.log(r.choices[0].message.content);`;
         tabs: [codeTab('py', py), codeTab('ts', ts), codeTab('curl', curl)],
       }),
       h('div', { className: 'flex justify-end mt-4' },
-        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an inference key'))),
+        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an AI Gateway key'))),
 
     // ── Playground ──
     // Metering is written just after the response ends: refetch a moment later.
@@ -916,7 +919,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       h('span', { id: 'inf-prompt-hint', className: 'text-[12px] text-zinc-500' }, sendKeys + ' to send'),
       busy
         ? h(UiButton, { type: 'button', variant: 'secondary', onClick: () => ctl.current?.abort() }, 'Stop')
-        : h(UiButton, { type: 'button', variant: 'primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
+        : h(UiButton, { type: 'button', variant: 'accent', disabled: !prompt.trim(), onClick: run }, 'Send')),
     h(InlineError, { msg: err, busy, alert: true, className: 'mt-3' },
       err === INFERENCE_402 && h('a', { href: '#billing', className: 'ml-2 underline' }, 'Add credits')),
     reasoning && h('details', { className: 'mt-4' },
@@ -1021,6 +1024,7 @@ const Ico = {
   worker: _ph(Lightning),   // a bolt: something that runs on demand
   ports: _ph(Network),   // expose ports
   shell: _ph(Terminal),
+  eraser: _ph(Eraser),   // clear the terminal
   pause: _ph(Pause),
   resume: _ph(Play),
   fork: _ph(GitFork),
@@ -1058,18 +1062,20 @@ const Ico = {
   user: _ph(UserCircle),   // Account
   scroll: _ph(Scroll),   // Audit log
   inference: _ph(Cpu),   // Inference
-  github: _ph(GithubLogo),
+  github: (size = 16) => h(GithubMark, { size }),   // the real GitHub mark, never the outline cat
   send: _ph(PaperPlaneTilt),   // send a test event
   drain: _ph(ArrowLineDown),   // drain a host
   quarantine: _ph(ShieldWarning),   // quarantine a host   // the GitHub mark
 };
 
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
-  return h(UiButton, {
-    onClick, disabled,
-    variant: danger ? 'danger-ghost' : 'ghost', size: 'sm', icon: true,
-    title: label, 'aria-label': label,
-  }, Ico[icon]?.());
+  const tip = label ? label.charAt(0).toUpperCase() + label.slice(1) : label;
+  return h(UiTooltip, { content: tip },
+    h(UiButton, {
+      onClick, disabled,
+      variant: danger ? 'danger-ghost' : 'ghost', size: 'sm', icon: true,
+      'aria-label': label,
+    }, Ico[icon]?.()));
 }
 
 // ── empty-state art ────────────────────────────────────────────────
@@ -1094,8 +1100,8 @@ const eaDot = (x, y, l, z = EA_Z, rx = 3.4) => {
 // no internal grid lines. Geometry is verbatim from the design project.
 // `extra` is painted last, in the same viewBox, for marks engraved onto a
 // finished face (see the padlock's keyhole). `z` is the cube height; a thinner
-// cell makes a slab (see the billing card).
-function eaVoxelSvg(cells, maxH, extra, z = EA_Z, reach = 0) {
+// cell makes a slab (see the billing card). `cap` is the largest scale a piece may draw at.
+function eaVoxelSvg(cells, maxH, extra, z = EA_Z, reach = 0, cap = 0.72) {
   const w = 13, vh2 = 7;
   const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
@@ -1133,7 +1139,7 @@ function eaVoxelSvg(cells, maxH, extra, z = EA_Z, reach = 0) {
   minY -= reach;
   const pad = 6;
   const vw = maxX - minX + 2 * pad, vh = maxY - minY + 2 * pad;
-  const s = Math.min(0.72, (maxH || 118) / vh, 210 / vw);
+  const s = Math.min(cap, (maxH || 118) / vh, 210 / vw);
   return h('svg', {
     width: Math.round(vw * s), height: Math.round(vh * s),
     viewBox: `${minX - pad} ${minY - pad} ${vw} ${vh}`, fill: 'none',
@@ -1270,19 +1276,29 @@ const EaArt = {
     const dot = eaDot(6, 0, 3, EA_Z, 3.6);
     return eaVoxelSvg(cells, 118, [dot]);
   },
-  // billing balance — a voxel wallet: two-cell-high body, the flap folded
-  // over its front half, a clasp over the front edge with the accent dot, and
-  // cards standing proud at the back. Half-height-ish cells (z = 8) keep it a
-  // wallet, not a crate. Tones come from the wrapper (see WALLET_TONES).
+  // billing balance — a small stack of three banknotes, the top one a tonal step brighter and engraved: an inner
+  // border, a "$" in a ring, a dot either side. Thin cells (z = 4.2) keep each note a sheet, and the middle note
+  // sits one cell along so the stack reads as stacked paper, not a block. Tones come from the wrapper (see
+  // WALLET_TONES).
   wallet: () => {
-    const cells = [];
-    for (let x = 0; x < 7; x++) for (let y = 0; y < 4; y++) for (let l = 0; l < 3; l++) cells.push({ x, y, l });
-    for (let x = 1; x < 5; x++) for (let l = 3; l < 5; l++) cells.push({ x, y: 0, l });
-    for (let x = 0; x < 7; x++) for (let y = 2; y < 4; y++) cells.push({ x, y, l: 3, p: 1 });
-    cells.push({ x: 3, y: 4, l: 2, p: 1 }, { x: 3, y: 4, l: 3, p: 1 });
-    // Top-face centre of the clasp's upper cube (3, 4, l = 3): (-13, 49 - 32 + 7).
-    const dot = h('ellipse', { key: 'dot', cx: -13, cy: 24, rx: 3.4, ry: 1.9, style: { fill: 'var(--ea-accent)' } });
-    return eaVoxelSvg(cells, 84, [dot], 8);
+    const Z = 4.2, X = 9, Y = 4;
+    const note = (ox, l, p = 0) => {
+      const out = [];
+      for (let x = 0; x < X; x++) for (let y = 0; y < Y; y++) out.push({ x: ox + x, y, l, p });
+      return out;
+    };
+    const cells = [...note(0, 0), ...note(1, 1), ...note(0, 2, 1)];
+    // The top face of level 2 as a plane: grid point (u, v) lands at (13(u - v), 7(u + v) - 3Z).
+    const ink = { fill: 'var(--ea-accent)' };
+    const engraving = h('g', { key: 'engraving', transform: `matrix(13 7 -13 7 0 ${-3 * Z})` },
+      h('rect', { x: 0.45, y: 0.45, width: X - 0.9, height: Y - 0.9, style: { fill: 'none', stroke: 'var(--ea-accent)', strokeWidth: 0.11, opacity: 0.55 } }),
+      h('ellipse', { cx: X / 2, cy: Y / 2, rx: 1.25, ry: 1.25, style: { fill: 'none', stroke: 'var(--ea-accent)', strokeWidth: 0.14 } }),
+      h('text', { x: X / 2, y: Y / 2 + 0.62, textAnchor: 'middle', style: { ...ink, font: '700 1.75px -apple-system, Inter, sans-serif' } }, '$'),
+      h('circle', { cx: 1.3, cy: Y / 2, r: 0.32, style: { ...ink, opacity: 0.6 } }),
+      h('circle', { cx: X - 1.3, cy: Y / 2, r: 0.32, style: { ...ink, opacity: 0.6 } }),
+    );
+    // Thin sheets read small at the shared 0.72 cap, so the stack draws at up to 0.9.
+    return eaVoxelSvg(cells, 140, [engraving], Z, 0, 0.9);
   },
   // secrets — a shut padlock, cut from the same unit cubes as the key on API
   // keys so the two credential pages read as one family. One solid object: the
@@ -1984,7 +2000,7 @@ function navGroups(me) {
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
-    ...(me ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
+    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -2005,9 +2021,7 @@ function navGroups(me) {
     ['Billing', [
       ['billing', 'Billing', 'card'],
     ]],
-    ['Account', [
-      ['account', 'Account', 'user'],
-    ]],
+    // Account lives in the workspace menu at the rail's foot (shell.tsx), not as a row of its own (owner call 12-07).
   ];
   return groups;
 }
@@ -2019,13 +2033,13 @@ function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, on
   const orgCap = me?.orgLimit?.cap ?? null;
   const orgOwned = me?.orgLimit?.owned ?? 0;
   const orgCapReached = !!me?.orgLimit && !me.orgLimit.exempt && orgCap != null && orgOwned >= orgCap;
-  const items = navGroups(me).flatMap(([, items]) => items).map(([key, label, icon]) => ({ key, label, icon: Ico[icon]?.() }));
-  // Runners drills in: the rail swaps to Runners' own sections behind a back arrow and stays open.
-  const drilled = tab === 'runners' && me?.features?.runnersEnabled;
+  // Runners carries its own pages, nested under its row (shell.tsx folds and unfolds them).
+  const items = navGroups(me).flatMap(([, items]) => items).map(([key, label, icon]) => ({
+    key, label, icon: Ico[icon]?.(),
+    ...(key === 'runners' ? { sub: h(RunnersSubnav, { api, active: tab === 'runners', onOpen: () => onTab('runners') }) } : {}),
+  }));
+  // Docs is the top bar's button and PTXP has its own pages (/ptxp/app), so neither repeats here (owner call 12-07).
   const footer = [
-    // PTXP: a page, not a tab, and only for an org with it (me.features.ptxpEnabled).
-    ...(me?.features?.ptxpEnabled ? [{ key: 'ptxp', label: 'PTXP', icon: Ico.shell?.(), href: '/ptxp/app' }] : []),
-    { key: 'docs', label: 'Docs', icon: Ico.book?.(), href: '/docs', external: true },
     // Referrals: the person's own page (ReferralsTab.tsx), so it sits with the account rows at the foot of the rail,
     // not in the organization's nav above.
     { key: 'referrals', label: 'Referrals', icon: Ico.gift?.(), meta: 'Earn' },
@@ -2033,7 +2047,6 @@ function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, on
   return h(Rail, {
     items, tab, onTab, footer, mobileOpen, onMobileClose,
     expanded, onToggle,
-    drill: drilled ? h(RunnersNav, { api, Ico, onBack: () => onTab('sandboxes') }) : undefined,
     orgs: me?.orgs ?? [], activeOrgId: me?.activeOrgId, onSwitchOrg, onCreateOrg,
     orgCap, orgOwned, orgCapReached,
     // The one workspace menu at the foot of the rail carries the account too (no avatar menu in the top bar).
@@ -2444,7 +2457,7 @@ function Sandboxes({ api, me, authedAt }) {
                         art: EaArt.cube(),
                         title: 'No sandboxes',
                         hint: 'Isolated computers for your agents.',
-                        action: h(UiButton, { variant: 'primary', onClick: () => setSpawnOpen(true) }, 'Create sandbox'),
+                        action: h(UiButton, { variant: 'accent', onClick: () => setSpawnOpen(true) }, h(AddIcon), 'New sandbox'),
                       })
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
@@ -2827,8 +2840,8 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
       h(Terminal, { size: 17, 'aria-hidden': true })),
     h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
     h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
-    stopped ? h(UiButton, { variant: 'primary', className: 'mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
-    s.state === 'archived' ? h(UiButton, { variant: 'primary', className: 'mt-3', onClick: () => act(s.id, 'start') }, 'Start sandbox') : null,
+    stopped ? h(UiButton, { variant: 'accent', className: 'mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+    s.state === 'archived' ? h(UiButton, { variant: 'accent', className: 'mt-3', onClick: () => act(s.id, 'start') }, 'Start sandbox') : null,
   );
   // Settings tab — management + danger zone. Renders regardless of run state.
   const settingsRow = (title, desc, btn) => h('div', { className: 'flex items-center justify-between gap-4 py-3 border-t border-zinc-900' },
@@ -3094,7 +3107,7 @@ function SnapshotsModal({ api, sandbox }) {
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
       h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
-      h(UiButton, { onClick: take, disabled: busy, variant: 'primary' }, busy ? 'snapshotting…' : [h(AddIcon, { key: 'i' }), 'Snapshot now']),
+      h(UiButton, { onClick: take, disabled: busy, variant: 'accent' }, busy ? 'Snapshotting…' : [h(AddIcon, { key: 'i' }), 'Snapshot now']),
     ),
     rows == null ? h('table', { className: 'w-full data-table text-[12px]' },
         h('thead', { className: 'text-zinc-500' }, h('tr', null,
@@ -3561,8 +3574,8 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     h('div', { className: 'flex items-center gap-2 mt-3' },
       h(UiButton, {
         type: 'button', onClick: () => apply(), disabled: busy || !!problems.length || !dirty,
-        variant: 'primary', className: 'whitespace-nowrap',
-      }, busy ? 'applying…' : (ok ? 'applied ✓' : 'Apply')),
+        variant: 'accent', className: 'whitespace-nowrap',
+      }, busy ? 'Applying…' : (ok ? 'Applied' : 'Apply')),
       dirty && h(UiFrame, { render: h('button'), interactive: true,
         type: 'button', onClick: () => hydrate(loaded), disabled: busy,
         className: 'px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
@@ -3706,7 +3719,7 @@ function PortsModal({ api, sandbox }) {
           tall: true,
         }),
         !pub && h(NumberField, { min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', style: { width: 144 } }),
-        h(UiButton, { type: 'submit', disabled: busy || !port, variant: 'primary', className: 'ml-auto' }, h(AddIcon), h(BusyLabel, { busy: busy, idle: 'Expose', working: 'exposing…' })),
+        h(UiButton, { type: 'submit', disabled: busy || !port, variant: 'accent', className: 'ml-auto' }, h(AddIcon), h(BusyLabel, { busy: busy, idle: 'Expose', working: 'exposing…' })),
       ),
       // Common-port suggestions — framed chips, click to fill the port field.
       h('div', { className: 'flex items-center flex-wrap gap-1.5 mt-3 text-[11px]' },
@@ -3939,7 +3952,15 @@ function TerminalPane({ sandbox }) {
 
   return h('div', { className: 'flex flex-col h-full min-h-0 ' + (theme === 'light' ? 'bg-white' : 'bg-[#0a0a0c]') },
     failed ? h('div', { role: 'alert', className: 'px-3 py-2 text-[12px] text-red-400 border-b border-zinc-900 shrink-0' }, 'Terminal failed: ' + failed) : null,
-    h('div', { ref: containerRef, className: 'flex-1 p-2 overflow-hidden min-h-0' }),
+    h('div', { className: 'relative flex-1 min-h-0' },
+      h('div', { ref: containerRef, className: 'h-full p-2 overflow-hidden' }),
+      // Screen + scrollback, prompt line kept — Cmd+K in a desktop terminal.
+      failed ? null : h('button', {
+        title: 'Clear terminal', 'aria-label': 'Clear terminal', onClick: () => { const t = termRef.current; if (t) { t.clear(); t.focus(); } },
+        className: 'absolute top-2 right-2 z-10 flex h-7 w-7 items-center justify-center border opacity-40 hover:opacity-100 transition-opacity '
+          + (theme === 'light' ? 'bg-white border-zinc-200 text-zinc-600' : 'bg-[#101013] border-zinc-800 text-zinc-400'),
+      }, Ico.eraser()),
+    ),
   );
 }
 
@@ -4069,7 +4090,7 @@ function Templates({ api, me, authedAt }) {
                         art: EaArt.layers(), delay: -2.4,
                         title: 'No templates',
                         hint: 'Reusable setups your sandboxes start from.',
-                        action: h(UiButton, { variant: 'primary', onClick: () => setShowNew(true) }, 'Create template'),
+                        action: h(UiButton, { variant: 'accent', onClick: () => setShowNew(true) }, h(AddIcon), 'New template'),
                       })
                     : 'No templates match.'))
               : sorted.map(t => {
@@ -4456,7 +4477,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
     onClose,
     footer: h(React.Fragment, null,
       h(UiButton, { type: 'button', onClick: onClose, disabled: busy, variant: 'secondary' }, 'cancel'),
-      h(UiButton, { type: 'submit', form: 'edit-tpl-form', disabled: busy, variant: 'primary' }, h(BusyLabel, { busy: busy, idle: 'save', working: 'saving…' })),
+      h(UiButton, { type: 'submit', form: 'edit-tpl-form', disabled: busy, variant: 'accent' }, h(BusyLabel, { busy: busy, idle: 'save', working: 'saving…' })),
     ),
   },
     h('form', { id: 'edit-tpl-form', onSubmit: save, className: 'space-y-4' },
@@ -4530,6 +4551,17 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
 
   const setEnv = (i, patch) => setEnvRows(rs => rs.map((r, j) => j === i ? { ...r, ...patch } : r));
   const addEnv = () => setEnvRows(rs => [...rs, { k: '', v: '' }]);
+  // KEY=value text (pasted, or typed into a key then Enter / leaving it) spreads into rows (lib/dotenv.ts).
+  // `clear`: the row typed as KEY=value becomes the pairs, so it is emptied first and the first pair takes its place.
+  const spreadEnv = (i, pairs, clear = false) => setEnvRows(rs => {
+    const { rows } = mergeEnvPairs(rs.map((r, j) => (clear && j === i ? { key: '', value: '' } : { key: r.k, value: r.v })), i, pairs);
+    return rows.map(r => ({ k: r.key, v: r.value }));
+  });
+  const pasteEnvAt = (i, field) => e => {
+    const pairs = envPairsFrom(e.clipboardData.getData('text'), field);
+    if (pairs) { e.preventDefault(); spreadEnv(i, pairs); }
+  };
+  const settleEnvKey = i => { const pairs = envPairsFrom(envRows[i]?.k || '', 'key'); if (pairs) spreadEnv(i, pairs, true); };
   const rmEnv  = (i) => setEnvRows(rs => rs.length === 1 ? [{ k: '', v: '' }] : rs.filter((_, j) => j !== i));
 
   const submit = async (e) => {
@@ -4600,7 +4632,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
     onClose, width: 'min(1000px, 94vw)', flush: true,
     footer: h(React.Fragment, null,
       h(UiButton, { type: 'button', onClick: onClose, disabled: busy, variant: 'secondary' }, 'cancel'),
-      h(UiButton, { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), variant: 'primary' }, h(BusyLabel, { busy, working: 'queueing…', idle: 'Build template' })),
+      h(UiButton, { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), variant: 'accent' }, h(BusyLabel, { busy, working: 'queueing…', idle: 'Build template' })),
     ),
   },
     h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' + (mobile ? ' flex-1' : '') },
@@ -4698,9 +4730,11 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
                   h('div', { className: 'label mb-2' }, 'environment variables'),
                   h('div', { className: 'space-y-2' },
                     ...envRows.map((row, i) => h('div', { key: i, className: 'flex items-center gap-2' },
-                      h(UiInput, { value: row.k, onChange: e => setEnv(i, { k: e.target.value }), placeholder: 'KEY', className: 'flex-1' }),
+                      h(UiInput, { value: row.k, onChange: e => setEnv(i, { k: e.target.value }), placeholder: 'KEY', className: 'flex-1',
+                        onPaste: pasteEnvAt(i, 'key'), onBlur: () => settleEnvKey(i),
+                        onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); settleEnvKey(i); } } }),
                       h('span', { className: 'text-zinc-600' }, '='),
-                      h(UiInput, { value: row.v, onChange: e => setEnv(i, { v: e.target.value }), placeholder: 'value', className: 'flex-1' }),
+                      h(UiInput, { value: row.v, onChange: e => setEnv(i, { v: e.target.value }), placeholder: 'value', className: 'flex-1', onPaste: pasteEnvAt(i, 'value') }),
                       h(UiButton, { type: 'button', onClick: () => rmEnv(i), variant: 'danger-ghost', size: 'sm', icon: true, title: 'remove', 'aria-label': 'remove' }, '✕'),
                     )),
                   ),
@@ -5777,7 +5811,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
               customErr || `$${customMin.toLocaleString()} – $${customMax.toLocaleString()}`),
           ),
           h('div', { className: 'flex flex-wrap items-center gap-3 mt-3' },
-            h(UiButton, { type: 'button', disabled: !picked || busy, onClick: buy, variant: 'primary' },
+            h(UiButton, { type: 'button', disabled: !picked || busy, onClick: buy, variant: 'accent' },
               busy ? 'redirecting…' : picked ? `Add $${fmtUsd(picked.usd)}`
                 : sel !== 'custom' ? 'Select an amount' : String(customUsd).trim() === '' ? 'Enter an amount' : 'Add credits'),
             h('span', { className: 'text-[11px] text-zinc-600' }, 'Checkout by Stripe'),
@@ -5882,7 +5916,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     actions: !noCards && (seed.enabled
       ? h(UiButton, { type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy, variant: 'secondary' },
           'Turn off')
-      : h(UiButton, { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy || !!atErr, variant: 'primary' },
+      : h(UiButton, { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy || !!atErr, variant: 'accent' },
           atBusy ? 'saving…' : 'Turn on')),
   },
     // Suspension is a stop, not a warning — show it first and name the one
@@ -5931,7 +5965,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
             // Only while running and edited: apply the new pair.
             seed.enabled && atDirty && h(UiButton, {
               type: 'button', onClick: () => saveAutoTopup(true),
-              disabled: atBusy || !!atErr, variant: 'primary',
+              disabled: atBusy || !!atErr, variant: 'accent',
             }, atBusy ? 'saving…' : 'Save'),
           ),
           atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, atErrShown),
@@ -6024,7 +6058,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
         }),
       ),
       canManage && h(UiButton, {
-        type: 'button', onClick: () => save(which), disabled: busy === which, variant: 'primary',
+        type: 'button', onClick: () => save(which), disabled: busy === which, variant: 'accent',
       }, busy === which ? 'saving…' : 'Set'),
     );
   const fieldSkel = h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '300px', height: 'var(--ctl-h)' } });
@@ -6293,7 +6327,7 @@ function MemberCapsPanel({ api, authedAt }) {
                         })),
                       h(UiButton, {
                         type: 'button', onClick: () => save(m), disabled: busy === m.user_id || !rowDirty,
-                        variant: 'primary', className: rowDirty || busy === m.user_id ? undefined : 'invisible',
+                        variant: 'accent', className: rowDirty || busy === m.user_id ? undefined : 'invisible',
                       }, busy === m.user_id ? 'saving…' : 'Set'),
                     ),
               );
@@ -6661,7 +6695,6 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   const byEvent = (usage && (usage.by_event || usage.byEvent)) || {};
   let cpuSec = 0, ramGibSec = 0, diskGibSec = 0, sbxCreated = 0;
   for (const [k, v] of Object.entries(byEvent)) {
-    if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
     if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
     // RAM: new rows are ram_gib (GiB-seconds, used directly); legacy ram_mb
     // rows stored MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds.
@@ -6669,6 +6702,8 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     if (k.startsWith('sandbox.uptime/ram_mb'))  ramGibSec += (v.units || 0) * 10 / 1024;
     if (k === 'sandbox.uptime/storage') diskGibSec += v.units || 0;
   }
+  // Counted server-side from the sandboxes table; no billing event marks a create.
+  sbxCreated = Number(usage?.sandboxes_created ?? 0);
   const ready = usage != null;
 
   // Usage — the history chart renders at once (its own fetch); the totals and
@@ -6686,7 +6721,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
             since && h('div', { className: 'text-[11px] text-zinc-600' },
               'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
           h(UiFrame, { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 mb-4' },
-            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
+            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + fmtUsd(total) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
             h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
             h(BillingStat, { label: 'Memory · GiB-hours', value: ready ? fmtQty(ramGibSec / 3600) : null }),
@@ -6816,11 +6851,11 @@ const USAGE_RESOURCES = [
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
   // Inference: tokens against a per-1M price (named models), or per token (the GPU box).
-  { match: k => k === 'inference.tokens/input_mtok',        label: 'Inference · input tokens',        unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'Inference · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/output_mtok',       label: 'Inference · output tokens',       unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/input_tokens',      label: 'Inference · input tokens',        unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/output_tokens',     label: 'Inference · output tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_mtok',        label: 'AI Gateway · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'AI Gateway · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_mtok',       label: 'AI Gateway · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_tokens',      label: 'AI Gateway · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_tokens',     label: 'AI Gateway · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
   // Volume lines already carry GiB-hours.
   { match: k => k === 'volume.storage/volume',          label: 'Volumes',          unit: 'GiB-hours', qty: u => u },
   { match: k => k === 'volume.storage/volume_snapshot', label: 'Volume snapshots', unit: 'GiB-hours', qty: u => u },
@@ -7207,7 +7242,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
 
   if (created) return h(Drawer, {
     title: 'Webhook added', onClose,
-    footer: h(UiButton, { variant: 'primary', onClick: onClose }, 'Done'),
+    footer: h(UiButton, { variant: 'accent', onClick: onClose }, 'Done'),
   },
     created.secret
       ? h(React.Fragment, null,
@@ -7228,7 +7263,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
     title: editing ? 'Edit webhook' : 'New webhook', onClose,
     footer: h(React.Fragment, null,
       h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h(UiButton, { variant: 'primary', onClick: submit, disabled: !url.trim() || busy }, h(BusyLabel, { busy, working: editing ? 'Saving…' : 'Adding…', idle: editing ? 'Save' : 'Add webhook' }))),
+      h(UiButton, { variant: 'accent', onClick: submit, disabled: !url.trim() || busy }, h(BusyLabel, { busy, working: editing ? 'Saving…' : 'Adding…', idle: editing ? 'Save' : 'Add webhook' }))),
   },
     h(Field, { label: 'Endpoint URL', hint: 'We POST signed events here. Must be publicly reachable over https.' },
       h(UiInputGroup, { className: 'w-full', prefix: Ico.webhook(), 'aria-label': 'Endpoint URL', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
@@ -7596,7 +7631,7 @@ function Cluster({ api, me, authedAt }) {
                       h('input', { type: 'checkbox', checked: !!e.reset, onChange: ev => setEditPrice(p => ({ ...p, [host.id]: { ...p[host.id], reset: ev.target.checked } })) }),
                       'reset lifetime'),
                     h('div', { className: 'flex gap-1' },
-                      h(UiButton, { variant: 'primary', onClick: () => savePrice(host.id) }, 'save'),
+                      h(UiButton, { variant: 'accent', onClick: () => savePrice(host.id) }, 'Save'),
                       h(UiButton, { variant: 'ghost', size: 'sm',
                         onClick: () => setEditPrice(p => { const n = { ...p }; delete n[host.id]; return n; }) }, 'cancel'),
                     ),
@@ -7703,7 +7738,7 @@ function AddHostModal({ api, onClose, onMinted }) {
       h(NumberField, { min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'mb-4' }),
       h('div', { className: 'flex justify-end gap-2' },
         h(UiButton, { onClick: onClose, variant: 'ghost', size: 'sm' }, 'cancel'),
-        h(UiButton, { onClick: submit, disabled: busy, variant: 'primary' }, busy ? 'minting…' : 'mint token'),
+        h(UiButton, { onClick: submit, disabled: busy, variant: 'accent' }, busy ? 'minting…' : 'mint token'),
       ),
     ) : h(React.Fragment, null,
       h(UiAlert, { variant: 'warning', className: 'mb-3', title: 'Copy this now.' },
@@ -7718,7 +7753,7 @@ function AddHostModal({ api, onClose, onMinted }) {
         'expires ', fmtLedgerWhen(minted.expires_at), '. ',
         'The installer clones the repo, runs ', h('code', null, 'infra/01-bootstrap.sh'), ' + ', h('code', null, '03-network.sh'), ' + ', h('code', null, 'ch/install.sh'), ', builds the host-agent, writes ', h('code', null, '/etc/platinum/host.env'), ', and starts systemd.'),
       h('div', { className: 'flex justify-end gap-2' },
-        h(UiButton, { onClick: onMinted, variant: 'primary' }, 'done'),
+        h(UiButton, { onClick: onMinted, variant: 'accent' }, 'done'),
       ),
     ),
   );
@@ -8057,7 +8092,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
 
   if (created) return h(Drawer, {
     title: 'Key created', onClose,
-    footer: h(UiButton, { variant: 'primary', onClick: onClose }, 'Done'),
+    footer: h(UiButton, { variant: 'accent', onClick: onClose }, 'Done'),
   },
     h(Callout, { tone: 'warn', title: 'Shown once' },
       'Copy this token now — it isn’t stored in plaintext and can’t be shown again. Losing it means minting a new key.'),
@@ -8078,7 +8113,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
     title: 'Create API Key', onClose,
     footer: h(React.Fragment, null,
       h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h(UiButton, { variant: 'primary', onClick: submit, disabled: !valid || busy }, h(BusyLabel, { busy: busy, idle: 'Create key', working: 'Creating…' })),
+      h(UiButton, { variant: 'accent', onClick: submit, disabled: !valid || busy }, h(BusyLabel, { busy: busy, idle: 'Create key', working: 'Creating…' })),
     ),
   },
     h(Field, { label: 'Name' },
@@ -8583,7 +8618,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h(UiButton, { variant: 'primary', onClick: submit, disabled: !ready || busy }, h(BusyLabel, { busy: busy, idle: 'Store secret', working: 'Storing…' })),
+      h(UiButton, { variant: 'accent', onClick: submit, disabled: !ready || busy }, h(BusyLabel, { busy: busy, idle: 'Store secret', working: 'Storing…' })),
     ),
   },
     h(Field, { label: 'Name', hint: 'Lowercase, unique in your org.' },
@@ -8707,7 +8742,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h(UiButton, { variant: 'primary', onClick: submit, disabled: !ready || busy },
+      h(UiButton, { variant: 'accent', onClick: submit, disabled: !ready || busy },
         h(BusyLabel, { busy: busy, idle: routingEdit ? 'Save — this discloses the value' : 'Save', working: 'Saving…' })),
     ),
   },
@@ -8793,7 +8828,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
     width: '480px',
     footer: h(React.Fragment, null,
       h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h(UiButton, { variant: 'primary', onClick: submit, disabled: !!secretValueProblem(value) || busy },
+      h(UiButton, { variant: 'accent', onClick: submit, disabled: !!secretValueProblem(value) || busy },
         h(BusyLabel, { busy: busy, idle: 'Store new value', working: 'Rotating…' })),
     ),
   },
@@ -8934,7 +8969,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     title: `${secret.name} · bindings`,
     subtitle: 'A binding is what lets one sandbox spend one secret. Nothing reaches the guest.',
     onClose,
-    footer: h(UiButton, { variant: 'primary', onClick: onClose }, 'Done'),
+    footer: h(UiButton, { variant: 'accent', onClick: onClose }, 'Done'),
   },
 
     h(UiFrame, { className: 'bg-zinc-950/40 p-3 mb-5 grid grid-cols-2 gap-3' },
@@ -9006,7 +9041,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         aliasProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, aliasProblem),
       ),
 
-      h(UiButton, { onClick: bind, disabled: !canBind, variant: 'primary' }, h(BusyLabel, { busy: busy, idle: 'Bind', working: 'binding…' })),
+      h(UiButton, { onClick: bind, disabled: !canBind, variant: 'accent' }, h(BusyLabel, { busy: busy, idle: 'Bind', working: 'Binding…' })),
     ),
   );
 }
@@ -9041,8 +9076,9 @@ const TAB_META = {
   browsers:     ['Browsers',     'Headless Chromium you drive over CDP, with a profile that persists.'],
   runners:      ['Runners',      'GitHub Actions jobs on Platinum runner VMs, one per job.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
+  workers:      ['Workers',      'Folders a cell boots from: an active version and the cells running it.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
-  inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
+  inference:    ['AI Gateway',   'Open models over an OpenAI-compatible API, zero data retention.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
@@ -9054,6 +9090,16 @@ const TAB_META = {
   account:      ['Account',      'Your profile and sign-in settings.'],
   referrals:    ['Referrals',    'Your referral link, what it earned, and payouts.'],
 };
+// Each page's docs (/docs/<slug>, built from docs/*.md): its own page, else the section that covers it. A page with
+// no docs of its own yet (Runners, Workers, Organization, Members, Account) opens the docs home, so every page has
+// the button.
+const TAB_DOCS = {
+  sandboxes: '/docs/sandboxes', templates: '/docs/templates', volumes: '/docs/volumes', browsers: '/docs/browsers',
+  apps: '/docs',
+  inference: '/docs/inference', apikeys: '/docs/api-keys', secrets: '/docs/secrets', webhooks: '/docs/webhooks',
+  audit: '/docs/audit', billing: '/docs/billing', limits: '/docs/billing#set-spend-limits', referrals: '/docs/referrals',
+};
+const docsFor = (tab) => TAB_DOCS[tab] || '/docs';
 // Tabs that read as a document rather than a list: their body sits in one centred column.
 const CENTERED_TABS = new Set(['account', 'billing', 'invoices', 'limits', 'audit', 'inference', 'secrets', 'apikeys', 'webhooks', 'organization', 'members', 'referrals']);
 // Tabs whose toolbar row shows the description inline.
@@ -9349,7 +9395,7 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage, me, onBilling 
     // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
     // same wall) — don't dead-end them on a CTA they can't complete.
     actions: canManage
-      ? h(UiButton, { variant: fresh ? 'primary' : 'secondary', size: 'sm', onClick: onGoBilling }, 'Add credits')
+      ? h(UiButton, { variant: fresh ? 'accent' : 'secondary', size: 'sm', onClick: onGoBilling }, 'Add credits')
       : h('span', { className: 'text-[12px] text-zinc-400 whitespace-nowrap' }, 'Ask an org owner or admin to add credits'),
   }, detail);
 }
@@ -9378,6 +9424,7 @@ function App() {
   const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
   const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
   const [cmdOpen, setCmdOpen] = useState(false);  // ⌘K command menu
+  const [guideSummon, setGuideSummon] = useState(0);   // ⌘K → "Set up with your agent" reopens the guide (agent-guide.tsx)
   useCommandShortcut(setCmdOpen);
   const [railExpanded, toggleRail] = useRailExpanded();
   const devNonce = useDevToolsNonce();   // local dev tools: a settings change remounts the page body so it refetches
@@ -9651,7 +9698,7 @@ function App() {
         window.location.hash = 'sandboxes';
       }
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Runners are not set up on this deployment.');
-    } else body = h(RunnersTab, { api, me, ui: { Drawer, Segmented, SearchInput, EmptyState, EaArt, eaVoxelSvg, SkelRows, CopyButton, Badge, Ico, toast, TerminalPane, confirm } });
+    } else body = h(RunnersTab, { api, me, ui: { Drawer, Segmented, SearchInput, EmptyState, EaArt, eaVoxelSvg, SkelRows, CopyButton, Badge, Ico, toast, TerminalPane, confirm, IconBtn } });
   }
   else if (tab === 'browsers')  {
     // Flag-gated like apps: decide only once `me` has loaded, then bounce a
@@ -9678,7 +9725,7 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, me, ui: { Modal, Drawer, Ico, confirm, toast, fmtDate } });
+      body = h(AppsTab, { api, me, ui: { Modal, Drawer, Ico, confirm, toast, fmtDate, SearchInput, Segmented } });
     }
   }
   else if (tab === 'workers') {
@@ -9756,11 +9803,14 @@ function App() {
   // ⌘K: every place the rail and the account menu can take you, plus the few actions that live there.
   const commands = [
     ...navGroups(me).flatMap(([, items]) => items).map(([k, label, icon]) =>
-      ({ id: 'nav-' + k, group: 'Go to', label, icon: Ico[icon]?.(), run: () => goTab(k) })),
+      ({ id: 'nav-' + k, group: 'Go to', label, keywords: k, icon: Ico[icon]?.(), run: () => goTab(k) })),
     // Account is already a rail item; Referrals lives only in the account menu.
     { id: 'nav-referrals', group: 'Go to', label: 'Referrals', icon: Ico.gift?.(), run: () => goTab('referrals') },
+    { id: 'nav-account', group: 'Go to', label: 'Account', icon: Ico.user?.(), run: () => goTab('account') },
     { id: 'act-theme', group: 'Actions', label: resolvedTheme === 'light' ? 'Switch to dark theme' : 'Switch to light theme',
       keywords: 'theme appearance dark light', run: () => setTheme(resolvedTheme === 'light' ? 'dark' : 'light') },
+    { id: 'act-guide', group: 'Actions', label: 'Set up with your agent', icon: Ico.copy?.(),
+      keywords: 'getting started guide onboarding prompt agent claude codex cursor new', run: () => setGuideSummon(n => n + 1) },
     { id: 'act-docs', group: 'Actions', label: 'Open docs', icon: Ico.book?.(), keywords: 'documentation help api',
       run: () => window.open('/docs', '_blank', 'noopener') },
     { id: 'act-logout', group: 'Actions', label: 'Sign out', icon: Ico.logout?.(), keywords: 'log out', run: logout },
@@ -9772,6 +9822,7 @@ function App() {
     h('main', { className: 'dx-main' },
       h(TopBar, {
         title: TAB_META[tab]?.[0] ?? tab, onOpenNav: () => setNavOpen(true), onOpenCommand: () => setCmdOpen(true),
+        docsHref: docsFor(tab),
       }),
       // Lists (sandboxes, templates, volumes…) use the full width. Pages read as a document (account, billing,
       // audit, inference, secrets, referrals…) sit in one centred column (shell.css .dx-center).
@@ -9790,6 +9841,7 @@ function App() {
     h(ToastHost, null),
     h(ConfirmHost, null),
     h(CommandMenu, { open: cmdOpen, onOpenChange: setCmdOpen, commands }),
+    h(AgentGuide, { api, me, summon: guideSummon }),
     h(DevTools, null),
   )), loginEl);
 }

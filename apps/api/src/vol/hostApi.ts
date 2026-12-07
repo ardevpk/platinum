@@ -4,7 +4,7 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import { decodeTime } from 'ulid';
 import { db } from '../db/client';
@@ -15,16 +15,16 @@ import { wakeHost } from '../commandWake';
 import { beginIntent, beginIntentGuarded, commitById, completeMerge, dirtySeqOf, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
 import { isImageSize } from './format';
-import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage, volAckPolicy } from './mounts';
+import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, namedMountQuery, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage, volAckPolicy, type NamedMountRow } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
 import { guardedMountUpdate, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
-import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
+import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX, settleFlushed } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
-import { onShareCommandComplete, SHARE_OPS } from './sharedfs';
+import { onShareCommandComplete, shareAttachLandedStatements, SHARE_ATTACH_OP, SHARE_OPS } from './sharedfs';
 import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
 import { recordFencedDrop } from './fencedDrops';
@@ -413,7 +413,8 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
     if (r.commandsFinished?.length) body.commandsFinished = r.commandsFinished;
-    if (mountId) body.ackPolicy = volAckPolicy();
+    // reports: this control plane takes POST /vol/reports (hostReports).
+    if (mountId) body.ackPolicy = { ...volAckPolicy(), reports: true };
     return ok(body);
   } catch (e) { return fail(e); }
 }
@@ -626,7 +627,9 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
   // rows a commit's last write waits on. The figures are advisory and every
   // beat sends them again, so a row skipped now is refreshed on the next.
   // A single-writer mount this host no longer lists (closed, moved, or the
-  // flag turned off) has no unsaved age to show: never a stale one.
+  // flag turned off) has no unsaved age to show: never a stale one. It reads
+  // the host's flagged rows through volume_mounts_unsaved_host_idx
+  // (migrations/2026-11-25-volume-mounts-unsaved-host-index.sql), not the table.
   if (whole) {
     await db.execute(sql`
       WITH l AS MATERIALIZED (
@@ -752,12 +755,85 @@ export function startHostVolSave(hostId: string, raw: unknown[], complete = fals
 const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
 
 /** POST /vol/blocks/flushed: fast-acked blocks this host wrote are in S3 now. Only its own rows go. */
-export async function hostBlocksFlushed(hostId: string, raw: unknown): Promise<HostReply> {
+export async function hostBlocksFlushed(hostId: string, raw: unknown, settle?: Set<string>): Promise<HostReply> {
   try {
     const b = BlocksFlushedBody.parse(raw);
     // A report that names no commit does not say which org's copy it stored:
     // only the rows whose org's copy is in S3 go (blocksFlushedUnscoped).
-    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId) : await blocksFlushedUnscoped(hostId, b.shas) });
+    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId, null, undefined, settle) : await blocksFlushedUnscoped(hostId, b.shas, undefined, settle) });
+  } catch (e) { return fail(e); }
+}
+
+/** Most items of each kind one batched report carries (the host's reporter sends at most this many). */
+export const VOL_REPORT_ITEMS_MAX = 256;
+/** Most block shas one batched report carries over all its flushed items. */
+const VOL_REPORT_SHAS_MAX = 20_000;
+/** Items of one report run at once: each is a statement or two, or a few S3 reads. */
+const VOL_REPORT_PARALLEL = 8;
+
+const ReportsBody = z.object({
+  flushed: z.array(z.unknown()).max(VOL_REPORT_ITEMS_MAX).default([]),
+  metaFlushed: z.array(z.object({ commitId: z.string().min(1).max(64) }).passthrough()).max(VOL_REPORT_ITEMS_MAX).default([]),
+  stored: z.array(z.unknown()).max(VOL_REPORT_ITEMS_MAX).default([]),
+});
+
+/** One item's answer in a batched report: its route's status and body. */
+type ItemReply = { status: number } & Record<string, unknown>;
+
+/**
+ * POST /vol/reports: the reports a host has queued since its last one, of
+ * every commit and upload on it, in one request (hosts at vol_v 17, once a
+ * commit answer said the control plane takes them, ackPolicy.reports):
+ *
+ *   flushed      [{commitId?, shas}]  as POST /vol/blocks/flushed
+ *   metaFlushed  [{commitId}]         as POST /vol/commits/:id/meta-flushed
+ *   stored       [{volumeId, upload, refs}]  as POST /vol/chunks/stored
+ *
+ * None of them is on a commit's acknowledgement path, and each item is
+ * answered as its own route would answer it ({status, ...body}, in order), so
+ * one refused or failed item never fails the others. Every guarantee is the
+ * route's: a flushed item clears only this host's rows, a meta-flushed one
+ * drops the Postgres copy only after the CP reads every object in S3, a
+ * stored item is checked against the volume's authority. The old routes stay
+ * for hosts below 17.
+ */
+export async function hostReports(hostId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = ReportsBody.parse(raw);
+    const shas = b.flushed.reduce((n: number, f: any) => n + (Array.isArray(f?.shas) ? f.shas.length : 0), 0);
+    if (shas > VOL_REPORT_SHAS_MAX) return { status: 400, body: { error: `at most ${VOL_REPORT_SHAS_MAX} flushed blocks per report`, code: 'bad_request' } };
+    // The flushed items' volumes are settled once, after all of them
+    // (durable_seq, the merge waiting on them), not once per item.
+    const settle = new Set<string>();
+    const tasks: Array<() => Promise<HostReply>> = [
+      ...b.flushed.map((f) => () => hostBlocksFlushed(hostId, f, settle)),
+      ...b.metaFlushed.map((m) => () => hostMetaFlushed(hostId, m.commitId)),
+      ...b.stored.map((s) => () => hostChunksStored(hostId, s)),
+    ];
+    const out: ItemReply[] = new Array(tasks.length);
+    let next = 0;
+    const worker = async () => {
+      for (let i = next++; i < tasks.length; i = next++) {
+        try {
+          const r = await tasks[i]!();
+          out[i] = { status: r.status, ...r.body };
+        } catch (e: any) {
+          // An item the database or S3 failed: the host sends it again, the
+          // others keep their answers.
+          console.warn(`[vol] host ${hostId} report item: ${e?.message ?? e}`);
+          out[i] = { status: 503, error: 'the report could not be recorded; send it again', code: 'unavailable', retryable: true };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(VOL_REPORT_PARALLEL, tasks.length) }, worker));
+    const nf = b.flushed.length, nm = b.metaFlushed.length;
+    // As on the route: the rows are cleared whatever this does, and a
+    // durable_seq it failed to move moves with the volume's next report or
+    // head move (durableSeqOnAdvance).
+    try { await settleFlushed(settle); } catch (e: any) {
+      console.warn(`[vol] host ${hostId} report: settling ${[...settle].join(',')}: ${e?.message ?? e}`);
+    }
+    return ok({ flushed: out.slice(0, nf), metaFlushed: out.slice(nf, nf + nm), stored: out.slice(nf + nm) });
   } catch (e) { return fail(e); }
 }
 
@@ -1204,7 +1280,7 @@ export function volUnflushedList(raw: unknown[], prev?: unknown, now: Date = new
 // ── command completion ────────────────────────────────────────────────────
 
 /** Ops that run inside the agent process and cannot outlive it. */
-const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.unmount'];
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.gateway.redact', 'volume.unmount'];
 
 /**
  * How many times a detach whose agent died under it is sent again. Each one is
@@ -1340,10 +1416,19 @@ type Cmd ={ id: string; op: string; hostId: string; sandboxId: string | null; pa
  * mounted). A host that holds nothing of it answers the unmount at once.
  */
 async function unmountUnwantedAttach(cmd: Cmd, mountId: string): Promise<void> {
-  const [m] = await db.select({ state: volumeMounts.state, endedAt: volumeMounts.unmountedAt, hostId: volumeMounts.hostId, sandboxId: volumeMounts.sandboxId, commandId: volumeMounts.commandId,
+  const [m] = await unwantedAttachRead(db, mountId);
+  await unmountIfUnwanted(cmd, mountId, m);
+}
+
+/** What unmountUnwantedAttach decides on: the mount, its sandbox and the command its row names. */
+function unwantedAttachRead(h: Pick<typeof db, 'select'>, mountId: string) {
+  return h.select({ state: volumeMounts.state, endedAt: volumeMounts.unmountedAt, hostId: volumeMounts.hostId, sandboxId: volumeMounts.sandboxId, commandId: volumeMounts.commandId,
     detach: hostCommands.status, detachPayload: hostCommands.payload, sbxState: sandboxes.state, sbxHost: sandboxes.hostId })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId)).leftJoin(hostCommands, eq(hostCommands.id, volumeMounts.commandId))
     .where(eq(volumeMounts.id, mountId)).limit(1);
+}
+
+async function unmountIfUnwanted(cmd: Cmd, mountId: string, m: Awaited<ReturnType<typeof unwantedAttachRead>>[number] | undefined): Promise<void> {
   if (!m || !m.sandboxId || m.sandboxId !== cmd.sandboxId || m.sbxState !== 'running' || m.sbxHost !== cmd.hostId) return;
   const ended = !!m.endedAt;
   if (!ended && !(m.state === 'unmounting' && m.detach === 'done')) return;
@@ -1357,6 +1442,123 @@ async function unmountUnwantedAttach(cmd: Cmd, mountId: string): Promise<void> {
 }
 
 type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
+
+/**
+ * A done volume.mount's completion is its mount's mounted report: the host
+ * no longer sends one first (a round trip on every attach). It applies what
+ * that report applied, to the generation this command opened, and only while
+ * the row still waits for it (an older host's report already moved it).
+ * `finalized`, when given, is the condition that this completion's own
+ * finalize wrote the command row (mountLandedStatements).
+ */
+function mountedByCompletion(h: Pick<typeof db, 'update'>, cmd: Cmd, body: Completion, finalized: SQL | null) {
+  const p = (cmd.payload ?? {}) as any;
+  const r = (body.result ?? {}) as any;
+  const gen = Number(r.generation ?? p.mount?.generation ?? 0);
+  const commitId = r.mountedCommitId ?? p.mount?.commit?.commitId;
+  return h.update(volumeMounts).set({
+    state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null, dirtyBytes: 0,
+    ...(gen ? { generation: gen } : {}),
+    ...(commitId ? { mountedCommitId: commitId, subCurrentCommitId: clearSubCurrent(commitId) } : {}),
+    ...(p.mount?.baseCommitId ? { baseCommitId: p.mount.baseCommitId } : {}), error: null, errorCode: null, updatedAt: new Date(),
+  }).where(and(eq(volumeMounts.id, p.mount?.mountId), eq(volumeMounts.state, 'pending'), isNull(volumeMounts.unmountedAt),
+    ...(gen ? [eq(volumeMounts.generation, gen)] : []), ...(finalized ? [finalized] : []))).returning();
+}
+
+async function afterMountedByCompletion(mountId: string, got: typeof volumeMounts.$inferSelect | undefined): Promise<void> {
+  if (!got) return;
+  notifyVol(appliedKey(got.volumeId));
+  // As the report did: a temporary volume stays alive, and a drive
+  // mount that opened behind a head that moved meanwhile catches up.
+  void db.update(volumes).set({ tempHeartbeatAt: new Date() }).where(and(eq(volumes.id, got.volumeId), eq(volumes.temporary, true)))
+    .catch((e: any) => console.warn(`[vol] heartbeat of ${got.volumeId} on mount ${mountId}: ${e?.message ?? e}`));
+  void scheduleMountSync(mountId).catch((e: any) => console.warn(`[vol] sync of mount ${mountId}: ${e?.message ?? e}`));
+  // An optional mount the retry loop attached is announced
+  // (optionalMounts.ts retryHeld).
+  if (got.required === false) {
+    const { emitMountState } = await import('./optionalMounts');
+    emitMountState(got.orgId, got.sandboxId, got.id);
+  }
+}
+
+/**
+ * The mount writes a done attach's completion makes, for the completion to
+ * send in the same batch as its finalize (api/hosts.ts commands/complete)
+ * instead of one round trip each after it: a volume.mount's mounted report
+ * and the read of whether a detach got there first (unmountUnwantedAttach),
+ * a share attach's mounted state (onShareCommandComplete). Each write runs
+ * only if `finalized` holds, the condition that this completion's finalize
+ * wrote the command row: a completion that lost to another (a duplicate, a
+ * reaper) writes nothing, as before. `after` gets the statements' answers,
+ * in order, once the batch committed, and does the rest of what
+ * onVolCommandComplete does for that completion; onVolCommandComplete is not
+ * called for it. Null for every other completion.
+ */
+export function mountLandedStatements(h: Pick<typeof db, 'update' | 'select'>, cmd: Cmd | undefined, body: Completion, finalized: SQL):
+  { queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void>; mount(answers: any[]): NamedMountRow | undefined } | null {
+  const writes = mountLandedWrites(h, cmd, body, finalized);
+  if (!writes) return null;
+  // The mount's response row, read behind the writes in the same batch (it
+  // sees them): the completion hands it to the attach waiting on this command
+  // (handLandedMount), which then answers without reading it back. Only a
+  // row left mounted is handed over: one a detach got to first is changed
+  // again by `after` (unmountIfUnwanted), and the attach reads that as before.
+  const n = writes.queries.length;
+  return {
+    queries: [...writes.queries, namedMountQuery(h as any, writes.mountId)],
+    after: (answers) => writes.after(answers.slice(0, n)),
+    mount(answers) {
+      const row = (answers[n] as NamedMountRow[] | undefined)?.[0];
+      return row && row.m.id === writes.mountId && row.m.state === 'mounted' && !row.m.unmountedAt ? row : undefined;
+    },
+  };
+}
+
+function mountLandedWrites(h: Pick<typeof db, 'update' | 'select'>, cmd: Cmd | undefined, body: Completion, finalized: SQL):
+  { mountId: string; queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void> } | null {
+  if (!cmd || body.status !== 'done') return null;
+  if (cmd.op === 'volume.mount') {
+    const mountId = (cmd.payload as any)?.mount?.mountId;
+    if (typeof mountId !== 'string' || !mountId) return null;
+    return {
+      mountId,
+      queries: [mountedByCompletion(h, cmd, body, finalized), unwantedAttachRead(h, mountId)],
+      async after([mounted, unwanted]) {
+        try {
+          await afterMountedByCompletion(mountId, mounted?.[0]);
+          await unmountIfUnwanted(cmd, mountId, unwanted?.[0]);
+        } catch (e: any) {
+          console.warn(`[vol] completion of ${cmd.op} ${cmd.id}: ${e?.message ?? e}`);
+        }
+        notifyVol(mountKey(mountId));
+      },
+    };
+  }
+  if (cmd.op === SHARE_ATTACH_OP) return shareAttachLandedStatements(h, cmd, finalized);
+  return null;
+}
+
+/**
+ * A done volume.sync's report: the head the mount shows now. The completion
+ * records it before it finalizes the command (api/hosts.ts), so no reader
+ * sees the sync done while the mount still shows the head it synced from.
+ * enqueueStale holds a mount back only while its sync is pending or running:
+ * a fan-out that read the rows in that gap sent a mount that was current a
+ * second sync, which committed, merged and synced it again. Other ops and
+ * failed syncs are left to onVolCommandComplete. Never throws.
+ */
+export async function recordSyncedHead(cmd: Pick<Cmd, 'op' | 'payload'> | undefined, body: Completion): Promise<void> {
+  const mountId = (cmd?.payload as { mountId?: unknown } | null)?.mountId;
+  const head = body.result?.mountedCommitId;
+  if (cmd?.op !== 'volume.sync' || body.status !== 'done' || typeof mountId !== 'string' || typeof head !== 'string' || !head) return;
+  try {
+    const got = await db.update(volumeMounts).set({ mountedCommitId: head, subCurrentCommitId: clearSubCurrent(head), error: null, updatedAt: new Date() })
+      .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId });
+    if (got[0]) notifyVol(appliedKey(got[0].v));
+  } catch (e: any) {
+    console.warn(`[vol] synced head ${head} of mount ${mountId}: ${e?.message ?? e}`);
+  }
+}
 
 /**
  * Everything the CP does when a volume.* command finishes, and the mount
@@ -1393,34 +1595,8 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mount?.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
-          // The completion is the mount's mounted report: the host no longer
-          // sends one first (a round trip on every attach). It applies what
-          // that report applied, to the generation this command opened, and
-          // only while the row still waits for it (an older host's report
-          // already moved it).
-          const gen = Number(r.generation ?? p.mount?.generation ?? 0);
-          const commitId = r.mountedCommitId ?? p.mount?.commit?.commitId;
-          const [got] = await db.update(volumeMounts).set({
-            state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null, dirtyBytes: 0,
-            ...(gen ? { generation: gen } : {}),
-            ...(commitId ? { mountedCommitId: commitId, subCurrentCommitId: clearSubCurrent(commitId) } : {}),
-            ...(p.mount?.baseCommitId ? { baseCommitId: p.mount.baseCommitId } : {}), error: null, errorCode: null, updatedAt: now,
-          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'), isNull(volumeMounts.unmountedAt),
-            ...(gen ? [eq(volumeMounts.generation, gen)] : []))).returning();
-          if (got) {
-            notifyVol(appliedKey(got.volumeId));
-            // As the report did: a temporary volume stays alive, and a drive
-            // mount that opened behind a head that moved meanwhile catches up.
-            void db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, got.volumeId), eq(volumes.temporary, true)))
-              .catch((e: any) => console.warn(`[vol] heartbeat of ${got.volumeId} on mount ${mountId}: ${e?.message ?? e}`));
-            void scheduleMountSync(mountId).catch((e: any) => console.warn(`[vol] sync of mount ${mountId}: ${e?.message ?? e}`));
-            // An optional mount the retry loop attached is announced
-            // (optionalMounts.ts retryHeld).
-            if (got.required === false) {
-              const { emitMountState } = await import('./optionalMounts');
-              emitMountState(got.orgId, got.sandboxId, got.id);
-            }
-          }
+          const [got] = await mountedByCompletion(db, cmd, body, null);
+          await afterMountedByCompletion(mountId, got);
         } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
           // A detach in flight owns the row: its own completion ends it.
           await db.update(volumeMounts).set({ state: 'failed', error: body.errorMessage ?? r.code ?? 'mount failed', unmountedAt: now, updatedAt: now })
@@ -1509,13 +1685,11 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mountId;
         if (!mountId) return;
         if (body.status === 'done' && r.mountedCommitId) {
-          const got = await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId), error: null, updatedAt: now })
-            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId });
-          if (got[0]) notifyVol(appliedKey(got[0].v));
-          // A head that moved after the sync read it was not sent a sync of
+          // The head it applied is on the row already (recordSyncedHead). A
+          // head that moved after the sync read it was not sent a sync of
           // its own while this one ran (driveSync.ts enqueueStale): one goes
           // now, if the mount is still behind.
-          if (got[0]) void scheduleMountSync(mountId);
+          void scheduleMountSync(mountId);
         } else if (body.status === 'done' && r.partial) {
           // Out of budget part way (a big tree): the next one goes on now.
           void scheduleMountSync(mountId);
@@ -1536,6 +1710,12 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         // the jobs of a failed (or hand-off-less) command need requeueing.
         await onMergeCommandFailed(cmd.id, body.status === 'failed' ? (body.errorMessage ?? 'merge failed') : 'merge finished without a hand-off', body.result);
         return;
+      case 'volume.gateway.redact': {
+        // A redaction applies the host's answer, or records why it failed (vol/redact.ts).
+        const { onRedactCommandComplete } = await import('./redact');
+        await onRedactCommandComplete(cmd);
+        return;
+      }
       case 'volume.gateway.subimage':
         if (body.status === 'done' && r.imageSha && r.indexSha && p.volumeId && p.commit?.commitId) {
           await recordSubimage(p.volumeId, p.commit.commitId, p.subPath ?? '', r);

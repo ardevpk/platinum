@@ -75,7 +75,15 @@ export type Progress = { copied?: number; copiedBytes?: number; unchanged?: numb
 /** Called as the run goes. Throwing stops it (its lease was lost, or the source was disconnected). */
 export type ProgressSink = (p: Progress) => Promise<void>;
 
-export type MoverDeps = { bucket: BucketSide; volume: VolumeSide; records: RecordStore; prefix: string; progress: ProgressSink };
+/**
+ * Throws when the run must stop (its lease was lost, or the source was
+ * disconnected). Called before each write to the bucket or the volume, so a
+ * disconnect stops new writes at once; a write already in flight finishes,
+ * and the record store refuses to record it.
+ */
+export type LiveCheck = () => Promise<void>;
+
+export type MoverDeps = { bucket: BucketSide; volume: VolumeSide; records: RecordStore; prefix: string; progress: ProgressSink; live?: LiveCheck };
 
 type Pair = { key: string; path: string; obj: ObjectState | null; listed: ListedObject | null; file: VolEntry | null };
 
@@ -188,9 +196,22 @@ function blocked(pairs: Map<string, Pair>, entries: VolEntry[]): Map<string, str
 
 async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>): Promise<void> {
   const q = [...items];
-  await Promise.all(Array.from({ length: Math.min(n, q.length) }, async () => {
-    for (let x = q.shift(); x !== undefined; x = q.shift()) await fn(x);
+  let failed = false;
+  // The first failure stops every worker taking another item, and pool
+  // returns only once each has finished the one it holds: a failed copy must
+  // not keep writing behind its caller (it filled the store's disk).
+  const runs = await Promise.allSettled(Array.from({ length: Math.min(n, q.length) }, async () => {
+    for (let x = q.shift(); x !== undefined && !failed; x = failed ? undefined : q.shift()) {
+      try {
+        await fn(x);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
   }));
+  const bad = runs.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (bad) throw bad.reason;
 }
 
 /**
@@ -309,6 +330,7 @@ async function importOnce(d: MoverDeps, replan: number): Promise<'done' | 'repla
       b += copies[i]!.obj!.size;
       batch.push(copies[i++]!);
     }
+    await d.live?.();
     const hold = { left: HELD_MAX_BYTES };
     const items: Array<{ p: Pair; item: WriteItem }> = [];
     await pool(batch, CONCURRENCY, async (p) => {
@@ -387,6 +409,7 @@ export async function runExport(d: MoverDeps): Promise<void> {
   await pool(copies, CONCURRENCY, async (p) => {
     const f = fileState(p.file)!;
     const rec = records.get(p.key) ?? null;
+    await d.live?.(); // outside the try: a stopped run is not one failed copy
     try {
       const body = await d.volume.read(head, p.path);
       const r = await d.bucket.put(p.key, body, {

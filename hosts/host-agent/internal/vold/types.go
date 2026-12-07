@@ -10,6 +10,8 @@ import (
 	"errors"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Wire constants shared with the control plane, the gateway and the guest.
@@ -59,6 +61,28 @@ type CommitRef struct {
 	IndexSha  string `json:"indexSha"`
 	SizeBytes int64  `json:"sizeBytes"`
 	SubPath   string `json:"subPath,omitempty"`
+}
+
+// cpTakesReports is what the newest commit answer said of POST vol/reports
+// (AckPolicy.Reports). Until a commit is answered, and after an answer
+// without it (a control plane rolled back), every report goes on its own
+// route, as before vol_v 17.
+var cpTakesReports atomic.Bool
+
+// CPTakesReports reports whether the host's reports may go batched.
+func CPTakesReports() bool { return cpTakesReports.Load() }
+
+// SetCPLacksReports records that the control plane answered the batched
+// route as unknown (404): the reports go one route each until a commit
+// answer says it takes them. It reports whether this call cleared it.
+func SetCPLacksReports() bool { return cpTakesReports.CompareAndSwap(true, false) }
+
+// NoteAckPolicy records what a commit answer's ack policy says of the
+// control plane (nil: an answer that carried none, which says nothing).
+func NoteAckPolicy(p *AckPolicy) {
+	if p != nil {
+		cpTakesReports.Store(p.Reports)
+	}
 }
 
 // cpRefusesZstd is set once the control plane has refused a zstd commit body
@@ -275,7 +299,13 @@ const (
 // commit past it puts what fits behind the ack, idle blocks are staged ahead);
 // the control plane sends a fork's explicit-commit mount the format 2 policy,
 // where it sends whole blocks to a host below 16 (VOL_V_CHUNK_BEHIND).
-const VolCapability = 16
+// 17: once a commit answer says the control plane takes them
+// (AckPolicy.Reports), the host's blocks-flushed, meta-flushed and chunk
+// stored reports go together in one POST vol/reports per send (every commit
+// and upload on the host, cmd/host-agent vol_reports.go), each item answered
+// as its own route answers it; the old routes stay for hosts below 17 and for
+// a control plane without the batched one.
+const VolCapability = 17
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -595,6 +625,10 @@ type CommitResp struct {
 type AckPolicy struct {
 	L2      bool `json:"l2"`
 	FastAck bool `json:"fastAck"`
+	// Reports: the control plane takes POST vol/reports, the flushed,
+	// meta-flushed and stored reports of every commit on the host in one
+	// request (CPTakesReports). Absent from one that does not.
+	Reports bool `json:"reports,omitempty"`
 }
 
 // SupersededBy is the resubmission that carries a superseded job's changes:
@@ -695,6 +729,20 @@ type CommitLookupCP interface {
 type BlocksCP interface {
 	// BlocksFlushed reports blocks of one commit ("" when not known).
 	BlocksFlushed(ctx context.Context, commitID string, shas []string) error
+}
+
+// FlushedReport is one commit's blocks in a batched blocks-flushed report
+// (CommitID "" for blocks whose commit is not known).
+type FlushedReport struct {
+	CommitID string
+	Shas     []string
+}
+
+// BlocksBatchCP reports the flushed blocks of several commits in one request
+// (vol_v 17, CPTakesReports). errs[i] is reports[i]'s answer, as BlocksFlushed
+// would have answered it; err (errs nil) when none was recorded.
+type BlocksBatchCP interface {
+	BlocksFlushedBatch(ctx context.Context, reports []FlushedReport) (errs []error, err error)
 }
 
 // ErrMetaNotFound: the control plane holds no such metadata object.
@@ -1084,6 +1132,13 @@ type IndexBuilder interface {
 // scratch overlay (the image it reads is the scratch's own).
 type JournalReplayer interface {
 	Replay(ctx context.Context, into *Scratch, helper string) error
+}
+
+// JournalMarker is a JournalReplayer that replays from a mark (replaymark.go):
+// from nil replays the whole log. The outcome is nil from a helper too old
+// for marks (it replayed the whole log).
+type JournalMarker interface {
+	ReplayFrom(ctx context.Context, into *Scratch, helper string, from *volimg.JournalMark) (*volimg.ReplayOutcome, error)
 }
 
 // Errors with a code the control plane maps to an API error.

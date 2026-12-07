@@ -4,7 +4,8 @@
 // host. Runs next to them and listens on the sandbox bridge.
 //
 // A runner VM's results URL points here (http://10.42.0.1:7470/). Cache calls
-// are served from this host's disk; every other results call (artifacts, step
+// are served from this host's disk (and, with an S3 tier, from S3 on a local
+// miss: replicate.ts); every other results call (artifacts, step
 // summaries) is passed to GitHub's results service unchanged, so the one URL
 // serves both.
 //
@@ -20,6 +21,7 @@
 // results). A cache left out of the config answers 404 everywhere under its
 // prefix, which every script takes as "no cache".
 import type { Server } from 'bun';
+import { createHash } from 'node:crypto';
 import { statfs } from 'node:fs/promises';
 import {
   decodeRequest, encodingOf, isMethod, notOk, twirpResponse, TWIRP_PREFIX,
@@ -29,7 +31,9 @@ import { signBlobUrl, verifyBlobSig, type UrlHolder } from './hmac.ts';
 import { tokenFrom, type BindingResolver, type Claims, type TokenVerifier, type VmBinding } from './auth.ts';
 import { decideWrite, lookupPlan, readScopes, writeScope } from './scope.ts';
 import { parseBlockList, Store, StoreError, type StoreOptions, type Tenant } from './store.ts';
+import { Replicator, type ReplicatorOptions } from './replicate.ts';
 import type { GitMirrors } from './gitmirror.ts';
+import { CHECKOUT_AUTH, CHECKOUT_HEADER, type CheckoutVerifier } from './checkout.ts';
 import { parseReport, type ActionArchives } from './actions.ts';
 import type { ReleaseAssets } from './releases.ts';
 import { LINT_KEY, decideLintWrite, lintCacheAllowed, lintReadRefs, type LintCache } from './eslint.ts';
@@ -54,7 +58,12 @@ export type RunnerCacheConfig = {
   repoBudgetBytes?: number;   // default 25 GB
   prShare?: number;           // default 0.3
   idleMs?: number;            // default 7 days
-  /** Cap on every entry this host holds (global LRU, PR first). */
+  /**
+   * Without an S3 tier: the cap on every entry this host holds (global LRU,
+   * PR first, entries deleted). With one: this host's disk budget for local
+   * copies (local LRU, entries kept in S3), unless replication.localMaxBytes
+   * is set.
+   */
   maxTotalBytes?: number;
   /** Saves stop while the filesystem under the store has less than this free. Unset: no floor. */
   minFreeBytes?: number;
@@ -68,12 +77,19 @@ export type RunnerCacheConfig = {
   git?: GitMirrors;
   /** The longest a manifest request waits for its mirror's refresh (default 10 s). */
   gitMaxWaitMs?: number;
+  /**
+   * Whether a checkout's token can read a repository (checkout.ts). Every
+   * git request needs one that can; unset: the git warm cache serves nothing.
+   */
+  gitCheckout?: CheckoutVerifier;
   /** Action archive cache: public action tarballs for the runner. Unset: /actions/* answers 404. */
   actions?: ActionArchives;
   /** Release asset cache: public GitHub release downloads. Unset: /releases/* answers 404. */
   releases?: ReleaseAssets;
   /** ESLint result cache: small per-ref files for the VM's preload. Unset: /eslint/* answers 404. */
   eslint?: LintCache;
+  /** Upload queue, index sync, local LRU and S3 retention options, when the store has an S3 tier. */
+  replication?: ReplicatorOptions;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
 };
 
@@ -83,6 +99,14 @@ const KEY_MAX = 512;
 // Results calls are small Twirp JSON; artifact and log bytes go to signed
 // storage URLs, never through here.
 export const PASSTHROUGH_MAX = 16 * 1024 * 1024;
+/** Under run-job.sh's 2 s /healthz timeout, so a cold probe still answers in time. */
+const RESULTS_PROBE_MS = 1500;
+/**
+ * /healthz's body when healthy. run-job.sh takes the results URL here only on
+ * exactly this, so another service on the port (which may not pass artifact
+ * calls on) is never mistaken for this one.
+ */
+export const HEALTHY = 'platinum-runner-cache ok\n';
 /** A CacheService request is a key, up to ten restore keys and a version. */
 export const TWIRP_MAX = 64 * 1024;
 /**
@@ -168,6 +192,10 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
   const store = cfg.store instanceof Store ? cfg.store : new Store({ log, ...cfg.store });
   const metrics = new Metrics();
   const rate = new RateLimiter();
+  const repl = store.s3
+    ? new Replicator(store, store.s3, { log, metrics, ...cfg.replication, localMaxBytes: cfg.replication?.localMaxBytes ?? cfg.maxTotalBytes })
+    : null;
+  const remote = repl ? (t: Tenant, scope: string, version: string) => repl.syncIndex(t, scope, version) : undefined;
   const buffered = new BodyBudget(cfg.bufferedMaxBytes ?? BUFFERED_MAX);
   const o = {
     repoBudgetBytes: cfg.repoBudgetBytes ?? 25e9,
@@ -183,6 +211,29 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
   };
   const addressOf = cfg.clientAddress ?? ((req: Request, server: Server<unknown>) => server.requestIP(req)?.address ?? null);
   const tenantKey = (t: Tenant) => `${t.orgId}:${t.repoId}`;
+
+  // /healthz is what run-job.sh points a job's results URL here on, and that
+  // URL carries the job's artifacts and step summaries too: healthy means
+  // those reach GitHub through here, not only that the cache is up. Without
+  // an upstream, or with it unreachable, the job goes to GitHub directly.
+  let results: { ok: boolean; at: number; probe: Promise<boolean> | null } = { ok: false, at: 0, probe: null };
+  async function probeResults(): Promise<boolean> {
+    if (!o.upstream) return false;
+    try {
+      const r = await fetch(`${o.upstream}/`, { redirect: 'manual', signal: AbortSignal.timeout(RESULTS_PROBE_MS) });
+      await r.arrayBuffer().catch(() => {});
+      return r.status < 500;
+    } catch { return false; }
+  }
+  function resultsReachable(): Promise<boolean> | boolean {
+    if (results.at && Date.now() - results.at < (results.ok ? 30_000 : 5_000)) return results.ok;
+    results.probe ??= probeResults().then((ok) => {
+      if (ok !== results.ok) log(ok ? 'results service reachable' : 'results service unreachable: jobs on this host bypass the cache', { upstream: o.upstream || null });
+      results = { ok, at: Date.now(), probe: null };
+      return ok;
+    });
+    return results.probe;
+  }
 
   // Free space under the store, read at most once a second.
   let disk = { at: 0, low: false };
@@ -273,6 +324,8 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     metrics.inc('bytes_saved_total', out.entry.size ?? 0);
     await store.count(ctx.tenant, 'saves', 1);
     await store.count(ctx.tenant, 'bytes_saved', out.entry.size ?? 0);
+    // On its way to S3 at once; until it lands this host's disk is the only copy.
+    repl?.kick();
     // Never the entry just saved; the default branch's newest entries stay too.
     const def = ctx.binding.defaultBranch;
     await store.evict({ repoBudgetBytes: o.repoBudgetBytes, prShare: o.prShare, idleMs: o.idleMs, tenant: ctx.tenant,
@@ -285,10 +338,16 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     if (keys.length > 10 || !keys.every(validKey) || !r.version) return notOk('GetCacheEntryDownloadURL');
     if (!rate.hit(`g:${tenantKey(ctx.tenant)}`, o.getsPerMin)) { metrics.inc('rate_limited_total'); return notOk('GetCacheEntryDownloadURL'); }
     const plan = lookupPlan(readScopes(ctx.claims.ac), r.key, r.restoreKeys);
-    const e = await store.lookup(ctx.tenant, r.version, plan);
+    const e = await store.lookup(ctx.tenant, r.version, plan, undefined, remote);
     if (!e) { metrics.inc('miss_total'); await store.count(ctx.tenant, 'misses', 1); return notOk('GetCacheEntryDownloadURL'); }
     metrics.inc('hit_total');
     await store.count(ctx.tenant, 'hits', 1);
+    if (repl) {
+      // Not on this host's disk: start copying it from S3 now, so the
+      // download that follows reads a file that is already filling.
+      if (e.where === 's3') { metrics.inc('s3_hit_total'); repl.fill(e); } else repl.touch(e);
+      repl.touchRemote(e);
+    }
     const exp = Math.floor(Date.now() / 1000) + o.downloadUrlTtlS;
     return { ok: true, signedDownloadUrl: signBlobUrl(cfg.urlKey, baseUrl(req), 'd', e.blob_id, ctx.holder, exp), matchedKey: e.key };
   }
@@ -391,7 +450,12 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     const exp = Number(url.searchParams.get('exp')), sig = url.searchParams.get('sig') ?? '';
     if (!verifyBlobSig(cfg.urlKey, 'd', blobId, holder, exp, sig)) return azureError(404, 'BlobNotFound', 'not found');
     const e = await store.byBlobId(holder, blobId);
-    if (!e || !store.hasLocal(e)) return azureError(404, 'BlobNotFound', 'not found');
+    if (!e) return azureError(404, 'BlobNotFound', 'not found');
+    const local = store.hasLocal(e);
+    // Not here: only an entry already in S3 can be served (filled on the way).
+    if (!local && !(repl && e.s3_at != null)) return azureError(404, 'BlobNotFound', 'not found');
+    // Keep the local LRU off this copy until the body below has opened it.
+    if (local) repl?.touch(e);
     const file = Bun.file(store.blobPath(e));
     const size = e.size ?? file.size;
     const base = { 'accept-ranges': 'bytes', 'content-type': 'application/octet-stream', etag: `"${blobId}"`, 'x-ms-blob-type': 'BlockBlob', ...azureHeaders() };
@@ -401,38 +465,140 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     const { start, end } = range ?? { start: 0, end: size - 1 };
     const n = end - start + 1;
     metrics.inc('blob_bytes_out_total', n);
+    let body: Blob | ReadableStream<Uint8Array> = range ? file.slice(start, end + 1) : file;
+    if (!local) {
+      const fill = repl!.fill(e);
+      // Fail before the headers when S3 cannot produce the object at all (a
+      // miss for the toolkit), not halfway through the body.
+      await fill.waitFor(Math.min(size, start + 1));
+      if (fill.error) return azureError(404, 'BlobNotFound', 'not found');
+      body = fill.stream(start, end);
+    }
     await store.count(holder, 'bytes_restored', n);
     const headers: Record<string, string> = { 'content-length': String(n), ...base };
     if (range) headers['content-range'] = `bytes ${start}-${end}/${size}`;
-    return new Response(range ? file.slice(start, end + 1) : file, { status: range ? 206 : 200, headers });
+    return new Response(body, { status: range ? 206 : 200, headers });
   }
 
   // ─── the caches beside actions/cache ───────────────────────────────────────
   //
   // No runtime token: the VM asks before its job starts (git, actions) or
   // from tools that send no header (release mirrors, the ESLint preload). The
-  // binding at the caller's address is the whole authority, and nothing in a
-  // request names a repository: a VM only ever reads what belongs to the
-  // (org, repository) it is bound to, or public files.
+  // binding at the caller's address is the whole authority. The one request
+  // that names a repository (git's `repo`) is only a selector the binding
+  // must agree with: a VM only ever reads what belongs to the (org,
+  // repository) it is bound to, or public files.
 
   const plain = (status: number, msg: string, headers: Record<string, string> = {}) =>
     new Response(`${msg}\n`, { status, headers: { 'content-type': 'text/plain', ...headers } });
   const tenantOf = (b: VmBinding): Tenant => ({ orgId: b.orgId, repoId: b.repoId });
 
+  // Fresh binding lookups for the git warm cache, one in flight per address:
+  // however many requests a VM makes while it waits for its job, the
+  // control plane is asked at most once per round trip for it.
+  const freshInFlight = new Map<string, Promise<VmBinding | null>>();
+  function freshBinding(ip: string): Promise<VmBinding | null> {
+    let p = freshInFlight.get(ip);
+    if (!p) {
+      p = cfg.bindings.resolve(ip, { fresh: true }).catch(() => null).finally(() => freshInFlight.delete(ip));
+      freshInFlight.set(ip, p);
+    }
+    return p;
+  }
+
+  /**
+   * The VM's binding once GitHub has said which job its runner took and that
+   * job is of repository `repo`: fresh answers, for up to waitMs while the
+   * webhook naming the runner is on its way. Null otherwise (no job yet, a
+   * job of another repository, or another VM at the address by now).
+   */
+  async function jobBinding(req: Request, server: Server<unknown>, b: VmBinding, repo: number, waitMs: number): Promise<VmBinding | null> {
+    const ok = (x: VmBinding | null): boolean =>
+      !!x && x.jobId != null && x.repoId === repo && x.sandboxId === b.sandboxId && x.orgId === b.orgId;
+    if (ok(b)) return b;
+    // A job is final: one of another repository is no reason to ask the
+    // control plane again (the VM chooses `repo`, and could ask in a loop).
+    if (b.jobId != null) return null;
+    const ip = addressOf(req, server);
+    if (!ip) return null;
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const fresh = await freshBinding(normalizeIp(ip));
+      if (fresh && ok(fresh)) return fresh;
+      // A job is final (a runner takes one): another repository's stays so.
+      if (!fresh || fresh.sandboxId !== b.sandboxId || fresh.jobId != null || Date.now() >= deadline) return null;
+      await Bun.sleep(Math.min(250, Math.max(0, deadline - Date.now())));
+    }
+  }
+
+  // Checkout tokens GitHub said can read a repository, per (VM, job,
+  // repository, token), for CHECKOUT_GRANT_MS: a checkout's manifest and
+  // packs cost one question to GitHub. A job may try only a few tokens, so a
+  // VM cannot make this host ask GitHub on its behalf in a loop.
+  const CHECKOUT_GRANT_MS = 30 * 60_000, CHECKOUT_TRIES = 4;
+  const checkoutGrants = new Map<string, number>();
+  const checkoutTries = new Map<string, { n: number; at: number }>();
+  const sweep = <V>(m: Map<string, V>, old: (v: V) => boolean) => {
+    if (m.size < 10_000) return;
+    for (const [k, v] of m) if (old(v)) m.delete(k);
+    while (m.size >= 10_000) m.delete(m.keys().next().value!);
+  };
+
+  /** Null when the checkout's token (the request's CHECKOUT_HEADER) can read the binding's repository; else why not. */
+  async function checkoutRefused(req: Request, b: VmBinding): Promise<{ status: number; why: string } | null> {
+    if (!cfg.git || !cfg.gitCheckout) return { status: 403, why: 'this host cannot check a checkout token' };
+    const authz = req.headers.get(CHECKOUT_HEADER);
+    if (!authz || !CHECKOUT_AUTH.test(authz)) return { status: 403, why: "a mirror is only for a checkout, with the checkout's token" };
+    const now = Date.now();
+    const grant = createHash('sha256').update(`${b.orgId}\0${b.sandboxId}\0${b.jobId}\0${b.repoId}\0${authz}`).digest('hex');
+    if ((checkoutGrants.get(grant) ?? 0) > now) return null;
+    const job = `${b.sandboxId}\0${b.jobId}`;
+    const tries = checkoutTries.get(job) ?? { n: 0, at: now };
+    if (tries.n >= CHECKOUT_TRIES) return { status: 403, why: 'too many checkout tokens tried for this job' };
+    const src = await cfg.git.source(tenantOf(b));
+    if (!src) return { status: 404, why: 'not mirrored' };
+    checkoutTries.set(job, { n: tries.n + 1, at: tries.at });
+    sweep(checkoutTries, (v) => now - v.at > CHECKOUT_GRANT_MS);
+    if (!(await cfg.gitCheckout.canRead(src.fullName, authz))) {
+      return { status: 403, why: `the checkout token cannot read ${src.fullName}` };
+    }
+    checkoutGrants.set(grant, now + CHECKOUT_GRANT_MS);
+    sweep(checkoutGrants, (exp) => exp <= now);
+    return null;
+  }
+
+  // Which repository's mirror a VM may read, and when: only its job's
+  // repository (GitHub's webhook naming this runner, as the control plane
+  // recorded it), only during a checkout of it (run-job.git.sh asks from
+  // inside the checkout's fetch, forwarding its token), and only when GitHub
+  // says that token can read that repository (contents: read). A repository
+  // runner is no different: its mirror waits for its job's checkout too.
+  // The request's `repo` is only a selector that must agree; never the VM's
+  // word alone, and nothing before the job is known.
   async function git(req: Request, server: Server<unknown>, url: URL): Promise<Response> {
     if (!cfg.git || (req.method !== 'GET' && req.method !== 'HEAD')) return plain(404, 'not found');
     const b = await vmOf(req, server);
     if (typeof b === 'string') { metrics.inc('git_auth_denied_total'); return plain(403, b); }
+    let repo = b.repoId;
+    const asked = url.searchParams.get('repo');
+    if (asked !== null) {
+      repo = /^[1-9][0-9]{0,15}$/.test(asked) ? Number(asked) : NaN;
+      if (!Number.isSafeInteger(repo)) return plain(400, 'repo must be a GitHub repository id');
+    }
+    const bound = await jobBinding(req, server, b, repo, url.pathname === '/git/v1/manifest' ? o.bindingWaitMs : 0);
+    if (!bound) { metrics.inc('git_job_unbound_total'); return plain(404, 'no job of that repository on this vm'); }
+    const refused = await checkoutRefused(req, bound);
+    if (refused) { metrics.inc('git_checkout_refused_total'); return plain(refused.status, refused.why); }
     try {
       if (url.pathname === '/git/v1/manifest') {
         const wait = Math.min(Math.max(0, Number(url.searchParams.get('wait')) || 0) * 1000, cfg.gitMaxWaitMs ?? 10_000);
-        const m = await cfg.git.manifest(tenantOf(b), wait);
+        const m = await cfg.git.manifest(tenantOf(bound), wait);
         if (!m) { metrics.inc('git_manifest_miss_total'); return plain(404, 'no mirror yet'); }
         metrics.inc('git_manifest_total');
         return new Response(m, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
       }
       const pm = /^\/git\/v1\/pack\/([^/]+)$/.exec(url.pathname);
-      const f = pm ? cfg.git.packPath(tenantOf(b), pm[1]!) : null;
+      const f = pm ? cfg.git.packPath(tenantOf(bound), pm[1]!) : null;
       if (!f) return plain(404, 'no such pack');
       const file = Bun.file(f);
       if (req.method === 'GET') metrics.inc('git_pack_bytes_total', file.size);
@@ -621,6 +787,7 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
       return new Response(answer, { status: up.status, statusText: up.statusText, headers: out });
     } catch (e) {
       metrics.inc('passthrough_failed_total');
+      if (!results.probe) results = { ok: false, at: Date.now(), probe: null };
       log('passthrough failed', { path: url.pathname, err: String(e).slice(0, 200) });
       return new Response('upstream unreachable\n', { status: 502 });
     } finally {
@@ -644,14 +811,20 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     if (p.startsWith('/actions/v1/')) return actions(req, server, url);
     if (p.startsWith('/releases/v1/')) return releases(req, server, url);
     if (p.startsWith('/eslint/v1/')) return eslintCache(req, server, url);
-    if (p === '/healthz') return new Response('ok\n');
+    if (p === '/healthz') {
+      if (!o.upstream) return new Response('no results upstream: artifacts would not reach GitHub\n', { status: 503 });
+      return (await resultsReachable()) ? new Response(HEALTHY) : new Response('results service unreachable\n', { status: 503 });
+    }
     if (p === '/metrics') {
       // Operators only: the listener is on the bridge, and a guest has no use for it.
       const ip = addressOf(req, server);
       if (!ip || !/^(127\.|::1$)/.test(normalizeIp(ip))) return new Response('not found\n', { status: 404 });
       const st = Object.entries(store.stats).map(([k, v]) => `runner_cache_store_${k.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`)} ${v}`).join('\n');
       const gauges = cfg.git ? Object.entries(cfg.git.gauges()).map(([k, v]) => `\nrunner_cache_git_${k} ${v}`).join('') : '';
-      return new Response(`${metrics.text()}${st}${gauges}\n`, { headers: { 'content-type': 'text/plain; version=0.0.4' } });
+      // What this host would lose if it died now (entries not in S3 yet).
+      const q = repl?.pending();
+      const pend = q ? `\nrunner_cache_s3_pending_entries ${q.entries}\nrunner_cache_s3_pending_bytes ${q.bytes}\nrunner_cache_s3_pending_oldest_age_seconds ${q.oldestAt ? Math.round((Date.now() - q.oldestAt) / 1000) : 0}` : '';
+      return new Response(`${metrics.text()}${st}${gauges}${pend}\n`, { headers: { 'content-type': 'text/plain; version=0.0.4' } });
     }
     return passthrough(req, url);
   }
@@ -662,15 +835,22 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     try { cfg.eslint?.sweep(now); } catch (e) { log('eslint cache sweep failed', { err: String(e).slice(0, 200) }); }
     const reaped = await store.reapLeases(now);
     const staged = await store.gcStaging(now);
-    const evicted = await store.evict({ repoBudgetBytes: o.repoBudgetBytes, prShare: o.prShare, idleMs: o.idleMs, maxTotalBytes: o.maxTotalBytes, now });
+    // With S3 the host-wide cap is a local disk budget, applied to copies
+    // (the local LRU below), not entries.
+    const evicted = await store.evict({ repoBudgetBytes: o.repoBudgetBytes, prShare: o.prShare, idleMs: o.idleMs, maxTotalBytes: repl ? undefined : o.maxTotalBytes, now });
     metrics.inc('leases_reaped_total', reaped);
     metrics.inc('evicted_total', evicted);
-    return { reaped, staged, evicted };
+    if (!repl) return { reaped, staged, evicted };
+    const localEvicted = await repl.trimLocal();
+    return { reaped, staged, evicted, localEvicted };
   }
 
+  // Resume whatever this host had not uploaded when it last stopped.
+  repl?.start();
+
   return {
-    fetch: fetchHandler, housekeeping, store, metrics,
-    close: () => { cfg.actions?.save(); cfg.releases?.save(); store.close(); },
+    fetch: fetchHandler, housekeeping, store, metrics, replicator: repl,
+    close: () => { repl?.stop(); cfg.actions?.save(); cfg.releases?.save(); store.close(); },
   };
 }
 

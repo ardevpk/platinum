@@ -491,6 +491,24 @@ func (n *node) prepFile(fd *fileData, open bool) syscall.Errno {
 	return 0
 }
 
+// revalCheck: the close-to-open check of the OPEN retried after an ESTALE
+// (reval.go). rec, the retry's LOOKUP record, binds the name to ino; the
+// check itself is still a close-to-open getattr of ino, because that LOOKUP
+// is a plain read that another mount's lease does not fence: a close that
+// mount acknowledged under its lease, its batch not yet committed, is
+// missing from rec (a reader saw the file empty). If ino is gone by now
+// (replaced again), rec is what the handle opens (open-unlinked).
+func (c *Client) revalCheck(ino uint64, rec *wire2.Inode) (*wire2.Inode, syscall.Errno) {
+	in, errno := c.getattrAt(ino, true, true)
+	switch {
+	case errno == 0:
+		return in, 0
+	case errno == syscall.ENOENT || errno == syscall.ESTALE:
+		return rec, 0
+	}
+	return nil, errno
+}
+
 // testFuseOpenDelay: tests only: ns slept at the start of every FUSE OPEN
 // (widens the window between the kernel's LOOKUP and its OPEN).
 var testFuseOpenDelay atomic.Int64
@@ -511,7 +529,11 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	rec := c.revalOpen(ctx, n.ino) // the retry after an ESTALE: its LOOKUP's record (reval.go)
 	fd, errno := c.liveFD(n.ino, fd, func(fd *fileData) syscall.Errno {
 		if rec != nil {
-			fd.observe(rec)
+			in, errno := c.revalCheck(n.ino, rec)
+			if errno != 0 {
+				return errno
+			}
+			fd.observe(in)
 			return 0
 		}
 		return n.prepFile(fd, true)
@@ -539,7 +561,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			c.at.touch(n.ino, in.Mtime, in.Ctime)
 		}
 	}
-	ff := c.openFlags(c.parentOf(n.ino), h.write)
+	ff := c.openFlags(c.parentOf(n.ino), h.write) | appendOpenFlags(h)
 	if !dirty && n.pageVer.Load() == ver && ver != 0 {
 		ff |= fuse.FOPEN_KEEP_CACHE
 		c.stats.keepCache.Add(1)
@@ -593,7 +615,21 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	}
 	c.leasedEntry(n.ino, out)
 	n.traversal(out)
-	return ch, h, c.openFlags(n.ino, write), 0
+	return ch, h, c.openFlags(n.ino, write) | appendOpenFlags(h), 0
+}
+
+// appendOpenFlags: an O_APPEND handle that writes is opened direct I/O. A
+// buffered write is split by the kernel at the end of a page it does not
+// hold (the first page of a write that starts inside one), so one append
+// reached the client as two: another process's close on this mount could
+// publish the first part alone and another mount's append land between the
+// parts. Direct I/O hands the whole write(2) over as one request (up to
+// max_write), so an append is placed whole, as on a local file system.
+func appendOpenFlags(h *handle) uint32 {
+	if h.append && h.write {
+		return fuse.FOPEN_DIRECT_IO
+	}
+	return 0
 }
 
 func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
@@ -858,6 +894,15 @@ type handle struct {
 	write  bool
 	append bool
 	done   atomic.Bool
+	// locked: a lock was taken through this handle; lockLost: one of them
+	// was lost, and writes through it fail EIO until it is closed (locks.go)
+	locked   atomic.Bool
+	lockLost atomic.Bool
+}
+
+// writeLost: writes through h fail EIO (a lock taken through it was lost).
+func (h *handle) writeLost() bool {
+	return h.lockLost.Load() || (h.locked.Load() && h.n.c.handleLockLost(h))
 }
 
 var (
@@ -885,7 +930,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
 	h.fd.c.revalOther(ctx, "write", h.fd.ino)
 	defer track("write").done()
-	if h.fd.isLost() {
+	if h.fd.isLost() || h.writeLost() {
 		return 0, syscall.EIO
 	}
 	var n int
@@ -928,7 +973,7 @@ func (h *handle) Flush(ctx context.Context) syscall.Errno {
 func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	h.fd.c.revalOther(ctx, "fsync", h.fd.ino)
 	defer track("fsync_fh").done()
-	if h.fd.isLost() {
+	if h.fd.isLost() || h.writeLost() {
 		return syscall.EIO
 	}
 	if errno := h.fd.publish(); errno != 0 {
@@ -942,6 +987,9 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	defer track("release").done()
 	if h.done.Swap(true) {
 		return 0
+	}
+	if h.locked.Load() {
+		h.n.c.forgetHandleLocks(h)
 	}
 	fd := h.fd
 	if h.write {

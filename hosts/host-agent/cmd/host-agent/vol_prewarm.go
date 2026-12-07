@@ -27,6 +27,10 @@ import (
 // volume.prewarm. A capability of its own, not a vol_v step.
 const volPrewarmV = 1
 
+// volRedactV is the heartbeat's volRedactV: 1 once the host runs
+// volume.gateway.redact (volgw/redact.go). A capability of its own.
+const volRedactV = 1
+
 const volPrewarmTimeout = 5 * time.Minute
 
 func volCmdPrewarm(ctx context.Context, payload json.RawMessage) (any, error) {

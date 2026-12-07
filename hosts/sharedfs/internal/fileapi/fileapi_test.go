@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -313,6 +315,59 @@ func TestConditionalWrites(t *testing.T) {
 	}
 }
 
+// A conditional write checked the version, then renamed over the file in
+// a second step: writers from the same version could all pass the check
+// and all be acknowledged while one overwrote the others. The check is
+// now part of the rename's transaction. "*" (exists) on a missing file
+// fails instead of creating it.
+func TestConditionalWritesAreAtomic(t *testing.T) {
+	r := newRig(t)
+	if x := r.put("va", "/missing.txt", []byte("x"), url.Values{"if": {"*"}}); x.status != 412 {
+		t.Fatalf("if=* on a missing file: %d %s", x.status, x.body)
+	}
+	if got := r.do("GET", "va", "read", url.Values{"path": {"/missing.txt"}}, nil); got.status != 404 {
+		t.Fatalf("if=* created the file: %d", got.status)
+	}
+	x := r.put("va", "/f.txt", []byte("base"), nil)
+	if x.status != 201 {
+		t.Fatalf("create: %d %s", x.status, x.body)
+	}
+	if x := r.put("va", "/f.txt", []byte("star"), url.Values{"if": {"*"}}); x.status != 201 {
+		t.Fatalf("if=* on an existing file: %d %s", x.status, x.body)
+	}
+	fp := r.put("va", "/f.txt", []byte("base"), nil).json(t)["entry"].(map[string]any)["fp"].(string)
+	const n = 16
+	var wg sync.WaitGroup
+	won := make(chan string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf("writer %d", i)
+			x := r.put("va", "/f.txt", []byte(body), url.Values{"if": {fp}})
+			switch x.status {
+			case 201:
+				won <- body
+			case 412:
+			default:
+				t.Errorf("writer %d: %d %s", i, x.status, x.body)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(won)
+	var wins []string
+	for b := range won {
+		wins = append(wins, b)
+	}
+	if len(wins) != 1 {
+		t.Fatalf("%d writers from one version acknowledged (%v), want exactly 1", len(wins), wins)
+	}
+	if got := r.do("GET", "va", "read", url.Values{"path": {"/f.txt"}}, nil); string(got.body) != wins[0] {
+		t.Fatalf("the file holds %q, the acknowledged write was %q", got.body, wins[0])
+	}
+}
+
 // Reads at a stamp see the volume as it was then.
 func TestReadAtStamp(t *testing.T) {
 	r := newRig(t)
@@ -446,5 +501,33 @@ func TestChangesBetweenStamps(t *testing.T) {
 	}
 	if z := r.do("GET", "vc", "changes", url.Values{"from": {s2}, "to": {s2}}, nil).json(t); z["changed"] != float64(0) || z["deleted"] != float64(0) {
 		t.Fatalf("no changes: %v", z)
+	}
+}
+
+// An idle writer's data cache goes with it; what it wrote still reads.
+func TestReapDropsDataCache(t *testing.T) {
+	r := newRig(t)
+	body := randBytes(200 << 10)
+	if x := r.put("vreap", "/a.bin", body, nil); x.status != 200 && x.status != 201 {
+		t.Fatalf("put: %d %s", x.status, x.body)
+	}
+	dir := filepath.Join(r.api.cfg.Cache, "vreap", "data")
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("no data cache while the writer is open: %v", err)
+	}
+	r.api.reap(0)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("data cache still there after the writer closed: %v", err)
+	}
+	if olds, _ := filepath.Glob(dir + ".old.*"); len(olds) != 0 {
+		t.Fatalf("left behind: %v", olds)
+	}
+	x := r.do("GET", "vreap", "read", url.Values{"path": {"/a.bin"}}, nil)
+	if x.status != 200 || !bytes.Equal(x.body, body) {
+		t.Fatalf("read after the cache went: %d, %d bytes", x.status, len(x.body))
+	}
+	// A second write opens a new writer, which works as before.
+	if x := r.put("vreap", "/b.bin", body[:10], nil); x.status != 200 && x.status != 201 {
+		t.Fatalf("put after reap: %d %s", x.status, x.body)
 	}
 }

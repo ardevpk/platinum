@@ -43,7 +43,9 @@ package metad
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -52,6 +54,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,6 +142,9 @@ func pgEnvInt(n string, d int) int {
 // and here.
 var pgStats struct {
 	serFail, deadlock, unknown, compactions, polls, multiPart atomic.Int64
+	// the watch (watches below): keys read by polls, polls that read every
+	// bell, bell notifications sent with commits and received
+	watchKeys, watchFull, notifySent, notifyGot atomic.Int64
 }
 
 // PgStats is "pg" in /stats (a Postgres store only). lock_wait is the
@@ -148,7 +154,12 @@ var pgStats struct {
 func PgStats() map[string]any {
 	return map[string]any{"ser_fail": pgStats.serFail.Load(), "deadlock": pgStats.deadlock.Load(),
 		"unknown": pgStats.unknown.Load(), "compactions": pgStats.compactions.Load(), "polls": pgStats.polls.Load(),
-		"lock_wait": pgLockWait.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load()}
+		"watch_keys": pgStats.watchKeys.Load(), "watch_full": pgStats.watchFull.Load(),
+		"notify_sent": pgStats.notifySent.Load(), "notify_got": pgStats.notifyGot.Load(), "watch_live": pgWatchLive.Load(),
+		"lock_wait": pgLockWait.pcts(), "prerun": pgPreRun.pcts(), "prerun_stale_tags": pgStaleTagsOut(), "group_fns": pgsGroupSize.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
+		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load(),
+		"read_trips": pgTrips.read.Load(), "lock_trips": pgTrips.start.Load(), "commit_trips": pgTrips.commit.Load(),
+		"groups": pgTrips.groups.Load(), "group_fast": pgTrips.fast.Load(), "group_fast_miss": pgTrips.fastMiss.Load()}
 }
 
 const pgSchema = `
@@ -180,6 +191,7 @@ type pgKV struct {
 	w        *pgWatcher
 	compactQ chan string
 	dcount   sync.Map // delta key -> *atomic.Int64 (deltas written since last compaction)
+	combs    sync.Map // group mode: partition -> *pgsComb (kv_pgs.go)
 }
 
 // pgLockClass is the first key of every advisory lock this backend takes
@@ -200,12 +212,7 @@ func openPgKV(dsn string) (KV, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := cfg.ConnConfig.RuntimeParams["search_path"]; !ok {
-			cfg.ConnConfig.RuntimeParams["search_path"] = pgSchemaName
-		}
-		if cfg.ConnConfig.RuntimeParams["application_name"] == "" {
-			cfg.ConnConfig.RuntimeParams["application_name"] = "sharedfs-metad"
-		}
+		pgConnParams(cfg.ConnConfig)
 		cfg.MaxConns = int32(n)
 		cfg.MinConns = int32(n / 4)
 		return pgxpool.NewWithConfig(ctx, cfg)
@@ -233,10 +240,27 @@ func openPgKV(dsn string) (KV, error) {
 		return nil, err
 	}
 	go pgStatsLogger()
+	wcfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		pool.Close()
+		hi.Close()
+		return nil, err
+	}
+	pgConnParams(wcfg)
 	k := &pgKV{pool: pool, hi: hi, compactQ: make(chan string, 4096)}
-	k.w = newPgWatcher(k)
+	k.w = newPgWatcher(k, wcfg)
 	go k.compactor()
 	return k, nil
+}
+
+// pgConnParams: the session settings of every connection metad opens.
+func pgConnParams(c *pgx.ConnConfig) {
+	if _, ok := c.RuntimeParams["search_path"]; !ok {
+		c.RuntimeParams["search_path"] = pgSchemaName
+	}
+	if c.RuntimeParams["application_name"] == "" {
+		c.RuntimeParams["application_name"] = "sharedfs-metad"
+	}
 }
 
 // pgCheckSchema fails unless the migrated tables and sequences are there.
@@ -318,13 +342,15 @@ func PgCreateSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-func (k *pgKV) Close() { k.pool.Close(); k.hi.Close() }
+func (k *pgKV) Close() { k.w.close(); k.pool.Close(); k.hi.Close() }
 
 // ---------------- key classes ----------------
 
-var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true, "qa": true, "opdone": true} // qa: quota.go; opdone: TrimOps
+var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true, "qa": true, "opdone": true, "lkn": true} // qa: quota.go; opdone: TrimOps; lkn: locks.go
 
-type keyClass struct{ delta, head, log bool }
+// bell: a recall doorbell (lease.go rqbell), the key every client session's
+// recall watcher watches; a commit that writes one notifies the watchers.
+type keyClass struct{ delta, head, log, bell bool }
 
 var kcMu sync.RWMutex
 var kcByRaw = map[string]keyClass{}
@@ -342,7 +368,7 @@ func classOf(key []byte) keyClass {
 		return c
 	}
 	t := keyTag(key)
-	c = keyClass{delta: deltaTags[t], head: t == "head", log: len(t) > 4 && t[:4] == "log/"}
+	c = keyClass{delta: deltaTags[t], head: t == "head", log: len(t) > 4 && t[:4] == "log/", bell: t == "rqbell"}
 	kcMu.Lock()
 	kcByRaw[string(raw)] = c
 	kcMu.Unlock()
@@ -427,6 +453,12 @@ type pgRead struct {
 	kvs      []KVPair
 	err      error
 	logRange bool
+	// the store's answer before the read's own writes were applied (a
+	// group's pre-run is checked against it under the lock): g/x val,
+	// d the folded store value, r the rows
+	raw    []byte
+	rawKVs []KVPair
+	sign   bool // the reader only tests value > 0 (snapPositive): a pre-run is checked on that
 }
 
 type ovlAt struct {
@@ -435,29 +467,39 @@ type ovlAt struct {
 }
 
 type pgTx struct {
-	kv         *pgKV
-	conn       *pgxpool.Conn
-	ctx        context.Context
-	ro         bool
-	readIso    string
-	mu         sync.Mutex
-	began      bool
-	xmin       uint64
-	pend       []*pgRead
-	w          map[string]*ovl
-	cleared    [][2][]byte
-	vsk        []vsOp
-	vsv        []vsOp
-	usedVS     bool
-	wrote      bool
-	berr       error          // sticky error: the transaction is dead
-	locked     bool           // holds the session-level shared stamp lock (commit order)
-	prelock    []int          // partitions to lock at the snapshot (retry hint)
-	parts      []int          // partitions locked at the snapshot
-	heads      map[int]uint64 // their last stamps
-	needPart   int            // a head read of a partition not locked: retry with it
-	groupHead  int64          // pgs: set these partitions' head rows to groupHead at commit
-	groupParts []int
+	kv      *pgKV
+	conn    *pgxpool.Conn
+	ctx     context.Context
+	ro      bool
+	readIso string
+	mu      sync.Mutex
+	began   bool
+	xmin    uint64
+	pend    []*pgRead
+	w       map[string]*ovl
+	cleared [][2][]byte
+	prerun  bool // a group's pre-run: its reads go out before the lock
+	// fns running side by side on this transaction, and those of them
+	// waiting on a read (resolve)
+	active, waiting int
+	wc              *sync.Cond
+	vsk             []vsOp
+	vsv             []vsOp
+	usedVS          bool
+	wrote           bool
+	berr            error          // sticky error: the transaction is dead
+	locked          bool           // holds the session-level shared stamp lock (commit order)
+	prelock         []int          // partitions to lock at the snapshot (retry hint)
+	parts           []int          // partitions locked at the snapshot
+	heads           map[int]uint64 // their last stamps
+	needPart        int            // a head read of a partition not locked: retry with it
+	groupHead       int64          // pgs: set these partitions' head rows to groupHead at commit
+	groupParts      []int
+	// pgs: gstart opens the transaction in the first batch in place of
+	// BEGIN (a group's BEGIN, heads and stamp ride its pre-run's first
+	// reads); guard is sent at the head of the commit batch (the partition
+	// lock and the check that the heads did not move, kv_pgs.go)
+	gstart, guard func(b *pgx.Batch) func(br pgx.BatchResults) error
 }
 
 type pgFut struct {
@@ -672,17 +714,71 @@ func (t *pgTx) SetVersionstampedValue(key []byte, val []byte, off int) {
 	t.vsv = append(t.vsv, vsOp{append([]byte(nil), key...), append([]byte(nil), val...), off})
 }
 
+// pgWaveWait: the longest a group's fn waits for the others to reach a
+// read before its own reads go out alone.
+const pgWaveWait = 2 * time.Millisecond
+
 // resolve sends every pending read (one round trip) if r is not done yet.
+// While a group's fns run side by side (active > 1), a fn that needs a read
+// waits until every running fn is waiting on one (or pgWaveWait), so their
+// reads share the round trip: a group then costs about its longest chain of
+// dependent reads in round trips, not the sum of every fn's chain.
 func (t *pgTx) resolve(r *pgRead) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.active > 1 && !r.done {
+		end := time.Now().Add(pgWaveWait)
+		t.waiting++
+		for !r.done && t.waiting < t.active && time.Now().Before(end) {
+			tm := time.AfterFunc(time.Until(end), t.wake)
+			t.wc.Wait()
+			tm.Stop()
+		}
+		t.waiting--
+	}
 	if r.done {
 		return r.err
 	}
-	if err := t.flushLocked(nil); err != nil {
+	err := t.flushLocked(nil)
+	if t.wc != nil {
+		t.wc.Broadcast()
+	}
+	if err != nil {
 		return err
 	}
 	return r.err
+}
+
+func (t *pgTx) wake() {
+	t.mu.Lock()
+	t.wc.Broadcast()
+	t.mu.Unlock()
+}
+
+// runSide runs fns[i] for each i in idx side by side on t, their reads
+// batched (resolve), and waits for all of them.
+func (t *pgTx) runSide(idx []int, run func(i int)) {
+	t.mu.Lock()
+	if t.wc == nil {
+		t.wc = sync.NewCond(&t.mu)
+	}
+	t.active = len(idx)
+	t.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, i := range idx {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() {
+				t.mu.Lock()
+				t.active--
+				t.wc.Broadcast()
+				t.mu.Unlock()
+			}()
+			run(i)
+		}(i)
+	}
+	wg.Wait()
 }
 
 const sqlXmin = `SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint`
@@ -700,8 +796,11 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	b := &pgx.Batch{}
 	first := !t.began
+	var readStart func(br pgx.BatchResults) error
 	if first {
-		if pgGroup {
+		if t.gstart != nil {
+			readStart = t.gstart(b)
+		} else if pgGroup {
 			// heads are rows written by the groups: exact for the snapshot, no lock
 			b.Queue(t.readIso)
 			b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads`)
@@ -767,8 +866,8 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	for _, r := range pend {
 		switch r.kind {
-		case 'h':
-			// answered from xmin
+		case 'h', 'H':
+			// answered from xmin / the group's start
 		case 'g', 'x':
 			if !multi {
 				b.Queue(`SELECT v FROM kv WHERE k=$1`, r.key)
@@ -793,14 +892,21 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	if tail != nil {
 		readTail = tail(b)
 	}
-	if tail == nil {
+	if tail == nil && t.prerun {
+		pgTrips.pre.Add(1)
+	} else if tail == nil {
 		pgTrips.read.Add(1)
 	} else {
 		pgTrips.commit.Add(1)
 	}
 	br := t.conn.SendBatch(t.ctx, b)
 	err := func() error {
-		if first {
+		if first && readStart != nil {
+			if err := readStart(br); err != nil {
+				return err
+			}
+			t.began = true
+		} else if first {
 			if _, err := br.Exec(); err != nil {
 				return err
 			}
@@ -845,6 +951,7 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 			for _, r := range pend {
 				if r.kind == 'g' || r.kind == 'x' {
 					r.done, r.val = true, got[string(r.key)]
+					r.raw = r.val
 				}
 			}
 			pgTrips.multiGets.Add(int64(len(gets)))
@@ -868,6 +975,14 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	if err != nil {
 		pe := wrapPg(err, tail != nil)
+		if errors.Is(err, errHeadMoved) {
+			// the guard failed: the batch stopped there, nothing committed
+			pe = &pgErr{err: err, code: "head", retry: true}
+		} else if errors.Is(err, errLockTime) {
+			// lock_timeout at the head of the batch: nothing committed;
+			// a deadline, as a group out of its time (groupUpdate)
+			pe = &pgErr{err: err, code: "55P03", retry: true}
+		}
 		t.berr = pe
 		for _, r := range pend {
 			if !r.done {
@@ -882,6 +997,8 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 	r.done = true
 	switch r.kind {
+	case 'H':
+		return nil // a group's head: answered by its start (kv_pgs.go headFut)
 	case 'h':
 		if pgCommitOrder {
 			p := partOf(r.key)
@@ -902,7 +1019,7 @@ func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 			err = nil
 			v = nil
 		}
-		r.val = v
+		r.val, r.raw = v, v
 		return err
 	case 'd':
 		var v []byte
@@ -915,6 +1032,7 @@ func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 		for i := range ops {
 			all = append(all, pgDelta{ops[i], ds[i]})
 		}
+		r.raw = fold(v, all)
 		all = append(all, r.local...)
 		r.val = fold(v, all)
 		return nil
@@ -944,6 +1062,7 @@ func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 		c := tagOf(r.key)
 		c.rangeRows.Add(int64(len(out)))
 		c.rangeBytes.Add(nb)
+		r.rawKVs = append([]KVPair(nil), out...)
 		r.kvs = t.mergeRange(r, out)
 		return nil
 	}
@@ -1107,11 +1226,25 @@ func headsSQL(parts []int) string {
 
 // lock hold (stamp lock taken -> commit visible to us), lock wait (commit
 // batch sent -> lock taken), snapshot shared-lock round trip
-var pgLockHold, pgLockWait, pgSnapWait tring
+// pgPreRun: a group's pre-run (its fns before the lock); pgGroupFns: fns
+// per group, in µs units of the ring.
+var pgLockHold, pgLockWait, pgSnapWait, pgPreRun tring
 
 // pgTrips: round trips to Postgres (reads inside transactions, commit
 // batches, group starts) and functions run (pgs), for per-op counts
-var pgTrips struct{ read, commit, start, fns, reruns, deferred, multiGets atomic.Int64 }
+// pre: read round trips of group pre-runs (before the lock; the first one
+// also opens the group's transaction); start: lock round trips (a group
+// whose heads moved before its commit); preOK / preStale: pre-run fns
+// accepted as run / re-run under the lock. groups: group transactions of
+// volume partitions; fast: those committed in the commit batch that took
+// the lock; fastMiss: those whose heads had moved (the batch rolled back,
+// the group went on under the lock). Round trips per group: (pre + read +
+// start + commit) / groups.
+var pgTrips struct {
+	read, commit, start, fns, reruns, deferred, multiGets atomic.Int64
+	pre, preOK, preStale, preSame                         atomic.Int64
+	groups, fast, fastMiss                                atomic.Int64
+}
 
 func pgStatsLogger() {
 	var lastU, lastR, lastS int64
@@ -1120,9 +1253,14 @@ func pgStatsLogger() {
 		h, w, sw := pgLockHold.pcts(), pgLockWait.pcts(), pgSnapWait.pcts()
 		c := txStats.commit.pcts()
 		log.Printf("pgstat updates=%d retries=%d ser_fail=%d d_updates=%d d_retries=%d d_serfail=%d deadlock=%d unknown=%d multipart=%d "+
-			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d group_deferred=%d",
+			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d group_deferred=%d "+
+			"polls=%d watch_keys=%d watch_full=%d notify_sent=%d notify_got=%d watch_live=%d "+
+			"prerun_trips=%d prerun_ok=%d prerun_stale=%d prerun_same_head=%d read_trips=%d lock_trips=%d commit_trips=%d groups=%d group_fast=%d group_fast_miss=%d",
 			u, r, sf, u-lastU, r-lastR, sf-lastS, pgStats.deadlock.Load(), pgStats.unknown.Load(), pgStats.multiPart.Load(),
-			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load(), pgTrips.deferred.Load())
+			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load(), pgTrips.deferred.Load(),
+			pgStats.polls.Load(), pgStats.watchKeys.Load(), pgStats.watchFull.Load(), pgStats.notifySent.Load(), pgStats.notifyGot.Load(), pgWatchLive.Load(),
+			pgTrips.pre.Load(), pgTrips.preOK.Load(), pgTrips.preStale.Load(), pgTrips.preSame.Load(), pgTrips.read.Load(), pgTrips.start.Load(), pgTrips.commit.Load(),
+			pgTrips.groups.Load(), pgTrips.fast.Load(), pgTrips.fastMiss.Load())
 		lastU, lastR, lastS = u, r, sf
 	}
 }
@@ -1188,6 +1326,10 @@ func (t *pgTx) commit() (uint64, []string, error) {
 	var cparts []int
 	var lockedAtUs int64
 	tail := func(b *pgx.Batch) func(br pgx.BatchResults) error {
+		var readGuard func(br pgx.BatchResults) error
+		if t.guard != nil {
+			readGuard = t.guard(b)
+		}
 		n := 0
 		for _, c := range t.cleared {
 			b.Queue(`DELETE FROM kv WHERE k>=$1 AND k<$2`, c[0], c[1])
@@ -1241,6 +1383,12 @@ func (t *pgTx) commit() (uint64, []string, error) {
 		if len(dK) > 0 {
 			b.Queue(`INSERT INTO kvd(k,op,d) SELECT * FROM unnest($1::bytea[], $2::int2[], $3::int8[])`, dK, dOp, dD)
 			n++
+		}
+		if ns := watchNotes(t.w, t.cleared); len(ns) > 0 {
+			// delivered to the listeners once this commits (never if it does not)
+			b.Queue(`SELECT count(pg_notify('`+pgWatchChan+`', x)) FROM unnest($1::text[]) x`, ns)
+			n++
+			pgStats.notifySent.Add(int64(len(ns)))
 		}
 		stampSQL := sqlStamp
 		nPre := n
@@ -1317,6 +1465,11 @@ func (t *pgTx) commit() (uint64, []string, error) {
 		}
 		b.Queue(`COMMIT`)
 		return func(br pgx.BatchResults) error {
+			if readGuard != nil {
+				if err := readGuard(br); err != nil {
+					return err
+				}
+			}
 			for i := 0; i < nPre; i++ {
 				if _, err := br.Exec(); err != nil {
 					return err
@@ -1673,25 +1826,133 @@ func (k *pgKV) compactor() {
 }
 
 // ---------------- watches ----------------
+//
+// Most watched keys are recall doorbells (rqbell): one per client session,
+// watched for the session's whole life, written only when a recall is
+// posted. Reading every one of them on every poll (every SFS_PG_POLL and
+// after every local commit) made the poll's work sessions x commits. So a
+// commit that writes a doorbell also sends NOTIFY sfs_watch naming the key
+// (Postgres delivers it only if the transaction commits, after its writes
+// are visible), every metad LISTENs on a connection of its own, and a poll
+// reads only the doorbells it was told of. The other watched keys (a
+// recall's lease, a lock waiter's lock: a few at a time) and head are read
+// on every poll as before. The poll runs on a connection of its own too, so
+// it never queues with lease renewals for the priority pool.
+//
+// No change is missed:
+//   - a notification is kept whether or not its key is watched yet; a poll
+//     takes the ones received so far before it reads, so a commit after the
+//     read's snapshot is in the next poll's set;
+//   - a new watch is read once after it is registered (it may have missed
+//     the notification of a change made after its caller read cur);
+//   - the listener is live only once a heartbeat it NOTIFYs to itself every
+//     pgWatchBeat after its LISTEN came back, and a beat came back within
+//     3 x pgWatchBeat; a poll that does not know it live reads every
+//     doorbell (the old poll), and so does the first poll after it becomes
+//     live (the changes made while it was not);
+//   - every pgWatchFull a poll reads every doorbell anyway;
+//   - a transaction that clears a key range that may hold a doorbell
+//     notifies "*": every doorbell is read.
+
+const pgWatchChan = "sfs_watch"
+
+var (
+	pgWatchBeat = time.Second
+	pgWatchFull = time.Second
+)
+
+// pgWatchLive: 1 while this process's listener is live (stats).
+var pgWatchLive atomic.Int64
+
+// watchNotes: the notification payloads a commit sends: the hex of each
+// doorbell it writes, or "*" for a cleared range that may hold one.
+func watchNotes(w map[string]*ovl, cleared [][2][]byte) []string {
+	for _, c := range cleared {
+		if rangeMayHoldBells(c[0], c[1]) {
+			return []string{"*"}
+		}
+	}
+	var ns []string
+	for k := range w {
+		if classOf([]byte(k)).bell {
+			ns = append(ns, hex.EncodeToString([]byte(k)))
+		}
+	}
+	return ns
+}
+
+// rangeMayHoldBells: [b, e) may contain a doorbell key (prefix, vol,
+// "rqbell", ...). A range inside one volume is checked exactly; anything
+// else is assumed to.
+func rangeMayHoldBells(b, e []byte) bool {
+	n1 := tupEnd(b)
+	if n1 <= 0 {
+		return true
+	}
+	n2 := tupEnd(b[n1:])
+	if n2 <= 0 {
+		return true
+	}
+	p := b[:n1+n2]
+	if !bytes.HasPrefix(e, p) {
+		return true
+	}
+	lo := cat(p, pack("rqbell"))
+	hi := cat(lo, []byte{0xff})
+	return bytes.Compare(b, hi) < 0 && bytes.Compare(e, lo) > 0
+}
 
 type pgWatch struct {
-	key []byte
-	cur []byte
-	ch  chan struct{}
+	key  []byte
+	cur  []byte
+	ch   chan struct{}
+	bell bool
+	read bool // bell: read since it was registered
 }
 
 type pgWatcher struct {
 	k     *pgKV
+	cfg   *pgx.ConnConfig
+	token string // this watcher's heartbeat payload prefix
+	quit  chan struct{}
+	once  sync.Once
+	kickC chan struct{}
+
 	mu    sync.Mutex
 	ws    map[*pgWatch]struct{}
-	kickC chan struct{}
-	heads []int64 // commit order: last stamp per partition (poller goroutine only)
+	dirty map[string]bool // doorbells notified since the last poll took them
+	all   bool            // a "*" notification: the next poll reads every doorbell
+	upAt  int64           // unix ns the current listener's LISTEN returned (0: none)
+	beat  int64           // unix ns the last own heartbeat that came back was sent
+	lconn *pgx.Conn       // the listener's connection (closed to restart it)
+
+	// poller goroutine only
+	heads    []int64 // commit order: last stamp per partition
+	pconn    *pgx.Conn
+	wasLive  bool
+	lastFull time.Time
+	lastBeat time.Time
 }
 
-func newPgWatcher(k *pgKV) *pgWatcher {
-	w := &pgWatcher{k: k, ws: map[*pgWatch]struct{}{}, kickC: make(chan struct{}, 1)}
+func newPgWatcher(k *pgKV, cfg *pgx.ConnConfig) *pgWatcher {
+	var tb [8]byte
+	crand.Read(tb[:])
+	w := &pgWatcher{k: k, cfg: cfg, token: "hb:" + hex.EncodeToString(tb[:]) + ":", quit: make(chan struct{}),
+		ws: map[*pgWatch]struct{}{}, dirty: map[string]bool{}, kickC: make(chan struct{}, 1)}
 	go w.loop()
+	go w.listen()
 	return w
+}
+
+func (w *pgWatcher) close() {
+	w.once.Do(func() {
+		close(w.quit)
+		w.mu.Lock()
+		if w.lconn != nil {
+			w.lconn.PgConn().Conn().Close()
+		}
+		w.mu.Unlock()
+	})
 }
 
 func (w *pgWatcher) kick() {
@@ -1702,7 +1963,7 @@ func (w *pgWatcher) kick() {
 }
 
 func (k *pgKV) Watch(key, cur []byte) (<-chan struct{}, func()) {
-	x := &pgWatch{key: append([]byte(nil), key...), cur: append([]byte(nil), cur...), ch: make(chan struct{})}
+	x := &pgWatch{key: append([]byte(nil), key...), cur: append([]byte(nil), cur...), ch: make(chan struct{}), bell: classOf(key).bell}
 	k.w.mu.Lock()
 	k.w.ws[x] = struct{}{}
 	k.w.mu.Unlock()
@@ -1714,25 +1975,144 @@ func (k *pgKV) Watch(key, cur []byte) (<-chan struct{}, func()) {
 	}
 }
 
+// listen keeps a LISTEN connection and records what it is told.
+func (w *pgWatcher) listen() {
+	for {
+		select {
+		case <-w.quit:
+			return
+		default:
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		c, err := pgx.ConnectConfig(ctx, w.cfg)
+		if err == nil {
+			_, err = c.Exec(ctx, "LISTEN "+pgWatchChan)
+			if err != nil {
+				c.Close(context.Background())
+			}
+		}
+		cancel()
+		if err != nil {
+			log.Printf("pg watch: listener: %v", err)
+			select {
+			case <-w.quit:
+				return
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		w.mu.Lock()
+		select {
+		case <-w.quit:
+			w.mu.Unlock()
+			c.Close(context.Background())
+			return
+		default:
+		}
+		w.lconn, w.upAt = c, time.Now().UnixNano()
+		w.mu.Unlock()
+		w.kick() // its first beat goes out now
+		for {
+			n, err := c.WaitForNotification(context.Background())
+			if err != nil {
+				break
+			}
+			w.note(n.Payload)
+		}
+		w.mu.Lock()
+		w.lconn, w.upAt = nil, 0
+		w.mu.Unlock()
+		c.Close(context.Background())
+	}
+}
+
+// pgWatchDeaf (tests): the listener drops what it is told, as one whose
+// connection silently stopped delivering.
+var pgWatchDeaf atomic.Bool
+
+func (w *pgWatcher) note(p string) {
+	if pgWatchDeaf.Load() {
+		return
+	}
+	if strings.HasPrefix(p, "hb:") {
+		if strings.HasPrefix(p, w.token) {
+			if ns, err := strconv.ParseInt(p[len(w.token):], 10, 64); err == nil {
+				w.mu.Lock()
+				if ns > w.beat {
+					w.beat = ns
+				}
+				w.mu.Unlock()
+			}
+		}
+		return
+	}
+	pgStats.notifyGot.Add(1)
+	w.mu.Lock()
+	if p == "*" {
+		w.all = true
+	} else if b, err := hex.DecodeString(p); err == nil {
+		w.dirty[string(b)] = true
+	}
+	w.mu.Unlock()
+	w.kick()
+}
+
+// liveLocked: every commit since the listener's LISTEN is being delivered.
+func (w *pgWatcher) liveLocked(now time.Time) bool {
+	return w.upAt != 0 && w.beat >= w.upAt && now.UnixNano()-w.beat < int64(3*pgWatchBeat)
+}
+
 func (w *pgWatcher) loop() {
 	tk := time.NewTicker(pgPoll)
 	defer tk.Stop()
+	defer func() {
+		if w.pconn != nil {
+			w.pconn.Close(context.Background())
+		}
+	}()
 	for {
 		select {
 		case <-tk.C:
 		case <-w.kickC:
+		case <-w.quit:
+			return
+		}
+		now := time.Now()
+		if now.Sub(w.lastBeat) >= pgWatchBeat {
+			w.heartbeat(now)
 		}
 		w.mu.Lock()
+		live := w.liveLocked(now)
+		if !live {
+			if w.lconn != nil && w.upAt != 0 && now.UnixNano()-w.upAt > int64(3*pgWatchBeat) {
+				// up but its beats stopped coming back: restart it
+				w.lconn.PgConn().Conn().Close()
+			}
+			if w.wasLive {
+				log.Printf("pg watch: listener not live: every poll reads every doorbell until it is")
+			}
+		}
+		full := !live || !w.wasLive || w.all || now.Sub(w.lastFull) >= pgWatchFull
+		w.wasLive = live
+		if live {
+			pgWatchLive.Store(1)
+		} else {
+			pgWatchLive.Store(0)
+		}
+		dirty := w.dirty
+		w.dirty, w.all = map[string]bool{}, false
 		if len(w.ws) == 0 {
 			w.mu.Unlock()
 			continue
 		}
-		var ks [][]byte
-		var dks [][]byte
+		var ks, dks [][]byte
 		seen := map[string]bool{}
 		for x := range w.ws {
 			c := classOf(x.key)
 			if c.head || seen[string(x.key)] {
+				continue
+			}
+			if x.bell && !full && x.read && !dirty[string(x.key)] {
 				continue
 			}
 			seen[string(x.key)] = true
@@ -1745,8 +2125,20 @@ func (w *pgWatcher) loop() {
 		vals, head, err := w.poll(ks, dks)
 		pgStats.polls.Add(1)
 		if err != nil {
-			time.Sleep(10 * time.Millisecond)
+			w.mu.Lock()
+			w.all = true // the doorbells taken for this poll were not read
+			w.mu.Unlock()
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-w.quit:
+				return
+			}
 			continue
+		}
+		pgStats.watchKeys.Add(int64(len(ks)))
+		if full {
+			pgStats.watchFull.Add(1)
+			w.lastFull = now
 		}
 		w.mu.Lock()
 		for x := range w.ws {
@@ -1758,8 +2150,11 @@ func (w *pgWatcher) loop() {
 						v = encHead(uint64(w.heads[p]))
 					}
 				}
-			} else {
+			} else if seen[string(x.key)] {
 				v = vals[string(x.key)]
+				x.read = true
+			} else {
+				continue
 			}
 			if !bytes.Equal(v, x.cur) {
 				close(x.ch)
@@ -1770,14 +2165,54 @@ func (w *pgWatcher) loop() {
 	}
 }
 
-func (w *pgWatcher) poll(ks, dks [][]byte) (map[string][]byte, []byte, error) {
+// heartbeat: NOTIFY this watcher's own beat (it proves the listener live
+// when it comes back).
+func (w *pgWatcher) heartbeat(now time.Time) {
+	w.lastBeat = now
+	c, err := w.conn()
+	if err != nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := w.k.hi.Acquire(ctx)
+	if _, err := c.Exec(ctx, `SELECT pg_notify('`+pgWatchChan+`', $1)`, w.token+strconv.FormatInt(now.UnixNano(), 10)); err != nil {
+		w.drop()
+	}
+}
+
+func (w *pgWatcher) conn() (*pgx.Conn, error) {
+	if w.pconn != nil && !w.pconn.IsClosed() {
+		return w.pconn, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := pgx.ConnectConfig(ctx, w.cfg)
+	if err != nil {
+		return nil, err
+	}
+	w.pconn = c
+	return c, nil
+}
+
+func (w *pgWatcher) drop() {
+	if w.pconn != nil {
+		w.pconn.Close(context.Background())
+		w.pconn = nil
+	}
+}
+
+func (w *pgWatcher) poll(ks, dks [][]byte) (vals map[string][]byte, head []byte, err error) {
+	c, err := w.conn()
 	if err != nil {
 		return nil, nil, err
 	}
-	defer finish(c)
+	defer func() {
+		if err != nil {
+			w.drop()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	b := &pgx.Batch{}
 	if pgGroup {
 		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads`)
@@ -1790,7 +2225,11 @@ func (w *pgWatcher) poll(ks, dks [][]byte) (map[string][]byte, []byte, error) {
 	b.Queue(`SELECT k, v FROM kv WHERE k = ANY($1::bytea[])`, ks)
 	b.Queue(`SELECT k, op, d FROM kvd WHERE k = ANY($1::bytea[]) ORDER BY k, id`, dks)
 	br := c.SendBatch(ctx, b)
-	defer br.Close()
+	defer func() {
+		if cerr := br.Close(); err == nil && cerr != nil {
+			err = cerr
+		}
+	}()
 	var x int64
 	if pgCommitOrder {
 		var hs []int64
@@ -1801,7 +2240,7 @@ func (w *pgWatcher) poll(ks, dks [][]byte) (map[string][]byte, []byte, error) {
 	} else if err := br.QueryRow().Scan(&x); err != nil {
 		return nil, nil, err
 	}
-	vals := map[string][]byte{}
+	vals = map[string][]byte{}
 	rows, err := br.Query()
 	if err != nil {
 		return nil, nil, err
@@ -1815,6 +2254,9 @@ func (w *pgWatcher) poll(ks, dks [][]byte) (map[string][]byte, []byte, error) {
 		vals[string(k)] = v
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
 	rows, err = br.Query()
 	if err != nil {
 		return nil, nil, err
@@ -1831,6 +2273,9 @@ func (w *pgWatcher) poll(ks, dks [][]byte) (map[string][]byte, []byte, error) {
 		ds[string(k)] = append(ds[string(k)], pgDelta{op, d})
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
 	for k, d := range ds {
 		vals[k] = fold(vals[k], d)
 	}

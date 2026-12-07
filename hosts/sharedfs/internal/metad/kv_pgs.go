@@ -41,11 +41,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -71,6 +76,81 @@ var pgsGroupTimeout = 5 * time.Second
 // retries it as it does any store error.
 var errTxnTime = errors.New("transaction too large: ran out of time before its commit")
 
+// sqlHeadsUnmoved runs under the partition lock at the head of a fast
+// commit batch ($1 the parts, $2 their heads as the pre-run read them, $3
+// the stamp S0): the database's clock if the heads are those and below
+// S0, else it raises (a bad bigint), which stops the batch before any of
+// its writes, and its COMMIT, runs. The raising arm depends on the row,
+// so it is evaluated only when taken (a constant would be folded, and
+// raise, at plan time).
+const sqlHeadsUnmoved = `SELECT CASE WHEN x.h IS NOT DISTINCT FROM $2::int8[] AND x.m < $3::int8
+	THEN (extract(epoch from clock_timestamp())*1000000)::bigint
+	ELSE ('` + pgsHeadMovedTag + ` ' || coalesce(x.h::text, '-'))::bigint END
+	FROM (SELECT array_agg(s ORDER BY p) AS h, max(s) AS m FROM sfs_heads WHERE p = ANY($1::int4[])) x`
+
+const pgsHeadMovedTag = "sfs-head-moved"
+
+// errHeadMoved: a fast commit's check found a head moved; the batch
+// committed nothing (flushLocked maps it to a pgErr with code "head").
+var errHeadMoved = errors.New("a partition head moved since the pre-run")
+
+// errLockTime: a fast commit did not get its partition lock within the
+// group's time (lock_timeout); nothing committed.
+var errLockTime = errors.New("partition lock not granted in the group's time")
+
+// pgsLockTimeout: a fast commit's lock_timeout, the group's time left less
+// a margin for its writes and the answer (at least 1 ms: 0 is none).
+func pgsLockTimeout(ctx context.Context) string {
+	d := pgsGroupTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		d = time.Until(dl) - 300*time.Millisecond
+	}
+	return strconv.FormatInt(max(d.Milliseconds(), 1), 10)
+}
+
+// headsUnmovedErr maps the check's raise to errHeadMoved.
+func headsUnmovedErr(err error) error {
+	var ge *pgconn.PgError
+	if errors.As(err, &ge) && ge.Code == "22P02" && strings.Contains(ge.Message, pgsHeadMovedTag) {
+		return fmt.Errorf("%w: %s", errHeadMoved, ge.Message)
+	}
+	return err
+}
+
+// pgsRelock: after a fast commit whose check raised, roll the transaction
+// back and open another holding the locks of parts, with their heads and
+// the group's stamp (S0 if it is above every head, else a new one). One
+// round trip, in the simple protocol: the extended one prepares a batch's
+// new statements ahead of it, which the aborted transaction refuses. Its
+// values are integers (no quoting).
+func pgsRelock(ctx context.Context, c *pgxpool.Conn, parts []int, S0 int64) (hs []int64, S int64, err error) {
+	ps := make([]string, len(parts))
+	for i, p := range parts {
+		ps[i] = strconv.Itoa(p)
+	}
+	arr := "'{" + strings.Join(ps, ",") + "}'::int4[]"
+	q := `ROLLBACK; BEGIN ISOLATION LEVEL READ COMMITTED; ` +
+		`SELECT count(pg_advisory_xact_lock(` + pgLockClass + `, p)) FROM unnest(` + arr + `) p; ` +
+		`SELECT s FROM sfs_heads WHERE p = ANY(` + arr + `) ORDER BY p; ` +
+		fmt.Sprintf(`SELECT CASE WHEN max(s) < %d THEN %d ELSE nextval('sfs_stamp_g') END FROM sfs_heads WHERE p = ANY(%s)`, S0, S0, arr)
+	res, err := c.Conn().PgConn().Exec(ctx, q).ReadAll()
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(res) != 5 || len(res[4].Rows) != 1 || len(res[3].Rows) != len(parts) {
+		return nil, 0, fmt.Errorf("sfs relock: unexpected answer (%d results)", len(res))
+	}
+	for _, row := range res[3].Rows {
+		h, err := strconv.ParseInt(string(row[0]), 10, 64)
+		if err != nil {
+			return nil, 0, err
+		}
+		hs = append(hs, h)
+	}
+	S, err = strconv.ParseInt(string(res[4].Rows[0][0]), 10, 64)
+	return hs, S, err
+}
+
 type gItem struct {
 	fn       func(Tx) (any, error)
 	hi       bool
@@ -93,8 +173,6 @@ type pgsComb struct {
 	running bool
 	perFn   float64 // bytes written per accepted fn, moving average (loop only)
 }
-
-var pgsCombs sync.Map // part -> *pgsComb
 
 // probe: run fn until its first key access that names a volume.
 type probeTx struct{ part int }
@@ -161,7 +239,7 @@ func (k *pgKV) groupUpdate(fn func(Tx) (any, error), hi bool) (any, []byte, int,
 		it.err, it.res, it.stamp, it.panicV = nil, nil, nil, nil
 		it.attempts++
 		if len(it.parts) == 1 {
-			v, _ := pgsCombs.LoadOrStore(it.parts[0], &pgsComb{k: k, part: it.parts[0]})
+			v, _ := k.combs.LoadOrStore(it.parts[0], &pgsComb{k: k, part: it.parts[0]})
 			v.(*pgsComb).enqueue(it)
 		} else {
 			go k.runGroup(it.parts, []*gItem{it})
@@ -323,36 +401,68 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	}
 	defer finish(c)
 	base := &pgTx{kv: k, conn: c, ctx: ctx, w: map[string]*ovl{}, began: true, needPart: -1}
-	var S int64
+	// The fns run first WITHOUT the partition lock (the pre-run), each on
+	// the committed state, their reads sharing round trips; the first of
+	// those round trips also opens the transaction and reads the heads and
+	// the stamp S0 (gstart). A head that has not moved since then means no
+	// group committed to these partitions in between: every pre-run read
+	// is what it would read under the lock.
+	//
+	// Fast path: the group is assembled at once on the pre-run, with S0,
+	// and its commit batch opens with the lock and a check, under it, that
+	// the heads are the ones the pre-run saw (and below S0): lock, writes
+	// and COMMIT in one round trip. If a head moved, the check raises, the
+	// batch stops there and nothing of it commits: the transaction is
+	// rolled back and the group goes on under the lock, as below.
+	//
+	// Under the lock (a head moved): the lock is taken, with the heads and
+	// the stamp, in one round trip. Every store read the pre-run made is
+	// read again under the lock, in one round trip, and a fn whose reads
+	// all come back the same keeps its result (it is a function of what it
+	// read). A fn that read anything that changed, read head (fn 0: when it
+	// moved; others: when the stamp had to be taken again), or declared a
+	// conflict it did not read (when the head moved), runs again under the
+	// lock (those side by side), as does any fn that read what an earlier
+	// fn of the group wrote (one by one, after the fns before it).
+	//
+	// Commit order and stamps stay strict either way: the group commits
+	// with a stamp above every head of its parts, checked under the lock,
+	// and the lock is held to the commit.
+	var S, S0 int64
 	prev := map[int]int64{}
+	var h0 []int64
+	g := &pgsGroup{parts: parts, prev: prev}
 	if len(parts) > 0 {
-		b := &pgx.Batch{}
-		b.Queue(`BEGIN ISOLATION LEVEL READ COMMITTED`)
-		b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
-		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
-		b.Queue(`SELECT nextval('sfs_stamp_g')`)
-		pgTrips.start.Add(1)
-		br := c.SendBatch(ctx, b)
-		var hs []int64
-		_, err = br.Exec()
-		if err == nil {
-			_, err = br.Exec()
-		}
-		if err == nil {
-			err = br.QueryRow().Scan(&hs)
-		}
-		if err == nil {
-			err = br.QueryRow().Scan(&S)
-		}
-		if cerr := br.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			failAll(wrapPg(err, false))
-			return
-		}
-		for i, p := range parts {
-			prev[p] = hs[i]
+		pgTrips.groups.Add(1)
+		// S0: the stamp this group means to commit with, taken now so a
+		// pre-run fn that reads head sees (S0, its place - 1). It is kept
+		// only if, under the lock, it is above every head of the parts
+		// (no group with a later stamp committed first); otherwise a new
+		// one is taken there. Heads stay increasing in commit order.
+		base.began = false
+		base.gstart = func(b *pgx.Batch) func(br pgx.BatchResults) error {
+			b.Queue(`BEGIN ISOLATION LEVEL READ COMMITTED`)
+			b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
+			b.Queue(`SELECT nextval('sfs_stamp_g')`)
+			return func(br pgx.BatchResults) error {
+				if _, err := br.Exec(); err != nil {
+					return err
+				}
+				if err := br.QueryRow().Scan(&h0); err != nil {
+					return err
+				}
+				if err := br.QueryRow().Scan(&S0); err != nil {
+					return err
+				}
+				if len(h0) != len(parts) {
+					return fmt.Errorf("sfs_heads: %d rows for %d partitions", len(h0), len(parts))
+				}
+				for i, p := range parts {
+					prev[p] = h0[i]
+				}
+				g.S = S0
+				return nil
+			}
 		}
 	} else {
 		if _, err := c.Exec(ctx, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
@@ -360,105 +470,279 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 			return
 		}
 	}
-	tLock := time.Now()
-	pgLockWait.add(tLock.Sub(t0))
-	g := &pgsGroup{parts: parts, prev: prev, S: S}
-	// Every fn runs at once, each against the state before the group, so
-	// their reads share round trips (resolve flushes every fn's pending
-	// reads). Then, in group order, a fn whose reads did not touch a key an
-	// earlier accepted fn wrote has the result it would have had running
-	// after them, and is accepted as is; any other is run again, alone, on
-	// top of the accepted writes (the serial order the lock gives).
 	chs := make([]*pgsTx, len(items))
 	runs := make([]childRun, len(items))
-	if len(items) > 1 {
-		var wg sync.WaitGroup
-		for i, it := range items {
+	side := func(idx []int) {
+		base.runSide(idx, func(i int) {
 			chs[i] = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1, track: true}
-			wg.Add(1)
-			go func(i int, fn func(Tx) (any, error)) {
-				defer wg.Done()
-				pgTrips.fns.Add(1)
-				runs[i].res, runs[i].err, runs[i].pv = runChild(fn, chs[i])
-			}(i, it.fn)
+			pgTrips.fns.Add(1)
+			runs[i].res, runs[i].err, runs[i].pv = runChild(items[i].fn, chs[i])
+		})
+	}
+	if len(items) > 1 || len(parts) > 0 {
+		base.prerun = len(parts) > 0
+		all := make([]int, len(items))
+		for i := range all {
+			all[i] = i
 		}
-		wg.Wait()
+		side(all)
+		if base.berr == nil && !base.began {
+			// the pre-run read nothing from the store: open it now
+			base.mu.Lock()
+			base.flushLocked(nil)
+			base.mu.Unlock()
+		}
+		base.prerun = false
 		if base.berr != nil { // the store failed: the whole group re-runs
 			failAll(base.berr)
 			return
 		}
 	}
+	tPre := time.Now()
+	pgPreRun.add(tPre.Sub(t0))
+	valid := make([]bool, len(items))
+	for i := range valid {
+		valid[i] = true
+	}
+
+	// assemble merges the fns' writes into base, in order, with stamp S:
+	// a fn that read what an earlier one wrote runs again (on base), and
+	// fns past the byte budget go to rest. It runs twice when a fast
+	// commit finds a head moved; items the first run handed back (they
+	// need another partition) are left alone. false: the store failed
+	// (failAll done).
 	var wr groupWrites
 	var ok []*gItem
-	for i, it := range items {
-		if wrote >= pgsGroupBytes && len(items) > 1 {
-			rest, items = items[i:], items[:i] // failAll below must not touch them
-			pgTrips.deferred.Add(int64(len(rest)))
-			break
-		}
-		ch := chs[i]
-		res, ferr, pv := runs[i].res, runs[i].err, runs[i].pv
-		if ch == nil || wr.stale(ch) {
-			if ch != nil {
-				pgTrips.reruns.Add(1)
-			}
-			ch = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1}
-			pgTrips.fns.Add(1)
-			res, ferr, pv = runChild(it.fn, ch)
-			if base.berr != nil { // the store failed: the whole group re-runs
-				failAll(base.berr)
-				return
+	all := items
+	nOK, nDeferred := 0, 0
+	assemble := func() bool {
+		wr, ok, wrote, nOK, nDeferred = groupWrites{}, nil, 0, 0, 0
+		items, rest = all, nil
+		for i, it := range items {
+			select {
+			case <-dones[i]:
+			default:
+				it.res, it.err, it.stamp, it.panicV = nil, nil, nil, nil
 			}
 		}
-		switch {
-		case pv != nil:
-			it.panicV = pv
-			ok = append(ok, it)
-		case ch.needPart >= 0:
-			it.err = &pgErr{err: fmt.Errorf("touches partition %d", ch.needPart), code: "part", retry: true, probe: ch.needPart}
-			close(dones[i])
-		case ferr != nil:
-			// a failed or no-op answer may rest on writes of earlier fns of
-			// this group: it is given only once they are committed
-			it.res, it.err = res, ferr
-			ok = append(ok, it)
-		default:
-			var st []byte
-			if ch.usedVS {
-				st = make([]byte, stampLen)
-				binary.BigEndian.PutUint64(st, uint64(S))
-				binary.BigEndian.PutUint16(st[8:], uint16(i))
+		for i, it := range items {
+			select {
+			case <-dones[i]:
+				continue
+			default:
 			}
-			wrote += ch.mergeInto(base, st)
-			wr.add(ch, st)
-			it.res, it.stamp = res, st
-			ok = append(ok, it)
+			if wrote >= pgsGroupBytes && len(items) > 1 {
+				for j := i; j < len(items); j++ {
+					select {
+					case <-dones[j]: // handed back by the first run: not ours
+					default:
+						rest = append(rest, items[j])
+					}
+				}
+				items = items[:i] // failAll below must not touch the rest
+				nDeferred = len(rest)
+				break
+			}
+			ch := chs[i]
+			res, ferr, pv := runs[i].res, runs[i].err, runs[i].pv
+			if ch != nil && ch.needPart >= 0 {
+				// handed back below: it needs another partition's lock
+			} else if ch == nil || wr.stale(ch) {
+				if ch != nil {
+					pgTrips.reruns.Add(1)
+				}
+				ch = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1}
+				pgTrips.fns.Add(1)
+				res, ferr, pv = runChild(it.fn, ch)
+				if base.berr != nil { // the store failed: the whole group re-runs
+					failAll(base.berr)
+					return false
+				}
+			} else if len(parts) > 0 && valid[i] {
+				nOK++
+			}
+			switch {
+			case pv != nil:
+				it.panicV = pv
+				ok = append(ok, it)
+			case ch.needPart >= 0:
+				it.err = &pgErr{err: fmt.Errorf("touches partition %d", ch.needPart), code: "part", retry: true, probe: ch.needPart}
+				close(dones[i])
+			case ferr != nil:
+				// a failed or no-op answer may rest on writes of earlier fns of
+				// this group: it is given only once they are committed
+				it.res, it.err = res, ferr
+				ok = append(ok, it)
+			default:
+				var st []byte
+				if ch.usedVS {
+					st = make([]byte, stampLen)
+					binary.BigEndian.PutUint64(st, uint64(S))
+					binary.BigEndian.PutUint16(st[8:], uint16(i))
+				}
+				wrote += ch.mergeInto(base, st)
+				wr.add(ch, st)
+				it.res, it.stamp = res, st
+				ok = append(ok, it)
+			}
 		}
+		if len(parts) > 0 {
+			base.groupHead, base.groupParts = S, parts
+			base.wrote = true
+		}
+		return true
 	}
-	if len(parts) > 0 {
-		base.groupHead, base.groupParts = S, parts
-		base.wrote = true
-	}
-	_, deltaKeys, err := base.commit()
-	if err != nil {
+	failCommit := func(err error) {
 		for _, it := range ok {
 			it.res, it.stamp, it.panicV = nil, nil, nil
 		}
 		failAll(err) // FDB retries commit_unknown_result too; the op records make re-runs idempotent
+	}
+	committed := func(deltaKeys []string) {
+		pgTrips.preOK.Add(int64(nOK))
+		pgTrips.deferred.Add(int64(nDeferred))
+		txStats.commit.add(time.Since(t0))
+		txStats.observeCommit(time.Since(t0))
+		pgsGroupSize.add(time.Duration(len(items)) * time.Microsecond)
+		for _, it := range ok {
+			close(it.done)
+		}
+		k.noteDeltas(deltaKeys)
+		if base.wrote {
+			k.w.kick()
+		}
+	}
+
+	if len(parts) == 0 { // nothing to lock
+		if !assemble() {
+			return
+		}
+		_, deltaKeys, err := base.commit()
+		if err != nil {
+			failCommit(err)
+			return
+		}
+		committed(deltaKeys)
+		return rest, wrote, len(ok)
+	}
+
+	// the fast path: the heads did not move since the pre-run, checked in
+	// the commit batch under the lock
+	S = S0
+	if !assemble() {
 		return
 	}
-	d := time.Since(tLock)
-	pgLockHold.add(d)
-	txStats.commit.add(time.Since(t0))
-	txStats.observeCommit(time.Since(t0))
-	pgsGroupSize.add(time.Duration(len(items)) * time.Microsecond)
-	for _, it := range ok {
-		close(it.done)
+	var tq, tg int64
+	base.guard = func(b *pgx.Batch) func(br pgx.BatchResults) error {
+		// the lock is waited for inside the commit batch, where a client
+		// timeout leaves the outcome unknown: the database gives up first
+		// (lock_timeout, this transaction only), so a group that cannot
+		// get the lock in its time fails as one that ran out of it did
+		// before (nothing committed, its fns re-run alone)
+		b.Queue(`SELECT (extract(epoch from clock_timestamp())*1000000)::bigint, set_config('lock_timeout', $1, true)`, pgsLockTimeout(ctx))
+		b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
+		b.Queue(sqlHeadsUnmoved, parts, h0, S0)
+		return func(br pgx.BatchResults) error {
+			var lt string
+			if err := br.QueryRow().Scan(&tq, &lt); err != nil {
+				return err
+			}
+			if _, err := br.Exec(); err != nil {
+				var ge *pgconn.PgError
+				if errors.As(err, &ge) && ge.Code == "55P03" {
+					return fmt.Errorf("%w: %w (%s)", errLockTime, context.DeadlineExceeded, ge.Message)
+				}
+				return err
+			}
+			return headsUnmovedErr(br.QueryRow().Scan(&tg))
+		}
 	}
-	k.noteDeltas(deltaKeys)
-	if base.wrote {
-		k.w.kick()
+	tSend := time.Now()
+	_, deltaKeys, err := base.commit()
+	if err == nil {
+		pgTrips.fast.Add(1)
+		pgTrips.preSame.Add(1)
+		wait := time.Duration(tg-tq) * time.Microsecond // on the database's clock
+		pgLockWait.add(wait)
+		pgLockHold.add(time.Since(tSend) - wait)
+		committed(deltaKeys)
+		return rest, wrote, len(ok)
 	}
+	var pe *pgErr
+	if !asPgErr(err, &pe) || pe.code != "head" {
+		failCommit(err)
+		return
+	}
+
+	// a head moved: nothing of the batch committed (it stopped at the
+	// check). The transaction is rolled back and the group goes on under
+	// the lock, the pre-run's reads checked again there.
+	pgTrips.fastMiss.Add(1)
+	base.mu.Lock()
+	base.w, base.cleared, base.vsk, base.vsv = map[string]*ovl{}, nil, nil, nil
+	base.berr, base.guard, base.groupParts, base.wrote = nil, nil, nil, false
+	base.mu.Unlock()
+	pgTrips.start.Add(1)
+	tLockSend := time.Now()
+	hs, S, err := pgsRelock(ctx, c, parts, S0)
+	if err != nil {
+		failAll(wrapPg(err, false))
+		return
+	}
+	tGrant := time.Now()
+	pgLockWait.add(tGrant.Sub(tLockSend))
+	same := slices.Equal(hs, h0)
+	for i, p := range parts {
+		prev[p] = hs[i]
+	}
+	g.S = S
+	for i, ch := range chs {
+		if ch != nil && (ch.readHead && (i > 0 && S != S0 || i == 0 && !same) || ch.declared && !same) {
+			valid[i] = false
+			if ch.readHead {
+				pgStaleCount("(head)")
+			} else {
+				pgStaleCount("(declared)")
+			}
+		}
+	}
+	if !same {
+		if err := base.revalidate(chs, valid); err != nil {
+			failAll(err)
+			return
+		}
+	}
+	// the fns the pre-run cannot vouch for run again, side by side, on the
+	// state under the lock (not those handed back already)
+	var again []int
+	for i, ch := range chs {
+		select {
+		case <-dones[i]:
+			continue
+		default:
+		}
+		if !valid[i] && ch != nil && ch.needPart < 0 {
+			again = append(again, i)
+		}
+	}
+	if len(again) > 0 {
+		pgTrips.preStale.Add(int64(len(again)))
+		side(again)
+		if base.berr != nil {
+			failAll(base.berr)
+			return
+		}
+	}
+	if !assemble() {
+		return
+	}
+	_, deltaKeys, err = base.commit()
+	if err != nil {
+		failCommit(err)
+		return
+	}
+	pgLockHold.add(time.Since(tGrant))
+	committed(deltaKeys)
 	return rest, wrote, len(ok)
 }
 
@@ -524,6 +808,92 @@ func (g *pgsGroup) head(p, idx int) []byte {
 	return b
 }
 
+// headFut: a head read before the group's transaction is open.
+type headFut struct {
+	c *pgsTx
+	p int
+	r *pgRead
+}
+
+func (f headFut) Get() ([]byte, error) {
+	if err := f.c.base.resolve(f.r); err != nil {
+		return nil, err
+	}
+	return f.c.g.head(f.p, f.c.idx), nil
+}
+
+// revalidate reads again, in one round trip under the lock, every store
+// read the pre-run fns made, and clears valid[i] for a fn whose read came
+// back different (or never came back).
+func (t *pgTx) revalidate(chs []*pgsTx, valid []bool) error {
+	type pair struct {
+		i       int
+		was, is *pgRead
+	}
+	var ps []pair
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, ch := range chs {
+		if ch == nil || !valid[i] {
+			continue
+		}
+		for _, r := range ch.sreads {
+			if !r.done || r.err != nil || r.kind == 'c' || r.kind == 'h' {
+				valid[i] = false
+				break
+			}
+			x := &pgRead{kind: r.kind, key: r.key, end: r.end, limit: r.limit, rev: r.rev, local: r.local, ov: r.ov, cl: r.cl, logRange: r.logRange}
+			ps = append(ps, pair{i, r, x})
+			t.pend = append(t.pend, x)
+		}
+	}
+	if len(t.pend) == 0 {
+		return nil
+	}
+	if err := t.flushLocked(nil); err != nil {
+		return err
+	}
+	for _, p := range ps {
+		if !valid[p.i] {
+			continue
+		}
+		var same bool
+		switch {
+		case p.was.sign:
+			same = (leInt(p.was.val) > 0) == (leInt(p.is.val) > 0)
+		case p.was.kind == 'r':
+			same = len(p.was.rawKVs) == len(p.is.rawKVs)
+			for j := 0; same && j < len(p.was.rawKVs); j++ {
+				same = bytes.Equal(p.was.rawKVs[j].Key, p.is.rawKVs[j].Key) && bytes.Equal(p.was.rawKVs[j].Value, p.is.rawKVs[j].Value)
+			}
+		default:
+			same = bytes.Equal(p.was.raw, p.is.raw)
+		}
+		if !same {
+			valid[p.i] = false
+			pgStaleTag(p.was.key)
+		}
+	}
+	return nil
+}
+
+// pgStaleTags: the key kinds whose re-read under the lock differed from the
+// pre-run's (stats: what makes pre-runs fail).
+var pgStaleTags sync.Map // tag -> *atomic.Int64
+
+func pgStaleTag(key []byte) { pgStaleCount(keyTag(key)) }
+
+func pgStaleCount(t string) {
+	v, _ := pgStaleTags.LoadOrStore(t, new(atomic.Int64))
+	v.(*atomic.Int64).Add(1)
+}
+
+func pgStaleTagsOut() map[string]int64 {
+	out := map[string]int64{}
+	pgStaleTags.Range(func(k, v any) bool { out[k.(string)] = v.(*atomic.Int64).Load(); return true })
+	return out
+}
+
 // ---------------- the per-fn write layer ----------------
 
 type gop struct {
@@ -551,6 +921,12 @@ type pgsTx struct {
 	track bool
 	rk    [][]byte    // keys read
 	rr    [][2][]byte // ranges read
+
+	// pre-run (before the lock): the store reads it made, whether it read
+	// head, whether it declared a conflict it did not read
+	sreads   []*pgRead
+	readHead bool
+	declared bool
 }
 
 type childRun struct {
@@ -679,7 +1055,21 @@ func (c *pgsTx) get(key []byte) Future {
 	c.guard(key)
 	cls := classOf(key)
 	if cls.head {
-		return doneFut{c.g.head(partOf(key), c.idx)}
+		c.mu.Lock()
+		c.readHead = true
+		c.mu.Unlock()
+		p, b := partOf(key), c.base
+		b.mu.Lock()
+		if !b.began {
+			// the heads and the stamp come with the group's first round
+			// trip (runGroup gstart)
+			r := &pgRead{kind: 'H', key: append([]byte(nil), key...)}
+			b.pend = append(b.pend, r)
+			b.mu.Unlock()
+			return headFut{c, p, r}
+		}
+		b.mu.Unlock()
+		return doneFut{c.g.head(p, c.idx)}
 	}
 	c.mu.Lock()
 	own := c.w[string(key)]
@@ -706,10 +1096,42 @@ func (c *pgsTx) get(key []byte) Future {
 			r.local = append([]pgDelta(nil), o.deltas...)
 		}
 	}
+	c.mu.Lock()
+	c.sreads = append(c.sreads, r)
+	c.mu.Unlock()
 	c.base.mu.Lock()
 	c.base.pend = append(c.base.pend, r)
 	c.base.mu.Unlock()
 	return pgFut{c.base, r}
+}
+
+// positive reads a counter whose reader only tests > 0 (1 or 0): a
+// pre-run is checked against that, not the count, so another group's grant
+// or release does not send it back under the lock.
+func (c *pgsTx) positive(key []byte) int64 {
+	f := c.get(key)
+	if pf, ok := f.(pgFut); ok {
+		c.base.mu.Lock()
+		pf.r.sign = true
+		c.base.mu.Unlock()
+	}
+	if leInt(must(f)) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// snapPositive: SnapGet of a counter whose caller only tests > 0; the count
+// itself on every store but Postgres groups (pgsTx.positive).
+func snapPositive(tx Tx, key []byte) int64 {
+	in := tx
+	if c, ok := tx.(*cacheTx); ok {
+		in = c.Tx
+	}
+	if p, ok := in.(*pgsTx); ok {
+		return p.positive(key)
+	}
+	return leInt(must(tx.SnapGet(key)))
 }
 
 func (c *pgsTx) Get(k []byte) Future     { return c.get(k) }
@@ -748,6 +1170,7 @@ func (c *pgsTx) rangeRead(b, e []byte, limit int, rev bool) RangeFuture {
 	}
 	base.pend = append(base.pend, r)
 	base.mu.Unlock()
+	c.sreads = append(c.sreads, r)
 	c.mu.Unlock()
 	pgRangeTag(b)
 	return pgRangeFut{base, r}
@@ -759,8 +1182,63 @@ func (c *pgsTx) SnapGetRange(b, e []byte, l int) RangeFuture { return c.rangeRea
 
 // conflicts: the volume lock serializes groups; inside a group they are
 // checked like reads
-func (c *pgsTx) AddReadConflictKey(k []byte)      { c.guard(k); c.read(k) }
-func (c *pgsTx) AddReadConflictRange(b, e []byte) { c.guard(b); c.readRange(b, e) }
+func (c *pgsTx) AddReadConflictKey(k []byte) {
+	c.guard(k)
+	c.read(k)
+	if !c.readFromStore(k, cat(k, []byte{0x00})) {
+		c.declare()
+	}
+}
+
+func (c *pgsTx) AddReadConflictRange(b, e []byte) {
+	c.guard(b)
+	c.readRange(b, e)
+	if !c.readFromStore(b, e) {
+		c.declare()
+	}
+}
+
+// readFromStore: every key of [b, e) is answered by a store read this fn
+// made (a point read of b, or a range read whose answer covers it), which
+// a pre-run re-reads under the lock; then a conflict declared on it needs
+// nothing more. Otherwise the declared conflict holds the fn's result only
+// while the head does not move.
+func (c *pgsTx) readFromStore(b, e []byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.base.mu.Lock()
+	defer c.base.mu.Unlock()
+	point := bytes.Equal(e, cat(b, []byte{0x00}))
+	for _, r := range c.sreads {
+		if !r.done || r.err != nil {
+			continue
+		}
+		switch r.kind {
+		case 'g', 'd':
+			if point && bytes.Equal(r.key, b) {
+				return true
+			}
+		case 'r':
+			if bytes.Compare(r.key, b) > 0 || bytes.Compare(e, r.end) > 0 {
+				continue
+			}
+			// a range cut by its limit answers only up to its last row
+			if r.limit > 0 && len(r.rawKVs) >= r.limit {
+				if r.rev || len(r.rawKVs) == 0 || bytes.Compare(e, cat(r.rawKVs[len(r.rawKVs)-1].Key, []byte{0x00})) > 0 {
+					continue
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (c *pgsTx) declare() {
+	c.mu.Lock()
+	c.declared = true
+	c.mu.Unlock()
+}
 
 func (c *pgsTx) Set(k, v []byte) {
 	c.guard(k)

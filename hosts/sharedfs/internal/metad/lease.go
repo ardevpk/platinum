@@ -129,7 +129,7 @@ func (c *txc) leasesExist() bool {
 		return true
 	}
 	if !c.nlRead {
-		c.nl = leInt(must(c.tx.SnapGet(c.k.nleases())))
+		c.nl = snapPositive(c.tx, c.k.nleases()) // only > 0 is used
 		if c.nl <= 0 && !c.ro {
 			c.tx.AddReadConflictKey(c.k.nleases())
 		}
@@ -461,6 +461,21 @@ func (v *Volume) coolDur() time.Duration {
 	return 30 * time.Second
 }
 
+// The cooldown row: until (LE unix ns), then the client id whose op made
+// the recall. That client is not refused: it is the one working in the dir
+// now (rm -rf of a tree another mount wrote and still leases), and its ops
+// batch only under a lease. The old holder stays out (client side: hot), so
+// two busy writers settle in shared mode after one hand-over, not a
+// ping-pong. A row of only the time (older metad) refuses everyone.
+func encCool(until int64, by string) []byte { return append(leBytes(until), by...) }
+
+func decCool(v []byte) (int64, string) {
+	if len(v) <= 8 {
+		return leInt(v), "\x00" // no client id is "\x00"
+	}
+	return leInt(v), string(v[8:])
+}
+
 func ebusy(f string, a ...any) error { return fail(wire2.EBUSY, f, a...) }
 
 // DoL executes any request, including the lease ops. A panic fails only
@@ -524,7 +539,7 @@ func (v *Volume) doL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 			if h := testRenewHold.Load(); h != nil {
 				(*h)()
 			}
-			out, attempts = v.renew(cid, ep, r.Done)
+			out, attempts = v.renew(cid, ep, r.Done, r.LockReport)
 		case wire2.OUnlease:
 			out, attempts = v.unlease(cid, ep, r.Ino, r.Gen)
 		case wire2.OBatch:
@@ -590,7 +605,7 @@ func (v *Volume) grantOpt(cid, ep string, dir uint64, ignoreCool bool) (*wire2.R
 		if _, err := c.dirInode(inF, dir); err != nil {
 			return nil, err
 		}
-		if until := leInt(must(coolF)); until > c.now && !ignoreCool {
+		if until, by := decCool(must(coolF)); until > c.now && !ignoreCool && by != cid {
 			return nil, ebusy("dir %d cooling for %v after a recall", dir, time.Duration(until-c.now).Round(time.Millisecond))
 		}
 		var anc []uint64
@@ -690,8 +705,14 @@ func (v *Volume) unlease(cid, ep string, dir, gen uint64) (*wire2.RespL, int) {
 // re-grant must abort it) and moves each expiry with an atomic max, so it
 // conflicts with nothing a data batch or another renew writes. Lock
 // renewal, which reads hot lock rows, runs in its own transaction after.
-func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
+// With report (ReqL.LockReport) the answer names the lock lease that
+// transaction extended (RespL.LockRep, LockGen; 0 once it lapsed) and
+// whether the client holds any entry (LockNone), so the client learns
+// which of its locks expired while it could not renew them.
+func (v *Volume) renew(cid, ep string, done uint64, report bool) (*wire2.RespL, int) {
 	t0 := time.Now()
+	renewEnd := v.srv.live.renewBegin(t0) // the lease renewal only, not the lock renewal below
+	defer renewEnd()                      // (idempotent) a panic must not leave it open
 	var tStart, tRead time.Time
 	r, _, n, err := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		tStart = time.Now()
@@ -702,9 +723,11 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 		out := &wire2.RespL{Leases: []wire2.LeaseInfo{}}
 		rows := mustRange(tx.SnapGetRange(b, e, 0))
 		fs := make([]leaseFut, len(rows))
+		rqts := make([]Future, len(rows)) // read with the rows: one round trip for all, not one per lease
 		for i, kv := range rows {
 			if dir, _, err := decodeInt(kv.Key[len(pre):]); err == nil {
 				fs[i] = leaseGet(tx, v.k, dir, true)
+				rqts[i] = v.recallTimeFut(tx, dir)
 			}
 		}
 		for i, kv := range rows {
@@ -727,7 +750,7 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 				out.Leases = append(out.Leases, wire2.LeaseInfo{Ino: dir, Gen: g, Lost: true})
 				continue
 			}
-			if v.recallOverdue(tx, dir, l.Gen, now) {
+			if v.recallOverdueAt(rqts[i], l.Gen, now) {
 				// recalled more than a TTL ago and still not released: not
 				// renewed, so the requester's wait ends at the expiry
 				out.Leases = append(out.Leases, wire2.LeaseInfo{Ino: dir, Gen: l.Gen, Expires: l.Exp})
@@ -741,6 +764,7 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 		}
 		return out, nil
 	})
+	renewEnd()
 	v.srv.live.renewDone(time.Since(t0), err)
 	if d := time.Since(t0); d > renewBound/2 {
 		log.Printf("metad slow renew %v attempts=%d grv=%v read=%v commit=%v", d.Round(time.Millisecond), n,
@@ -755,15 +779,33 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 			moved = true
 		}
 	}
+	out := resultL(r, err)
 	if !moved && !v.holdsLocks(cid, ep) {
 		// nothing to extend or store: no second write transaction (on
 		// Postgres each is a commit under the volume's lock, twice per
 		// renew of every mount)
-		return resultL(r, err), n
+		if report && out.Errno == 0 {
+			// no entries: none to renew; the lease they rode on, if live,
+			// says which of the client's were released, not lost
+			if gen, gerr := v.lockLeaseGen(cid, ep); gerr == nil {
+				out.LockRep, out.LockNone, out.LockGen, out.LockTTL = true, true, gen, int64(v.ttl())
+			}
+		}
+		return out, n
 	}
+	var gen int64
+	var none bool
 	_, _, _, lerr := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
-		v.renewLocks(tx, cid, ep, now, now+int64(v.ttl()))
+		var noneF RangeFuture
+		if report { // (a snapshot read: no conflict with the client's locks)
+			b, e := prefixRange(v.k.lkbyPrefix(cid, ep))
+			noneF = tx.SnapGetRange(b, e, 1)
+		}
+		gen = v.renewLocks(tx, cid, ep, now, now+int64(v.ttl())).gen
+		if report {
+			none = len(mustRange(noneF)) == 0
+		}
 		if moved {
 			tx.Max(v.k.opDone(cid, ep), int64(done))
 		}
@@ -772,7 +814,10 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 	if moved && lerr == nil {
 		v.opDone.Store(sk, done)
 	}
-	return resultL(r, err), n
+	if report && lerr == nil && out.Errno == 0 {
+		out.LockRep, out.LockNone, out.LockGen, out.LockTTL = true, none, gen, int64(v.ttl())
+	}
+	return out, n
 }
 
 const batchPartMax = 90 << 10
@@ -808,9 +853,35 @@ func (v *Volume) batch(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	for i := range r.Ops {
 		bytes += len(r.Ops[i].Data) + 200 + len(r.Ops[i].Name) + len(r.Ops[i].Name2)
 	}
-	g := &gbatch{cid: cid, ep: ep, r: r, opKey: v.k.op(cid, ep, r.ID), bytes: bytes, done: make(chan struct{})}
-	v.submitBatch(g)
-	return g.res, g.attempts
+	var cs *ChunkStore
+	if len(r.Needs) > 0 {
+		var err error
+		if cs, err = v.chunks(); err != nil {
+			return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EIO, Detail: err.Error()}}, 0
+		}
+		cs.needWaits.Add(1)
+		if !needsWaitTxn(v.srv.kv) && !cs.needsStored(r.Needs, needsWait) {
+			return needsFailed(), 0
+		}
+	}
+	attempts := 0
+	for try := 0; ; try++ {
+		g := &gbatch{cid: cid, ep: ep, r: r, opKey: v.k.op(cid, ep, r.ID), bytes: bytes, done: make(chan struct{}), cs: cs}
+		if !needsWaitTxn(v.srv.kv) {
+			g.cs = nil // stored already (above)
+		}
+		v.submitBatch(g)
+		attempts += g.attempts
+		if g.res != needsResp {
+			return g.res, attempts
+		}
+		// its chunks were not there when its transaction was ready to
+		// commit: wait outside any transaction, then run it again
+		cs.needSlow.Add(1)
+		if try > 0 || !cs.needsStored(r.Needs, needsWait) {
+			return needsFailed(), attempts
+		}
+	}
 }
 
 // prefetch reads every key the batch's ops will read, in a few rounds, and
@@ -1110,7 +1181,7 @@ func (v *Volume) recallAndWait(le *leasedErr, by string) {
 			tx.Set(k.rqt(le.dir), encRecallTime(le.l.Gen, time.Now().UnixNano())) // the first recall of this grant
 		}
 		tx.Add(k.rqbell(le.l.Cid, le.l.Ep), 1)
-		tx.Set(k.cool(le.dir), leBytes(time.Now().Add(v.coolDur()).UnixNano()))
+		tx.Set(k.cool(le.dir), encCool(time.Now().Add(v.coolDur()).UnixNano(), by))
 		return nil, nil
 	})
 	if gone == true {
@@ -1281,8 +1352,10 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 				return nil, err
 			}
 			fs := make([]*vfut, len(ents))
+			inos := make([]uint64, len(ents))
 			for i, d := range ents {
 				fs[i] = c.vget(kI, d.Ino)
+				inos[i] = d.Ino
 			}
 			ins := make([]wire2.Inode, len(ents))
 			for i, f := range fs {
@@ -1291,7 +1364,7 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 				}
 			}
 			c.attachSmallTx(ins)
-			return &wire2.RespL{Resp: wire2.Resp{Dirents: ents, Cursor: next}, Inodes: ins}, nil
+			return &wire2.RespL{Resp: wire2.Resp{Dirents: ents, Cursor: next}, Inodes: ins, HasXattrs: c.xattrsAny(inos)}, nil
 		})
 		var ee *errnoErr
 		if err != nil && !errors.As(err, &ee) && kvTries < 8 { // KV failure: retry
@@ -1302,9 +1375,34 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 		}
 		out := resultL(res, err)
 		out.ID = r.ID
+		if r.PlusRaw && out.Errno == 0 && len(out.Inodes) > 0 {
+			moveInlineToPayload(out)
+		}
 		v.srv.stats.record("readdirplus", time.Since(t0), 1, out.Errno)
 		return out
 	}
+}
+
+// moveInlineToPayload: a readdirplus answer to a client that takes the
+// inline bytes raw (ReqL.PlusRaw): every inode's Inline goes, in order, into
+// the frame payload, its length into InlineLens, and leaves the JSON.
+func moveInlineToPayload(out *wire2.RespL) {
+	n := 0
+	for i := range out.Inodes {
+		n += len(out.Inodes[i].Inline)
+	}
+	if n == 0 {
+		return
+	}
+	data := make([]byte, 0, n)
+	lens := make([]int, len(out.Inodes))
+	for i := range out.Inodes {
+		in := &out.Inodes[i]
+		lens[i] = len(in.Inline)
+		data = append(data, in.Inline...)
+		in.Inline = nil
+	}
+	out.Data, out.InlineLens = data, lens
 }
 
 // kicks: in-process wake-ups keyed by a string (a holder session's recall
@@ -1392,6 +1490,16 @@ func decRecallTime(b []byte) (gen uint64, ns int64) {
 // recallOverdue: grant gen of dir was first recalled more than a TTL ago
 // (snapshot read: a recall posted meanwhile does not abort the renewal).
 func (v *Volume) recallOverdue(tx Tx, dir, gen uint64, now int64) bool {
-	g, t := decRecallTime(must(tx.SnapGet(v.k.rqt(dir))))
+	return v.recallOverdueAt(v.recallTimeFut(tx, dir), gen, now)
+}
+
+// recallTimeFut issues recallOverdue's read; a caller checking many leases
+// issues them all before it waits on any (each waited read in turn was one
+// store round trip per lease: a renew of a hundred leases, or a group of
+// lease batches, paid a hundred).
+func (v *Volume) recallTimeFut(tx Tx, dir uint64) Future { return tx.SnapGet(v.k.rqt(dir)) }
+
+func (v *Volume) recallOverdueAt(f Future, gen uint64, now int64) bool {
+	g, t := decRecallTime(must(f))
 	return g == gen && t != 0 && now-t > int64(v.ttl())
 }

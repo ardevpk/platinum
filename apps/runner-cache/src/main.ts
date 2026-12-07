@@ -2,13 +2,16 @@
 // (infra/runner-cache.env.example, docs/internal/runner-cache.md).
 //
 //   bun src/main.ts
-import { readFileSync } from 'node:fs';
+import { chmodSync, readFileSync, rmSync } from 'node:fs';
 import { ControlPlaneBindings, StaticBindings, hs256Verifier, jwksVerifier, type BindingResolver, type TokenVerifier, type VmBinding } from './auth.ts';
 import { createRunnerCache } from './server.ts';
 import { ControlPlaneGitCredentials, GitMirrors } from './gitmirror.ts';
+import { GitHubCheckoutVerifier } from './checkout.ts';
 import { ActionArchives, DEFAULT_SEEDS } from './actions.ts';
 import { DEFAULT_RELEASE_REPOS, ReleaseAssets } from './releases.ts';
 import { LintCache } from './eslint.ts';
+import { S3Tier, s3ConfigFromEnv } from './s3.ts';
+import { clientAddressFor } from './relay.ts';
 
 const env = (k: string, d?: string) => {
   const v = process.env[k] || d;
@@ -116,10 +119,31 @@ const eslint = on('PT_RUNNER_CACHE_ESLINT')
     })
   : undefined;
 
+// The S3 tier (replicate.ts): off unless PT_RUNNER_CACHE_S3_ENDPOINT, _BUCKET,
+// _ACCESS_KEY and _SECRET_KEY are all set; then committed entries are copied
+// to the bucket, and a miss here is looked up there.
+const s3cfg = s3ConfigFromEnv();
+const s3 = s3cfg ? new S3Tier({ ...s3cfg, queueSize: num('PT_RUNNER_CACHE_S3_PART_CONCURRENCY', 4) }) : undefined;
+const retentionDays = Number(env('PT_RUNNER_CACHE_RETENTION_DAYS', '7'));
+
+// The vsock relay's socket (relay.ts): the host agent passes runner VMs'
+// requests in here over their vsock device, past the NIC's speed cap. Off
+// with PT_RUNNER_CACHE_RELAY_SOCKET=0.
+const relayPath = process.env.PT_RUNNER_CACHE_RELAY_SOCKET === '0' ? undefined : (opt('PT_RUNNER_CACHE_RELAY_SOCKET') ?? `${dir}/relay.sock`);
+let relay: ReturnType<typeof Bun.serve> | undefined;
+
 const rc = createRunnerCache({
-  store: { dir },
+  store: { dir, s3 },
+  clientAddress: clientAddressFor(() => relay),
+  replication: s3 ? {
+    concurrency: num('PT_RUNNER_CACHE_S3_UPLOAD_CONCURRENCY', 2),
+    localMaxBytes: gb('PT_RUNNER_CACHE_S3_LOCAL_MAX_GB'),
+    retentionMs: num('PT_RUNNER_CACHE_S3_RETENTION_DAYS', retentionDays) * 24 * 3600_000,
+  } : undefined,
   git, actions, releases, eslint,
   gitMaxWaitMs: num('PT_RUNNER_CACHE_GIT_MAX_WAIT_S', 10) * 1000,
+  // A mirror only for a checkout whose token GitHub says can read the repository.
+  gitCheckout: new GitHubCheckoutVerifier({ upstream: opt('PT_RUNNER_CACHE_GIT_UPSTREAM') }),
   urlKey: env('PT_RUNNER_CACHE_URL_KEY'),
   verifier,
   bindings,
@@ -127,7 +151,7 @@ const rc = createRunnerCache({
   resultsUpstream: opt('PT_RUNNER_CACHE_RESULTS_UPSTREAM'),
   // How long a save waits for the control plane to see the VM's job and run.
   bindingWaitMs: Number(env('PT_RUNNER_CACHE_BINDING_WAIT_MS', '10000')),
-  idleMs: Number(env('PT_RUNNER_CACHE_RETENTION_DAYS', '7')) * 24 * 3600_000,
+  idleMs: retentionDays * 24 * 3600_000,
   repoBudgetBytes: gb('PT_RUNNER_CACHE_REPO_BUDGET_GB'),
   maxTotalBytes: gb('PT_RUNNER_CACHE_MAX_TOTAL_GB'),
   minFreeBytes: gb('PT_RUNNER_CACHE_MIN_FREE_GB') ?? 50e9,
@@ -141,8 +165,34 @@ const server = Bun.serve({
   fetch: rc.fetch,
 });
 
+if (relayPath) {
+  try {
+    rmSync(relayPath, { force: true });
+    // The bridge listener's limits. Bun's default idle timeout (10 s) would
+    // close the host agent's pooled connections under it, and a request sent
+    // on one as it closes fails as a 502. Bun's types leave idleTimeout off
+    // unix servers, but it applies there: a kept-alive connection idle for
+    // 12 s is closed without it and still open at 30 s with it (Bun 1.4.5).
+    const idle: object = { idleTimeout: 255 };
+    relay = Bun.serve({ unix: relayPath, maxRequestBodySize: 1024 ** 3, ...idle, fetch: rc.fetch });
+    // The host agent (root) is the only client; guests never see this file.
+    chmodSync(relayPath, 0o600);
+  } catch (e) {
+    relay?.stop(true);
+    relay = undefined;
+    log('vsock relay socket not listening; VMs reach the cache over the bridge only', { path: relayPath, err: String(e).slice(0, 200) });
+  }
+}
+
 setInterval(() => { rc.housekeeping().catch(e => log('housekeeping failed', { err: String(e) })); }, 60_000);
 setInterval(() => { rc.store.gcOrphanBlobs().catch(e => log('orphan gc failed', { err: String(e) })); }, 3600_000);
+// The S3 sweep (retention and orphans): every host runs it, so each waits a
+// random part of the period first to spread the listings.
+if (rc.replicator) {
+  const sweepMs = num('PT_RUNNER_CACHE_S3_SWEEP_H', 6) * 3600_000;
+  const sweep = () => rc.replicator!.sweep().then(r => log('s3 sweep', r), e => log('s3 sweep failed', { err: String(e).slice(0, 200) }));
+  setTimeout(() => { void sweep(); setInterval(() => void sweep(), sweepMs); }, Math.floor(Math.random() * sweepMs));
+}
 // Mirrors refresh one at a time, never overlapping (a first clone can take
 // minutes); the action cache's seeds and evictions likewise.
 for (const [name, job] of [['git', git && (() => git.housekeeping())], ['actions', actions && (() => actions.housekeeping())]] as const) {
@@ -156,7 +206,8 @@ for (const [name, job] of [['git', git && (() => git.housekeeping())], ['actions
 }
 
 log('runner cache listening', {
-  url: String(server.url), mode: testSecret ? 'TEST' : 'jwks', bindings: bindingsFile ? 'static file' : 'control plane',
+  url: String(server.url), relay: relay ? relayPath : 'off', mode: testSecret ? 'TEST' : 'jwks', bindings: bindingsFile ? 'static file' : 'control plane',
   git: !!git, actions: !!actions, releases: !!releases, eslint: !!eslint,
+  s3: s3cfg ? `${s3cfg.endpoint} ${s3cfg.bucket}/${s3cfg.prefix}` : 'off: PT_RUNNER_CACHE_S3_* unset, entries live only on this disk',
 });
-for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { server.stop(true); rc.close(); process.exit(0); });
+for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { server.stop(true); relay?.stop(true); rc.close(); process.exit(0); });

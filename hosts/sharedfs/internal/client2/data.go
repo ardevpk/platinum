@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/pagecache"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -109,8 +110,11 @@ type fileData struct {
 	// most InlineMax bytes), so it starts in memory too (fh) and may go at
 	// a close (closeIdle)
 	smallRead bool
-	lost      bool // acknowledged ops on it were lost (loss.go): EIO until closed
-	path      string
+	// streamed: written front to back by LibWriteFrom (the file API), and
+	// not read here again: its cache file keeps no page cache (dropCached)
+	streamed bool
+	lost     bool // acknowledged ops on it were lost (loss.go): EIO until closed
+	path     string
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
 	// onto the newer version on ESTALE, so concurrent appenders never lose lines.
 	appendOnly bool
@@ -192,6 +196,34 @@ func (c *Client) dropFile(ino uint64) {
 		fd.dropCache()
 	}
 	fd.mu.Unlock()
+}
+
+// forget drops the data cache of an inode nobody has open and that holds
+// nothing unpublished or in flight (the next use fetches it again). The
+// file API calls it after a write is published: its writer stays open
+// while requests keep coming, so without it the cache kept every byte
+// written meanwhile (an 8 GB copy filled the store's disk).
+func (c *Client) forget(ino uint64) {
+	c.mu.Lock()
+	fd := c.files[ino]
+	c.mu.Unlock()
+	if fd == nil {
+		return
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if fd.dropped || fd.opens > 0 || fd.writers > 0 || fd.isDirty() || len(fd.appendBuf) > 0 || fd.unk != nil ||
+		fd.pubRunning || fd.appending || fd.lost || len(fd.pre) > 0 || len(fd.inflight) > 0 ||
+		len(fd.flights) > 0 || fd.bgRun > 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.files[ino] == fd {
+		delete(c.files, ino)
+	}
+	c.mu.Unlock()
+	fd.dropped = true // a caller that got fd before this must take a fresh one
+	fd.dropCache()
 }
 
 // openPause (tests and the checker's demo builds only, 0 otherwise): a sleep
@@ -336,6 +368,9 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 		in.Size = fd.size
 		if fd.mtime > 0 {
 			in.Mtime = fd.mtime
+			if fd.mtime > in.Ctime { // a write changes the ctime too
+				in.Ctime = fd.mtime
+			}
 		}
 	case fd.have && fd.last != nil && fd.last.Ver == fd.ver && in.Ver < fd.ver:
 		l := fd.last
@@ -804,7 +839,13 @@ func (fd *fileData) appendWrite(data []byte) (int, error) {
 		}
 		fd.appendOnly, fd.appendBuf = true, nil
 	}
-	n, err := fd.writeLocked(data, fd.size)
+	// bytes metad will place are not laid over a fetched copy of the last
+	// chunk (another mount's append changed it since our last round, so
+	// every append would fetch up to a chunk): the chunk stays unfilled
+	// (merge.go) until a read here needs it
+	lazy := fd.appendOnly && fd.lazyOK() && fd.c.serverAppend(fd.ino) && !fd.c.noChunkAppend.Load() &&
+		len(fd.appendBuf)+len(data) <= appendChunkMax
+	n, err := fd.writeLockedL(data, fd.size, true, lazy)
 	if fd.appendOnly && n > 0 {
 		fd.appendBuf = append(fd.appendBuf, data[:n]...)
 	}
@@ -1172,6 +1213,11 @@ func (fd *fileData) settleRound(errno syscall.Errno) syscall.Errno {
 	return 0
 }
 
+// appendChunkMax: the most O_APPEND bytes one round hands metad to place
+// (metad's own limit for a file with chunks); more are published by this
+// client, rebased on the current version.
+const appendChunkMax = 64 << 10
+
 // appendRound sends everything appended so far as one OAppend. fd.mu held
 // (released while the request is out).
 func (fd *fileData) appendRound() syscall.Errno {
@@ -1184,8 +1230,10 @@ func (fd *fileData) appendRound() syscall.Errno {
 	if !fd.isDirty() || fd.lost || fd.gone {
 		return fd.publishOnce() // nothing to send, or the old bookkeeping (lost/gone)
 	}
-	if !fd.appendOnly || len(fd.appendBuf) == 0 || (fd.have && fd.size > wire2.InlineMax) {
-		// not appendable at metad (past the inline limit): publish it
+	if !fd.appendOnly || len(fd.appendBuf) == 0 || len(fd.appendBuf) > appendChunkMax ||
+		(fd.have && fd.size > wire2.InlineMax && c.noChunkAppend.Load()) {
+		// not appendable at metad (too much at once, or a metad that
+		// appends only to inline files): publish it
 		return fd.publishLocked()
 	}
 	t0 := time.Now()
@@ -1224,6 +1272,9 @@ func (fd *fileData) appendRound() syscall.Errno {
 		// metad cannot append to it (it would pass the inline limit, or
 		// it has chunks): nothing was done; publish the bytes ourselves
 		c.stats.appendFallback.Add(1)
+		if r != nil && (strings.Contains(r.Detail, "past the inline limit") || strings.Contains(r.Detail, "not appendable at metad")) {
+			c.noChunkAppend.Store(true) // a metad from before chunked appends
+		}
 		if err := fd.rebaseAppend(r); err != nil {
 			c.logf("append ino=%d: rebase: %v", fd.ino, err)
 			return syscall.EIO
@@ -1252,7 +1303,8 @@ func (fd *fileData) appendRound() syscall.Errno {
 func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 	c := fd.c
 	rest := append([]byte(nil), fd.appendBuf[min(alen, len(fd.appendBuf)):]...)
-	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
+	// our ranges were placed by metad, maybe elsewhere: none is ours now
+	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	if err := fd.adopt(r.Inode); err != nil {
@@ -1269,7 +1321,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 		fd.have = false
 	}
 	if len(rest) > 0 {
-		if _, err := fd.writeLockedQ(rest, fd.size, false); err != nil {
+		if _, err := fd.writeLockedL(rest, fd.size, false, fd.lazyOK() && len(rest) <= appendChunkMax); err != nil {
 			return syscall.EIO
 		}
 		fd.appendOnly, fd.appendBuf = true, rest
@@ -1289,7 +1341,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 // OAppend, or rebases it on the current version (fallback publish).
 // fd.mu held.
 func (fd *fileData) keepPending(rest []byte) {
-	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
+	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	if len(rest) > 0 {
@@ -1648,6 +1700,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		}
 		return 0
 	}
+	if fd.c.pubFault() {
+		return syscall.EIO // as a publish that failed before it sent anything: data stays dirty
+	}
 	defer track("c:publish").done()
 	c := fd.c
 	t0 := time.Now()
@@ -1663,6 +1718,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var shas []string
 	var newLeaves []clist.Hash
 	var upload chan error
+	var needs []string // the chunk upload PUTs (for the batch's Needs)
 	var mergeFull bool
 	if fd.size <= wire2.InlineMax {
 		var need []int
@@ -1692,10 +1748,22 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		shas = make([]string, n)
 		var fresh []int
 		var freshBytes int64
+		// under a lease whose batches may name chunks in flight
+		// (ChunkWait), a write-behind PUT still under way is named in the
+		// batch (wbOpen) instead of waited for here
+		var wbOpen []*preChunk
+		wbNamed := c.k.chunkWait.Load() && c.leaseFor(c.parentOf(fd.ino)) != nil
 		for i := 0; i < n; i++ {
 			if !fd.dirty[i] && !fd.baseInline && i < len(fd.shas) {
 				shas[i] = fd.shas[i]
 				continue
+			}
+			if wbNamed && int64(i+1)*cs <= fd.size {
+				if p := fd.wbOpen(i); p != nil {
+					shas[i] = p.sha
+					wbOpen = append(wbOpen, p)
+					continue
+				}
 			}
 			if sha, ok := fd.wbTake(i); ok && int64(i+1)*cs <= fd.size {
 				shas[i] = sha // already stored by the write-behind
@@ -1720,8 +1788,51 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return syscall.EIO
 		}
 		if len(fresh) > 0 && snap != nil {
-			upload = c.uploadAsync(snap)
-		} else if len(fresh) > 0 {
+			upload = c.uploadAsync(snap, fd.deltas(shas, fresh))
+			if len(snap) == 1 {
+				// one chunk, PUT without a missing check (uploadSnap): the
+				// batch may name it while its PUT is in flight
+				for s := range snap {
+					needs = []string{s}
+				}
+			}
+		}
+		if len(wbOpen) > 0 {
+			if snap == nil { // no batch to name them in: stored first, as before
+				for _, p := range wbOpen {
+					if err := c.wbFinish(p); err != nil {
+						return syscall.EIO
+					}
+				}
+			} else {
+				// the batch waits for them with the upload; it names them
+				// only if it names every chunk the upload PUTs (one, or none)
+				named := len(fresh) == 0 || len(needs) > 0
+				up, out := upload, make(chan error, 1)
+				upload = out
+				go func() {
+					var err error
+					if up != nil {
+						err = <-up
+					}
+					for _, p := range wbOpen {
+						if e := c.wbFinish(p); e != nil && err == nil {
+							err = e
+						}
+					}
+					out <- err
+				}()
+				if named {
+					for _, p := range wbOpen {
+						needs = append(needs, p.sha)
+					}
+					c.stats.wbNamed.Add(int64(len(wbOpen)))
+				} else {
+					needs = nil
+				}
+			}
+		}
+		if len(fresh) > 0 && snap == nil {
 			if err := fd.upload(shas, fresh); err != nil {
 				c.logf("publish ino=%d upload: %v", fd.ino, err)
 				if errors.Is(err, errNoSpace) {
@@ -1754,7 +1865,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var in *wire2.Inode
 	var handled bool
 	var lerr syscall.Errno
-	in, handled, lerr = c.leasedPublish(req, upload) // not handled when multi-linked
+	in, handled, lerr = c.leasedPublish(req, upload, needs) // not handled when multi-linked
 	if handled && lerr == syscall.ENOENT {
 		// the inode is not in this mount's cache: an event of another
 		// mount's unlink or rename over it was applied while this close
@@ -1912,6 +2023,7 @@ func (fd *fileData) hashChunks(shas []string, idx []int, snap map[string][]byte)
 					mu.Unlock()
 					return
 				}
+				fd.dropCached(f, int64(i)*cs, int64(len(buf)))
 				shas[i] = shaHexB(buf)
 				if snap != nil {
 					cp := append([]byte(nil), buf...)
@@ -1928,6 +2040,55 @@ func (fd *fileData) hashChunks(shas []string, idx []int, snap map[string][]byte)
 
 // hashWidth: cores one publish hashes on.
 var hashWidth = min(runtime.GOMAXPROCS(0), 8)
+
+// deltaMax: a chunk is sent as a delta (wire2/delta.go) when this mount
+// wrote at most this share of it (in 1/8ths) since its base version.
+const deltaMax = 4
+
+// chunkDelta: a fresh chunk as ranges over its base version's chunk.
+type chunkDelta struct {
+	base  string
+	spans [][2]int64
+}
+
+// deltas: the fresh chunks (idx, named in shas) that go as a delta: the
+// base version has a stored chunk at that index and this mount wrote
+// little of it. Only a hint: metad refuses a delta whose result does not
+// hash to the chunk's name, and the whole chunk goes then. fd.mu held.
+func (fd *fileData) deltas(shas []string, idx []int) map[string]chunkDelta {
+	if fd.baseInline || !fd.shasKnown || fd.c.noDelta.Load() {
+		return nil
+	}
+	var out map[string]chunkDelta
+	for _, i := range idx {
+		if i >= len(fd.shas) || i >= fd.nbase || fd.shas[i] == "" || fd.shas[i] == shas[i] {
+			continue
+		}
+		ss := fd.spans[i]
+		if len(ss) == 0 {
+			continue
+		}
+		l := min(cs, fd.size-int64(i)*cs)
+		var n int64
+		sp := make([][2]int64, 0, len(ss))
+		for _, s := range ss {
+			a, b := s.a, min(s.b, l)
+			if a >= b {
+				continue
+			}
+			n += b - a
+			sp = append(sp, [2]int64{a, b})
+		}
+		if n*8 > l*deltaMax {
+			continue
+		}
+		if out == nil {
+			out = map[string]chunkDelta{}
+		}
+		out[shas[i]] = chunkDelta{base: fd.shas[i], spans: sp}
+	}
+	return out
+}
 
 // putMax bounds one chunk PUT inside a progress-bounded upload.
 func putMax(c *Client) time.Duration { return 4 * c.cfg.ReqTimeout }
@@ -1965,16 +2126,17 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 	var wg sync.WaitGroup
 	var emu sync.Mutex
 	var first error
-	sem := make(chan struct{}, putWidth)
 	for _, i := range idx {
 		if !need[shas[i]] {
 			continue
 		}
 		need[shas[i]] = false
-		sem <- struct{}{}
+		// one slot of the client's putWidth before the chunk is read: every
+		// publish of this client together holds at most putWidth chunks
+		fd.c.st.puts <- struct{}{}
 		wg.Add(1)
 		go func(i int) {
-			defer func() { <-sem; wg.Done() }()
+			defer func() { <-fd.c.st.puts; wg.Done() }()
 			ln := cs
 			if rem := fd.size - int64(i)*cs; rem < ln {
 				ln = rem
@@ -1984,6 +2146,7 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 			if err == io.EOF {
 				err = nil
 			}
+			fd.dropCached(f, int64(i)*cs, ln)
 			if err == nil {
 				pctx, cancel := context.WithTimeout(ctx, putMax(fd.c))
 				err = fd.c.st.putChunk(pctx, shas[i], b)
@@ -2000,6 +2163,14 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 	}
 	wg.Wait()
 	return first
+}
+
+// dropCached releases the page cache of [off, off+n) of a streamed file's
+// cache file once read (pagecache): its bytes stay on disk for a retry.
+func (fd *fileData) dropCached(f cacheFile, off, n int64) {
+	if df, ok := f.(*os.File); ok && fd.streamed {
+		pagecache.Drop(df, off, n)
+	}
 }
 
 // resolveUnknown resends the unknown-outcome append publish with its own

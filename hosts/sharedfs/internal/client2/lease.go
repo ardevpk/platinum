@@ -140,6 +140,12 @@ type lease struct {
 	renewedAt   time.Time
 	loaded      map[uint64]bool     // dirs authoritative in the local cache
 	negs        map[negKey]struct{} // negative entries given to the kernel with a lease-long TTL (fastpaths.go)
+	subUntil    time.Time           // a guest relies on the lease until then (sublease.go)
+	subSeq      uint64              // terms given (sublease.go)
+	// readEarned: granted for reads alone (noteRead), never a change in its
+	// subtree. firstLen: entries in its dir's first listing (loadDir1).
+	readEarned bool
+	firstLen   int
 	// tree delete (rmtree.go): dir ino → absolute queue positions of queued
 	// ops naming it as a parent; queued ops that are removals; the trash dir
 	byParent   map[uint64][]int
@@ -166,20 +172,29 @@ type lease struct {
 	committed   uint64 // ops with seq ≤ this are committed in metad
 	inflight    []wire2.Req
 	inflightSeq []uint64
-	base        int                  // ops removed from the queue front so far
-	pend        map[uint64][]int     // ino → absolute queue positions of its pending ops
-	created     map[uint64]bool      // ino created in the pending queue
-	unsafe      map[uint64]bool      // ino has ops with side effects on others (no cancel)
-	waitUp      map[int]chan error   // absolute queue position → background chunk upload
-	held        map[uint64]time.Time // created file not closed yet → hold deadline (atomic create)
-	firstPub    map[uint64]int       // created ino → absolute queue position of its first publish
-	blockedOn   uint64               // the held create a timed flush stopped at
-	force       uint64               // ops with seq ≤ force are sent regardless of holds
-	kick        chan struct{}
-	done        chan struct{}
-	lastStamp   string
+	base        int                // ops removed from the queue front so far
+	pend        map[uint64][]int   // ino → absolute queue positions of its pending ops
+	created     map[uint64]bool    // ino created in the pending queue
+	unsafe      map[uint64]bool    // ino has ops with side effects on others (no cancel)
+	waitUp      map[int]chan error // absolute queue position → background chunk upload
+	waitNeeds   map[int][]string   // of those, the chunks an upload PUTs (all of them, without asking first)
+	// the uploads the batch in flight has not waited for (its Needs name
+	// their chunks; fmu): any answer but success waits for them (sendBatch)
+	upsOpen   []chan error
+	needs     []string             // the Needs of the batch in flight (fmu)
+	held      map[uint64]time.Time // created file not closed yet → hold deadline (atomic create)
+	firstPub  map[uint64]int       // created ino → absolute queue position of its first publish
+	blockedOn uint64               // the held create a timed flush stopped at
+	force     uint64               // ops with seq ≤ force are sent regardless of holds
+	kick      chan struct{}
+	done      chan struct{}
+	lastStamp string
 
 	fmu sync.Mutex // one batch in flight per lease, in order
+
+	// dlEnded: the locks served under it went to metad or were lost; none
+	// is served under it again (c.dlocks.mu; dlocks.go)
+	dlEnded bool
 }
 
 type deleg struct {
@@ -203,6 +218,7 @@ type deleg struct {
 
 type opCount struct {
 	n     int
+	w     int // of n, the namespace changes (noteOp); the rest are reads (noteRead)
 	since time.Time
 }
 
@@ -254,6 +270,23 @@ func (l *lease) readable() bool {
 	return l.active && !l.lost && (l.c.testNoFence || time.Since(l.renewedAt) < l.ttl)
 }
 
+// progressed: a wait for this lease's commits reached its deadline. If the
+// lease committed anything since *mark, the store is slow, not stalled: the
+// wait gets another request deadline from now (*deadline, *mark updated) and
+// this returns true. Only a full request deadline without a single commit
+// fails the wait with ETIMEDOUT. A backlog may hold more than one deadline's
+// worth of batches (backlogMax) when metad is far away or loaded, and an
+// fsync, a lock file's create or a read behind it must not fail while every
+// batch of it is still being committed. l.mu held.
+func (l *lease) progressed(mark *uint64, deadline *time.Time) bool {
+	if l.committed == *mark {
+		return false
+	}
+	*mark = l.committed
+	*deadline = l.c.deadline()
+	return true
+}
+
 // waitUntil waits on l.cond until woken or the deadline (l.mu held).
 func (l *lease) waitUntil(deadline time.Time) {
 	t := time.AfterFunc(time.Until(deadline), func() { l.mu.Lock(); l.cond.Broadcast(); l.mu.Unlock() })
@@ -299,8 +332,17 @@ func (c *Client) leaseFor(dir uint64) *lease {
 // lease has acknowledged ops not yet committed, the read waits until they
 // are (or the lease is lost or released): a read never shows this client a
 // state older than an op it acknowledged. A readable lease answers reads of
-// its loaded dirs locally and queues ops only in those, so it needs no wait.
-// ETIMEDOUT after deadline.
+// its loaded dirs locally and queues ops only in those, so a read of a dir
+// it has not loaded needs no wait.
+//
+// Once the wait starts it lasts until those ops have committed, even if the
+// lease turns readable again meanwhile (a late renew lands): the caller has
+// already chosen metad, and metad does not have them yet. A create held for
+// its first publish (createHold) is not in any batch at all: a getattr of
+// it answered ENOENT, failing the create+write that had just succeeded. The
+// same holds for a loaded dir of a readable lease: the caller saw the lease
+// unreadable (or missed the cache) a moment earlier, so it waits too. The
+// wait sends the held creates at once (force) instead of after their hold.
 func (c *Client) readBarrier(dir uint64, deadline time.Time) syscall.Errno {
 	if dir == 0 {
 		return 0
@@ -312,14 +354,23 @@ func (c *Client) readBarrier(dir uint64, deadline time.Time) syscall.Errno {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	target := l.jseq
+	if l.committed >= target || (l.readable() && !l.loaded[dir]) {
+		return 0
+	}
+	l.force = max(l.force, target)
+	l.kickFlush()
 	waited := false
-	for l.committed < target && !l.lost && !l.finished && !l.readable() {
+	mark := l.committed
+	for l.committed < target && !l.lost && !l.finished {
 		if !waited {
 			waited = true
 			c.stats.readBarriers.Add(1)
 		}
 		if time.Now().After(deadline) {
-			return syscall.ETIMEDOUT
+			if !l.progressed(&mark, &deadline) {
+				return syscall.ETIMEDOUT
+			}
+			continue
 		}
 		l.waitUntil(deadline)
 	}
@@ -347,14 +398,22 @@ func (c *Client) inoLoaded(ino uint64) bool {
 // ---- auto lease policy ----
 
 // noteOp counts a shared-mode namespace op in dir (and a few ancestors); a
-// dir that sees ≥32 within 1 s gets a lease request.
-func (c *Client) noteOp(dir uint64) {
+// dir that sees ≥32 within 1 s gets a lease request: the highest such dir
+// whose last request was not refused (an ancestor of dirs another mount
+// leases answers EBUSY; the dir itself can still be had, e.g. by rm -rf
+// once its op recalled that mount's lease).
+func (c *Client) noteOp(dir uint64) { c.noteOps(dir, true) }
+
+// noteOps counts one op in dir and its ancestors; write: a namespace change
+// (noteOp), else a read (noteRead).
+func (c *Client) noteOps(dir uint64, write bool) {
 	if c.cfg.NoLeases {
 		return
 	}
 	d := c.dl
 	now := time.Now()
 	var want uint64
+	readOnly := false
 	d.lmu.Lock()
 	cur := dir
 	for i := 0; i <= autoLeaseUp && cur != 0 && cur != wire2.RootIno; i++ {
@@ -364,8 +423,12 @@ func (c *Client) noteOp(dir uint64) {
 			d.counts[cur] = oc
 		}
 		oc.n++
-		if oc.n >= autoLeaseOps {
+		if write {
+			oc.w++
+		}
+		if oc.n >= autoLeaseOps && !now.Before(d.backoff[cur]) {
 			want = cur // keep going: prefer the highest qualifying ancestor
+			readOnly = oc.w == 0
 		}
 		cur = d.parent[cur]
 	}
@@ -374,8 +437,89 @@ func (c *Client) noteOp(dir uint64) {
 	}
 	d.lmu.Unlock()
 	if want != 0 {
-		c.requestLease(want, "busy")
+		why := "busy"
+		if readOnly {
+			why = whyBusyRead
+		}
+		c.requestLease(want, why)
 	}
+}
+
+// whyBusyRead: a lease asked for because this mount reads a subtree busily
+// and changes nothing in it (noteRead).
+const whyBusyRead = "busy-read"
+
+// readLeaseFitsL: a lease earned by reads alone pins its loaded dirs' records
+// against the cache budget (keepInodeL), as any lease does. Only the writes
+// of a lease need those pins; reads are served as well from a cache that
+// keeps its budget. So a read-earned lease is kept, and a dir loaded under
+// it, only while the listing takes at most a quarter of the inode budget:
+// a busy reader of a larger dir reads through the cache instead.
+func (c *Client) readLeaseFitsL(n int) bool { // c.mu held
+	max := c.bud.maxInodes
+	return max <= 0 || n <= max/4
+}
+
+// noteRead counts a read this mount had to send to metad for an entry of
+// dir (an open's close-to-open check, a lookup) like a namespace op
+// (noteOp): a subtree read busily by this mount earns a lease as one
+// written busily does. Under its own lease the mount answers the opens and
+// lookups of a loaded dir from its cache (no round trip each). Reads never
+// recall anyone (metad/lease.go): a lease held by another mount answers
+// the request EBUSY (30 s backoff), and a lease of ours is recalled by
+// another mount's write or open as any lease is, after which the subtree
+// is hot here (no new request for 30 s).
+func (c *Client) noteRead(dir uint64) {
+	if dir != 0 {
+		c.noteOps(dir, false)
+	}
+}
+
+// readLoadMin: reads of a dir (noteRead, within autoLeaseWin) before an open
+// or lookup in it loads the whole dir under our covering lease, so a single
+// open of one name in a large dir does not read its full listing.
+const readLoadMin = 4
+
+// readLoad: dir is inside a subtree we hold a usable lease on but has not
+// been loaded; if this mount is reading it busily, load it now (one listing
+// with attrs, as a readdir under the lease does) so the reads that follow
+// are answered locally. Reports whether dir is loaded.
+func (c *Client) readLoad(dir uint64) bool {
+	if dir == 0 {
+		return false
+	}
+	l := c.leaseFor(dir)
+	if l == nil || !l.usableNow() {
+		return false
+	}
+	l.mu.Lock()
+	done := l.loaded[dir]
+	l.mu.Unlock()
+	if done {
+		return true
+	}
+	d := c.dl
+	d.lmu.RLock()
+	oc := d.counts[dir]
+	busy := oc != nil && oc.n >= readLoadMin && time.Since(oc.since) <= autoLeaseWin
+	d.lmu.RUnlock()
+	if !busy {
+		return false
+	}
+	l.mu.Lock()
+	readEarned := l.readEarned
+	l.mu.Unlock()
+	if readEarned {
+		c.mu.Lock()
+		dc := c.dirs[dir]
+		large := dc != nil && dc.complete && !c.readLeaseFitsL(len(dc.ents))
+		c.mu.Unlock()
+		if large {
+			return false
+		}
+	}
+	c.stats.readLoads.Add(1)
+	return c.loadDir(l, dir) == 0
 }
 
 // requestLease asks for a lease on dir asynchronously.
@@ -462,7 +606,7 @@ func (c *Client) grant(dir uint64, why string) {
 	l := &lease{c: c, dir: dir, gen: r.Gen, renewedAt: t0, grantedAt: t0, ttl: ttl, loaded: map[uint64]bool{}}
 	l.cond = sync.NewCond(&l.mu)
 	l.pend, l.created, l.unsafe = map[uint64][]int{}, map[uint64]bool{}, map[uint64]bool{}
-	l.waitUp = map[int]chan error{}
+	l.waitUp, l.waitNeeds = map[int]chan error{}, map[int][]string{}
 	l.held, l.firstPub = map[uint64]time.Time{}, map[uint64]int{}
 	l.kick, l.done = make(chan struct{}, 1), make(chan struct{})
 	// Stop shared mutations while we load the leased dir: everything that
@@ -477,7 +621,28 @@ func (c *Client) grant(dir uint64, why string) {
 	if ok {
 		ok = c.loadDir(l, dir) == 0
 	}
+	if ok && why == whyBusyRead {
+		l.mu.Lock()
+		l.readEarned = true
+		n := l.firstLen
+		l.mu.Unlock()
+		c.mu.Lock()
+		fits := c.readLeaseFitsL(n)
+		c.mu.Unlock()
+		if !fits {
+			// too large to pin for reads (readLeaseFitsL): give it back,
+			// and read through the cache for a while
+			ok = false
+			d.lmu.Lock()
+			d.backoff[dir] = time.Now().Add(30 * time.Second)
+			d.lmu.Unlock()
+			c.vlogf("lease dir=%d (%s): %d entries, over a read lease's share of the cache budget; given back", dir, why, n)
+		}
+	}
 	if ok {
+		if h := testGrantHook.Load(); h != nil {
+			(*h)(c, dir)
+		}
 		go c.flusher(l)
 		d.lmu.Lock()
 		if d.recalled[dir] { // recalled before we could register it
@@ -487,6 +652,21 @@ func (c *Client) grant(dir uint64, why string) {
 			d.leases[dir] = l
 		}
 		d.lmu.Unlock()
+	}
+	if ok {
+		// The cache budget's evictor keeps what a registered lease covers
+		// (cachebudget.go keepInodeL); until the registration above, the
+		// listing loadDir installed was not covered, and an eviction then
+		// dropped it. A loaded dir whose listing is gone would answer every
+		// lookup in it ENOENT: it is not authoritative, and loads again on
+		// its next use under the lease.
+		l.mu.Lock()
+		c.mu.Lock()
+		if dc := c.dirs[dir]; dc == nil || !dc.complete {
+			delete(l.loaded, dir)
+		}
+		c.mu.Unlock()
+		l.mu.Unlock()
 	}
 	if !ok {
 		close(l.done)
@@ -516,6 +696,10 @@ func respOf(r *wire2.RespL) *wire2.Resp {
 // and its install.
 var testLoadHook atomic.Pointer[func(c *Client, dir uint64)]
 
+// testGrantHook, if set, runs between a granted lease's first load of its dir
+// and the lease's registration (requestLease).
+var testGrantHook atomic.Pointer[func(c *Client, dir uint64)]
+
 func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 	l.mu.Lock()
 	done := l.loaded[dir]
@@ -527,7 +711,7 @@ func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 		return errno
 	}
 	for try := 0; ; try++ {
-		errno := c.loadDir1(dir)
+		errno := c.loadDir1(l, dir)
 		if errno == 0 {
 			l.mu.Lock()
 			l.loaded[dir] = true
@@ -544,13 +728,20 @@ func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 }
 
 // loadDir1: one read of dir's image from metad, written into the cache
-// unless a change to dir was applied meanwhile (EAGAIN: read it again).
-func (c *Client) loadDir1(dir uint64) syscall.Errno {
+// unless a change to dir was applied meanwhile (EAGAIN: read it again), or
+// unless another load of dir under l finished meanwhile: from then on the
+// cache is authoritative and may hold ops of l that metad has not committed
+// (a mkdir applied locally, its batch in flight), which this older listing
+// lacks. Installing it then wiped them for good: their events, being our
+// batch's, are skipped (ownBatchSkip).
+func (c *Client) loadDir1(l *lease, dir uint64) syscall.Errno {
 	v0 := c.dvers.get(dir) // an event in dir applied after this point makes the listing stale
-	all, plus, errno := c.readdirPlus(dir)
+	gen := c.evGen.Load()
+	all, plus, noXa, errno := c.readdirPlus(dir)
 	if errno != 0 {
 		return errno
 	}
+	c.cacheRead(gen, func() { c.xc.put(nil, noXa...) })
 	din, errno := c.getattr(dir, true)
 	if errno != 0 {
 		return errno
@@ -603,6 +794,16 @@ func (c *Client) loadDir1(dir uint64) syscall.Errno {
 		c.fillMu.RUnlock()
 		return syscall.EAGAIN
 	}
+	l.mu.Lock() // (lock order: l.mu before c.mu, as withLease)
+	if l.loaded[dir] {
+		l.mu.Unlock()
+		c.fillMu.RUnlock()
+		return 0 // loaded by a concurrent load: keep its (newer) state
+	}
+	l.loaded[dir] = true
+	if dir == l.dir {
+		l.firstLen = len(all)
+	}
 	c.mu.Lock()
 	if old := c.inodes[dir]; old == nil || old.Ver <= din.Ver {
 		cp := *din
@@ -622,6 +823,7 @@ func (c *Client) loadDir1(dir uint64) syscall.Errno {
 		}
 	}
 	c.mu.Unlock()
+	l.mu.Unlock()
 	c.fillMu.RUnlock()
 	c.dirLoaded(dir)
 	c.dl.lmu.Lock()
@@ -647,6 +849,11 @@ func (c *Client) withLease(dirs []uint64, fn func(l *lease) syscall.Errno) (bool
 	defer track("c:lease_apply").done()
 	if len(dirs) == 0 {
 		return false, 0
+	}
+	if c.isGone() {
+		// the volume was deleted: nothing more is acknowledged from a lease
+		// (its queued ops can never commit), every call fails (gone.go)
+		return true, errnoGone
 	}
 	l := c.leaseFor(dirs[0])
 	if l == nil {
@@ -683,8 +890,9 @@ func (c *Client) withLease(dirs []uint64, fn func(l *lease) syscall.Errno) (bool
 			bp := track("c:backpressure")
 			l.kickFlush()
 			l.mu.Lock()
+			mark := l.committed
 			for l.active && !l.lost && (len(l.ops) >= backlogMax || l.bytes >= backlogMaxBytes) {
-				if time.Now().After(deadline) {
+				if time.Now().After(deadline) && !l.progressed(&mark, &deadline) {
 					l.mu.Unlock()
 					return true, syscall.ETIMEDOUT
 				}
@@ -939,14 +1147,25 @@ func (l *lease) cancelPending(ino uint64) (bool, syscall.Errno) {
 // in metad (fsync, a dependent shared op, release). ETIMEDOUT after the
 // deadline (the ops stay queued); EIO if they were lost.
 func (c *Client) syncLease(l *lease, deadline time.Time) syscall.Errno {
+	return c.syncLeaseBy(l, deadline, true)
+}
+
+// syncLeaseBy: syncLease; extend = a deadline reached while the lease keeps
+// committing is extended (progressed). release passes false: its deadline
+// is the lease TTL, and past it the flush finishes in the background.
+func (c *Client) syncLeaseBy(l *lease, deadline time.Time, extend bool) syscall.Errno {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	target := l.jseq
 	l.force = max(l.force, target) // fsync, release, recall: held creates go too
+	mark := l.committed
 	for l.committed < target && !l.lost {
 		l.kickFlush()
 		if !deadline.IsZero() && time.Now().After(deadline) {
-			return syscall.ETIMEDOUT
+			if !extend || !l.progressed(&mark, &deadline) {
+				return syscall.ETIMEDOUT
+			}
+			continue
 		}
 		if deadline.IsZero() {
 			l.cond.Wait()
@@ -1039,10 +1258,18 @@ func (c *Client) flush(l *lease) syscall.Errno {
 		lastSeq := l.seqs[n-1]
 		from := l.sentThrough
 		var ups []chan error
+		var needs []string
+		allNamed := true
 		for abs, ch := range l.waitUp {
 			if abs < l.base+n {
 				ups = append(ups, ch)
 				delete(l.waitUp, abs)
+				if nd, ok := l.waitNeeds[abs]; ok {
+					needs = append(needs, nd...)
+					delete(l.waitNeeds, abs)
+				} else {
+					allNamed = false
+				}
 			}
 		}
 		if n == len(l.ops) {
@@ -1095,16 +1322,33 @@ func (c *Client) flush(l *lease) syscall.Errno {
 		// connection, metad could commit a publish without its content, and
 		// with it the create the publish makes atomic): the journal keeps it
 		// for the next start, which reports what cannot be replayed.
-		var upErr error
-		for _, ch := range ups {
-			if err := <-ch; err != nil && upErr == nil {
-				upErr = err
+		//
+		// Unless metad waits for them (ChunkWait): then the batch names
+		// every chunk the uploads PUT (Needs) and goes now; metad commits
+		// it only once those PUTs are stored. sendBatch waits for the
+		// uploads before anything but a plain success (a resend, a split,
+		// an op sent alone in shared mode, which names no chunks).
+		l.upsOpen = nil
+		if len(ups) > 0 && allNamed && len(needs) > 0 && c.k.chunkWait.Load() {
+			l.upsOpen, l.needs = ups, needs
+			c.stats.needBatches.Add(1)
+		} else {
+			l.needs = nil
+			var upErr error
+			tu := track("c:up_wait")
+			for _, ch := range ups {
+				if err := <-ch; err != nil && upErr == nil {
+					upErr = err
+				}
+			}
+			tu.done()
+			if upErr != nil {
+				return syscall.EIO
 			}
 		}
-		if upErr != nil {
-			return syscall.EIO
-		}
-		if errno := c.sendBatch(l, id, ops, seqs, touched, from, lastSeq); errno != 0 {
+		errno := c.sendBatch(l, id, ops, seqs, touched, from, lastSeq)
+		l.upsOpen, l.needs = nil, nil
+		if errno != 0 {
 			return errno
 		}
 	}
@@ -1123,7 +1367,7 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 		d.inflight[bs] = true
 		d.bmu.Unlock()
 		t0 := time.Now()
-		r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OBatch, ID: id}, Lease: l.dir, Gen: l.gen, Ops: ops}, time.Time{})
+		r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OBatch, ID: id}, Lease: l.dir, Gen: l.gen, Ops: ops, Needs: l.needs}, time.Time{})
 		d.bmu.Lock()
 		delete(d.inflight, bs)
 		if errno == 0 && r.Stamp != "" {
@@ -1164,6 +1408,11 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 		}
 		if errno == errStopped {
 			return syscall.EIO // the journal keeps the batch for the next start
+		}
+		// not committed (or not known to be): the uploads its Needs name
+		// are done before anything else is tried (flush)
+		if e := c.waitOpenUploads(l); e != 0 {
+			return e
 		}
 		if errno == syscall.EIO && len(ops) > 1 && r != nil && tooBig(r.Detail) {
 			// all-or-nothing and nothing committed: split and send in order
@@ -1223,6 +1472,24 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 	}
 }
 
+// waitOpenUploads waits for the uploads the batch in flight named in its
+// Needs instead of waiting for them (flush). EIO: one failed (the client
+// is stopping: the journal keeps the batch).
+func (c *Client) waitOpenUploads(l *lease) syscall.Errno {
+	ups := l.upsOpen
+	l.upsOpen = nil
+	var upErr error
+	for _, ch := range ups {
+		if err := <-ch; err != nil && upErr == nil {
+			upErr = err
+		}
+	}
+	if upErr != nil {
+		return syscall.EIO
+	}
+	return 0
+}
+
 // sendAround commits ops[:k] as a batch under id, ops[k] in shared mode,
 // and ops[k+1:] as a new batch, in that order (see sendBatch).
 func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched []uint64, from, to uint64, k int) syscall.Errno {
@@ -1246,6 +1513,12 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 	}
 	op := ops[k]
 	op.ID, op.DataLen = c.newOpenID(l, 0), 0 // one id for every resend (metad's op record answers a copy that committed)
+	// ordered by metad after every batch of the session in flight (no SO):
+	// the op is outside l because its inode's parent at metad is elsewhere
+	// (a hard link, a stale link count), possibly under another lease of
+	// ours with a batch in flight, which shared() does not see from here
+	c.metadOrdered.Store(op.ID, struct{}{})
+	defer c.metadOrdered.Delete(op.ID)
 	var r *wire2.Resp
 	var errno syscall.Errno
 	for try := 0; ; try++ {
@@ -1560,11 +1833,23 @@ func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno
 		l.mu.Unlock()
 		return 0
 	}
+	l.mu.Unlock()
+	// the locks served under it move to metad while it is still active:
+	// what was written under them goes in its queue (dlocks.go)
+	c.endDeleg(l, false, why == "recall")
+	l.mu.Lock()
+	if l.finished || l.lost {
+		l.mu.Unlock()
+		return 0
+	}
 	first := l.active
 	l.active = false
+	if first {
+		l.subRecalled()
+	}
 	l.cond.Broadcast()
 	l.mu.Unlock()
-	errno := c.syncLease(l, deadline)
+	errno := c.syncLeaseBy(l, deadline, false)
 	if errno == syscall.ETIMEDOUT {
 		if first {
 			c.logf("lease dir=%d gen=%d (%s): flush not done by the deadline; finishing in the background", l.dir, l.gen, why)
@@ -1585,6 +1870,13 @@ func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno
 
 func (c *Client) finishRelease(l *lease, why string) {
 	l.mu.Lock()
+	if l.finished || l.lost {
+		l.mu.Unlock()
+		return
+	}
+	// A guest's relay may still answer lookups from the lease (sublease.go):
+	// metad must not hand the subtree on before it has stopped.
+	l.subleaseWait()
 	if l.finished || l.lost {
 		l.mu.Unlock()
 		return
@@ -1649,6 +1941,7 @@ func (c *Client) onRecall(rc wire2.Recall) {
 // flushCovering waits until the leases covering any of dirs have committed
 // what they queued (before a shared op that depends on their subtree).
 func (c *Client) flushCovering(deadline time.Time, dirs ...uint64) syscall.Errno {
+	var ls []*lease
 	seen := map[*lease]bool{}
 	for _, d := range dirs {
 		if d == 0 {
@@ -1656,12 +1949,45 @@ func (c *Client) flushCovering(deadline time.Time, dirs ...uint64) syscall.Errno
 		}
 		if l := c.leaseFor(d); l != nil && !seen[l] {
 			seen[l] = true
-			if errno := c.syncLease(l, deadline); errno == syscall.ETIMEDOUT {
-				return errno
-			}
+			ls = append(ls, l)
 		}
 	}
+	if len(ls) == 1 {
+		if errno := c.syncLease(ls[0], deadline); errno == syscall.ETIMEDOUT {
+			return errno
+		}
+		return 0
+	}
+	// several leases: their flushes run at once, the wait is the slowest
+	var timedOut atomic.Bool
+	var wg sync.WaitGroup
+	for _, l := range ls {
+		wg.Add(1)
+		go func(l *lease) {
+			defer wg.Done()
+			if c.syncLease(l, deadline) == syscall.ETIMEDOUT {
+				timedOut.Store(true)
+			}
+		}(l)
+	}
+	wg.Wait()
+	if timedOut.Load() {
+		return syscall.ETIMEDOUT
+	}
 	return 0
+}
+
+// leaseRootsIn: the dirs of this client's leases whose parent is dir.
+func (c *Client) leaseRootsIn(dir uint64) []uint64 {
+	c.dl.lmu.RLock()
+	defer c.dl.lmu.RUnlock()
+	var out []uint64
+	for d := range c.dl.leases {
+		if c.dl.parent[d] == dir {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 func (c *Client) allLeases() []*lease {
@@ -1818,14 +2144,16 @@ func (l *lease) syncJournal() error {
 }
 
 func (c *Client) renewOnce(ls []*lease, timeout time.Duration) {
+	seq0 := c.lockSeq() // before t0: a lock noted after it may be newer than the renew
 	t0 := time.Now()
-	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: c.doneBelow()}}, t0.Add(timeout))
+	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: c.doneBelow()}, LockReport: true}, t0.Add(timeout))
 	took := time.Since(t0)
 	if errno != 0 {
 		c.stats.renewFails.Add(1)
 		c.vlogf("renew: %v after %v", errno, took.Round(time.Millisecond))
 		return
 	}
+	c.locksRenewed(seq0, t0, r) // which locks it renewed (locks.go)
 	if us := took.Microseconds(); us > c.stats.renewMaxUs.Load() {
 		c.stats.renewMaxUs.Store(us) // (racy max: a statistic)
 	}

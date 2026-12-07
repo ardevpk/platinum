@@ -1,7 +1,7 @@
 # `pt` — the Platinum CLI
 
-Create and drive [Platinum](https://platinum.dev) sandboxes, volumes, browsers, templates and webhooks from your terminal.
-Docs: [platinum.dev/docs/cli](https://platinum.dev/docs/cli).
+Create and drive [Platinum](https://www.platinum.dev) sandboxes, volumes, browsers, templates and webhooks from your terminal.
+Docs: [platinum.dev/docs/cli](https://www.platinum.dev/docs/cli).
 
 ```sh
 npm i -g @platinum-dev/cli    # provides the `pt` command
@@ -46,6 +46,8 @@ pt sandbox get <id> -o yaml     # YAML
 | `pt sandbox events <id>` | what happened to a sandbox: failed starts, retries, disk pressure |
 | `pt vol …` | volumes: named, versioned filesystems you mount into sandboxes |
 | `pt browser create/list/get/pause/resume/cdp-url/rm` | headless Chromium over CDP (the CDP URL is a credential) |
+| `pt runner create/run/ssh/finish/rm` · `pt runner caches ls/rm` | CI runner VMs with named caches and a hard lifetime |
+| `pt auth oidc exchange` · `pt auth oidc trusts …` | log in from CI with the job's OIDC token |
 | `pt secret …` | org secrets the egress proxy spends on a sandbox's behalf |
 | `pt template list/get/rm` | VM templates |
 | `pt app list/get/deploy/logs/rm` | on-demand apps |

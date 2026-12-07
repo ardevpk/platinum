@@ -9,6 +9,16 @@ config and the org's grants exactly as it found them. Needs the target's operato
 
 Where the runner has a shell on the control-plane box (a local CP, the bench, the load lane: meta.cp_ssh) the box
 runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
+
+  inference.kimi_k31_pro_served    Kimi K3.1 Pro is gone: not listed (nor its abliterated twin), and a
+                                   completion for it is not served under its id. The id is kept so a lane
+                                   running an older main's checks still finds it.
+  inference.ergo_served            with the run's key: /v1/inference/models lists ergo-1.0, not first,
+                                   (1,000,000 context, text input only, efforts low/medium/high/xhigh/max,
+                                   $1.50 / $0.04 / $3.75 per 1M) and no Kimi K3.1 Pro or its abliterated twin, and one tiny
+                                   completion answers 200 under the public id with a positive
+                                   usage.cost, served by Morph (morph-ergo). One completion of at most
+                                   256 output tokens: under $0.01 a run.
 """
 import base64
 import contextlib
@@ -279,3 +289,134 @@ def _lifecycle(ctx, admin, org, before, mark, pid, base, box_log):
     if wrong:
         raise Fail(f"the box was sent model {wrong[0].get('model')!r}, wanted the configured {BOX_MODEL!r}")
     ctx.metric("prototype_box_requests", len(log))
+
+
+ERGO = "ergo-1.0"
+RETIRED = "kimi-k3.1-pro"
+
+
+@check("inference.kimi_k31_pro_served", "inference", kind="correctness", cost="light")
+def kimi_k31_pro_served(ctx):
+    """Kimi K3.1 Pro left the catalog on 2026-12-03 (Amazon Ergo replaced it). The id is kept, so a lane
+    that runs an older main's check list still finds this name: it now proves Kimi is gone. /models lists
+    neither kimi-k3.1-pro nor its abliterated twin, and a completion for it is not served under that id."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    listed = {m.get("id") for m in b.get("data") or [] if isinstance(m, dict)}
+    for gone in (RETIRED, f"{RETIRED}-abliterated"):
+        if gone in listed:
+            raise Fail(f"{gone} is still in /v1/inference/models")
+    admin = _operator_key(ctx)
+    code, b = _chat(ctx, RETIRED, headers=_as(admin) if admin else None)
+    if code == 200 and isinstance(b, dict) and b.get("model") == RETIRED:
+        raise Fail(f"{RETIRED} completion still answered 200 under its id")
+    ctx.metric("kimi_k31_pro_refused_status", code)
+
+
+@check("inference.ergo_served", "inference", kind="correctness", cost="light")
+def ergo_served(ctx):
+    """Amazon Ergo is listed (not first) with its limits and price, Kimi K3.1 Pro is gone, and a completion answers under Ergo's public id."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    for gone in (RETIRED, f"{RETIRED}-abliterated"):
+        if any(isinstance(m, dict) and m.get("id") == gone for m in b.get("data") or []):
+            raise Fail(f"{gone} is still in /v1/inference/models")
+    public = [m for m in b.get("data") or [] if isinstance(m, dict) and m.get("owned_by") == "platinum" and not m.get("private")
+              and (m.get("pricing") or {}).get("input") is not None]
+    entry = next((m for m in public if m.get("id") == ERGO), None)
+    if not public:
+        # A named model is listed only while one of its vendors has a key, and the load lane holds none
+        # (verify/env-parity/allow.json). There the catalog still knows Ergo: its completion is refused as
+        # model_unavailable by name, where an id the catalog lacks falls through to the GPU box route.
+        admin = _operator_key(ctx)
+        code, b = _chat(ctx, ERGO, headers=_as(admin) if admin else None)
+        err = (b or {}).get("error") if isinstance(b, dict) else None
+        if code != 503 or not isinstance(err, dict) or err.get("code") != "model_unavailable" or ERGO not in str(err.get("message")):
+            raise Fail(f"no named model listed (no vendor key), and {ERGO} completion -> {code} {str(b)[:300]} "
+                       f"(wanted 503 model_unavailable naming {ERGO})")
+        ctx.metric("ergo_known_without_vendor_key", 1)
+        return
+    if entry is None:
+        raise Fail(f"{ERGO} is not in /v1/inference/models")
+    if public[0].get("id") == ERGO:
+        raise Fail(f"{ERGO} is the first public chat model: Kortix up to v0.16.9 would take it as its default")
+    want = {"context_length": 1_000_000, "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+            "pricing": {"input": 1.5, "cached_input": 0.04, "output": 3.75}}
+    got = {k: entry.get(k) for k in want}
+    if got["pricing"]:
+        got["pricing"] = {k: got["pricing"].get(k) for k in want["pricing"]}
+    if got != want or ((entry.get("modalities") or {}).get("input") or []) != ["text"]:
+        raise Fail(f"{ERGO} listed as {entry!r}, wanted {want} with text input only")
+
+    code, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+        "model": ERGO, "max_tokens": 256, "reasoning_effort": "low",
+        "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False)
+    if code == 402:
+        raise Skip(f"this target's org cannot pay for inference: {str(b)[:200]}")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"{ERGO} completion -> {code} {str(b)[:300]}")
+    cost = (b.get("usage") or {}).get("cost")
+    if b.get("model") != ERGO or not isinstance(cost, (int, float)) or cost <= 0:
+        raise Fail(f"{ERGO} completion answered model={b.get('model')!r} usage={b.get('usage')!r}")
+    ctx.metric("ergo_cost_usd", cost)
+
+
+ABLITERATED = {
+    "deepseek-v4.1-flash-abliterated": {"input": 0.36, "cached_input": 0.036, "output": 1.44},
+}
+
+
+@check("inference.abliterated_private", "inference", kind="correctness", cost="light")
+def abliterated_private(ctx):
+    """The abliterated models are private: an org without the grant neither sees them nor reaches them (404, as for
+    a model that does not exist). The operator sees them marked private, claiming no zero retention, at their price,
+    and a completion answers under the public id (or, on a target with no Morph key, is refused by name)."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    seen = {m.get("id") for m in b.get("data") or [] if isinstance(m, dict)}
+    leaked = sorted(seen & set(ABLITERATED))
+    if leaked:
+        raise Fail(f"an org without the grant is listed {leaked}")
+    for mid in ABLITERATED:
+        c, r = _chat(ctx, mid)
+        err = (r or {}).get("error") if isinstance(r, dict) else None
+        if c != 404 or not isinstance(err, dict) or err.get("code") != "model_not_found":
+            raise Fail(f"an org without the grant: {mid} completion -> {c} {str(r)[:200]} (wanted 404 model_not_found)")
+    ctx.metric("abliterated_refused_without_grant", len(ABLITERATED))
+
+    admin = _operator_key(ctx)
+    if not admin:
+        return
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False, headers=_as(admin))
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"operator GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    rows = {m.get("id"): m for m in b.get("data") or [] if isinstance(m, dict) and m.get("id") in ABLITERATED}
+    for mid, pricing in ABLITERATED.items():
+        row = rows.get(mid)
+        c, r, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+            "model": mid, "max_tokens": 64, "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False, headers=_as(admin))
+        if row is None:
+            # Listed only while Morph has a key; the load lane holds none (verify/env-parity/allow.json).
+            err = (r or {}).get("error") if isinstance(r, dict) else None
+            if c != 503 or not isinstance(err, dict) or err.get("code") != "model_unavailable" or mid not in str(err.get("message")):
+                raise Fail(f"{mid} unlisted for the operator, and its completion -> {c} {str(r)[:200]} (wanted 503 model_unavailable)")
+            continue
+        got = {"private": row.get("private"), "zdr": row.get("zdr"), "data_collection": row.get("data_collection"),
+               "pricing": {k: (row.get("pricing") or {}).get(k) for k in pricing}}
+        want = {"private": True, "zdr": False, "data_collection": None, "pricing": pricing}
+        if got != want:
+            raise Fail(f"{mid} listed as {got}, wanted {want}")
+        cost = (r.get("usage") or {}).get("cost") if isinstance(r, dict) else None
+        if c != 200 or r.get("model") != mid or not isinstance(cost, (int, float)) or cost <= 0:
+            raise Fail(f"{mid} completion -> {c} {str(r)[:300]}")
+        ctx.metric(f"{mid.replace('-', '_').replace('.', '')}_cost_usd", cost)

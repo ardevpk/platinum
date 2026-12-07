@@ -163,6 +163,7 @@ const VENDOR_FIX: Partial<Record<UpstreamName, string>> = {
   zen: 'top up OpenCode Zen or rotate PT_INFERENCE_ZEN_API_KEY',
   morph: 'top up Morph or rotate PT_INFERENCE_MORPH_API_KEY',
   google: 'check the Google AI Studio project and PT_INFERENCE_GOOGLE_API_KEY',
+  bedrock: 'check the Bedrock API key (IAM user platinum-inference-<lane>) and PT_INFERENCE_BEDROCK_API_KEY',
   inworld: 'check the Inworld workspace and PT_INFERENCE_INWORLD_API_KEY',
   openrouter: 'renew the OpenRouter account or remove PT_INFERENCE_OPENROUTER_API_KEY',
   groq: 'remove PT_INFERENCE_GROQ_API_KEY (Groq is not a vendor)',
@@ -218,10 +219,10 @@ export function inferenceVendorAlerts(probes: VendorProbe[], refusals: TrafficRe
   const unusable = new Set(probes.filter((p) => p.verdict === 'refused' || p.verdict === 'unconfigured').map((p) => p.upstream as string));
   for (const upstream of refusedBy.keys()) unusable.add(upstream);
   const thin: string[] = [];
-  for (const m of [...INFERENCE_MODELS.map((x) => ({ id: x.id, vendors: [...new Set(x.chain.flatMap((s) => (s.upstream === 'self' ? [] : [s.upstream])))] })),
-    ...AUDIO_MODELS.map((x) => ({ id: x.id, vendors: [x.upstream, x.fallback.upstream] }))]) {
+  for (const m of [...INFERENCE_MODELS.map((x) => ({ id: x.id, vendors: [...new Set(x.chain.flatMap((s) => (s.upstream === 'self' ? [] : [s.upstream])))], min: x.singleVendor ? 1 : MIN_VENDORS_PER_MODEL })),
+    ...AUDIO_MODELS.map((x) => ({ id: x.id, vendors: [x.upstream, x.fallback.upstream], min: MIN_VENDORS_PER_MODEL }))]) {
     const usable = m.vendors.filter((v) => !unusable.has(v));
-    if (usable.length < MIN_VENDORS_PER_MODEL) thin.push(`${m.id} (${usable.join('+') || 'no vendor'})`);
+    if (usable.length < m.min) thin.push(`${m.id} (${usable.join('+') || 'no vendor'})`);
   }
   if (thin.length) {
     alerts.push({
