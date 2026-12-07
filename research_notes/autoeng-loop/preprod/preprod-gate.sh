@@ -131,9 +131,15 @@ if [ -z "${GIGA_DIR:-}" ]; then
   for w in apps/web docs skills/platinum ptxp/docs ptxp/prompts ptxp/install.sh reports/experience; do
     git -C "$REPO" cat-file -e "$GIGA_TREE:$w" 2>/dev/null && WEB="$WEB $w"
   done
-  GIGA_PATHS="$GIGA_PATHS$WEB"
+  # The API's own source, for checks that read a list or a constant the control plane ships (verify/giga
+  # checks_browsers_exit_quality.py reads apps/api/src/data/hostingAsns.ts and browsers/exitQuality.ts).
+  # 2026-12-07: without it the gate on 6d00ec5b7 failed Tests and Features on that check's FileNotFoundError.
+  # ~35 MB; a tree staged before this (apps/web present, apps/api absent) is staged again.
+  API=""
+  git -C "$REPO" cat-file -e "$GIGA_TREE:apps/api/src" 2>/dev/null && API=" apps/api/src"
+  GIGA_PATHS="$GIGA_PATHS$WEB$API"
   git -C "$REPO" archive --format=tar "$GIGA_TREE" $GIGA_PATHS | bench "set -e; T=$GIGA_ROOT; G=$GIGA_DIR
-    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
+    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
       rm -rf \$T && mkdir -p \$T/verify && mv \$T.stage/verify/giga \$G && mv \$T.stage/verify/compat \$G/compat
       [ ! -d \$T.stage/packages ] || mv \$T.stage/packages \$T/packages
       for d in apps docs skills ptxp reports; do [ ! -e \$T.stage/\$d ] || mv \$T.stage/\$d \$T/\$d; done
