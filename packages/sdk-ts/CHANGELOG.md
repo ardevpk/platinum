@@ -13,14 +13,16 @@
   client made per call still routes a sandbox another client created. Answers from inside a sandbox
   (files, processes, exec) teach nothing.
 - Hosts come only from `GET /v1/regions` (`RegionInfo.api_url`) and a seed, `KNOWN_REGIONAL_HOSTS`
-  (exported): the default host or a name under it. A row's `api_url` only picks among those.
+  (exported): the default host or a name under it, on its default port. A row's `api_url` only picks
+  among those, and a sandbox handle pins only to one of them while routing is on.
 - On only for the default API URL. Any other `apiUrl` keeps every call on it; `regionalRouting: false`
   or `PLATINUM_REGIONAL_ROUTING=0` turns it off (sandbox handles still pin to `api_url`, as in 0.10.1).
 - A call a regional host cannot serve goes to the default host once, within the call's deadline: a
   transport failure (the host is then skipped for 5 minutes; the call is resent only if it never reached
   the server or is idempotent), a 5xx without a Platinum error code on an idempotent call unless the
   answer said not to retry, or a 404 saying the sandbox or browser is not on a host the SDK picked from
-  its map. A create's 404, a handle's 404 and a client-side timeout stand.
+  its map. A create's 404, a handle's 404 and a client-side timeout stand, and a call the caller's own
+  signal ended is neither resent nor retried, nor held against the host.
 
 ## 0.10.1
 
