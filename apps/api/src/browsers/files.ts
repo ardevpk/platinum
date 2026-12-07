@@ -196,6 +196,17 @@ export const uploadFileMax = () => UPLOAD_FILE_MAX;
 const PARTS_DIR = `${FILES_DIR}/parts`;
 /** Parts written at a time. */
 const PART_CONCURRENCY = 3;
+/**
+ * The part size of a raw upload written while its body still arrives: a part goes to the guest once the
+ * spool holds this many bytes, whatever larger single write the transport allows. A deployment that raises
+ * PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES (the load lane runs 128 MiB) would otherwise send every upload under
+ * the 100 MiB cap as one write after its whole body.
+ */
+export const RECEIVING_PART_BYTES = 16 * 2 ** 20;
+/** The part size for a body written while it arrives: RECEIVING_PART_BYTES, or one transport write if smaller. */
+export function receivingPartBytes(): number {
+  return Math.min(maxWriteFilePayloadBytes(), RECEIVING_PART_BYTES);
+}
 const JOIN_TIMEOUT_MS = 120_000;
 
 /** The byte ranges `size` splits into, each at most `partBytes`. */
@@ -267,6 +278,8 @@ async function writeInParts(
 export async function putUpload(
   auth: AuthCtx, id: string, rawName: string, size: number, sha256: string | Promise<string>,
   body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal?: AbortSignal,
+  /** Parts of at most this size (a body written while it arrives: receivingPartBytes()); default one transport write. */
+  partBytes?: number,
 ): Promise<BrowserUpload> {
   const name = fileName(rawName);
   if (!name) throw badName();
@@ -284,7 +297,7 @@ export async function putUpload(
         + 'Delete some first (DELETE /v1/browsers/:id/uploads/:name).');
     }
     const path = `${UPLOAD_DIR}/${name}`;
-    const one = maxWriteFilePayloadBytes();
+    const one = Math.min(maxWriteFilePayloadBytes(), partBytes ?? Infinity);
     // `sha256` settles once the whole body is in and checked: no file becomes the browser's before that.
     if (size <= one) {
       const checked = await sha256;

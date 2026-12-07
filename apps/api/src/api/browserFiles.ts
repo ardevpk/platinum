@@ -20,7 +20,7 @@ import { acquireBodyTransfer, BODY_BUDGET_WAIT_MS, BodyBudgetExhausted } from '.
 import {
   spoolFileUpload, FileUploadLengthMismatch, FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, type FileUploadSpool,
 } from '../fileUploadSpool';
-import { FileTooLargeToRead, maxWriteFilePayloadBytes, WriteTooLargeForTransport } from '../invmAgent';
+import { FileTooLargeToRead, WriteTooLargeForTransport } from '../invmAgent';
 import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { BrowserError } from '../browsers/service';
 // One namespace: route tests mock this module with only what they use.
@@ -181,11 +181,14 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       // Checked before the body is read: a browser that is not there, not running or not the caller's.
       await files.ownSandbox(auth, id);
-      // A raw body over one transport write goes up in parts. Each part goes to the guest as soon as the spool holds
-      // it, while the rest of the body still arrives: the guest's writes no longer wait for the whole body (about
-      // 1 s of a 100 MB upload). The parts stay in the guest's parts directory until the join, and a failed upload
-      // removes them, so the browser never sees a partial file.
-      if (!boundary && declared !== null && declared > maxWriteFilePayloadBytes()) {
+      // A raw body over one part (files.receivingPartBytes(), 16 MiB) goes up in parts. Each part goes to the guest as
+      // soon as the spool holds it, while the rest of the body still arrives: the guest's writes no longer wait for the
+      // whole body (about 1 s of a 100 MB upload). The part size does not follow a larger transport write (128 MiB on
+      // the load lane), which would leave every upload under the cap one write after its whole body. The parts stay in
+      // the guest's parts directory until the join, and a failed upload removes them, so the browser never sees a
+      // partial file.
+      const partBytes = files.receivingPartBytes();
+      if (!boundary && declared !== null && declared > partBytes) {
         const progress = spoolProgress();
         // The body's failure stops the guest side at once: no lock taken, no further part written.
         const bodyFailed = new AbortController();
@@ -194,7 +197,7 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const sha256 = spooling.then((whole) => sha256Of(fileRange(whole.path, 0, whole.size)));
         sha256.catch(() => {});
         const signal = AbortSignal.any([c.req.raw.signal, bodyFailed.signal]);
-        const writing = files.putUpload(auth, id, asked!, declared, sha256, async (a, b) => fileRange(await progress.waitFor(b), a, b), signal);
+        const writing = files.putUpload(auth, id, asked!, declared, sha256, async (a, b) => fileRange(await progress.waitFor(b), a, b), signal, partBytes);
         const [spooled, written] = await Promise.allSettled([spooling, writing]);
         if (spooled.status === 'fulfilled') spool = spooled.value;
         // The body's own failure (a disconnect, a length mismatch) is the answer, not what it did to the parts.
