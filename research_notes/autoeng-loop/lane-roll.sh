@@ -634,6 +634,16 @@ echo "PASS roll $CP_WANT" > "$D/status"
 
 # ── 4. proof, same lock ─────────────────────────────────────────────────────
 if [ "$PROOF" = 1 ]; then
+  # What runs stopped mid-check left behind, swept under the lane lock, before this proof makes anything of its
+  # own: with the lock held no other giga run is live, so a run older than 30 min is a leftover. 2026-12-07 the
+  # gates stopped by hand had left 309 sandboxes in 12 lane orgs, 37 of them running (260 GB of the giga org's
+  # 367 GB), and flow.fork_fanout_5 failed the gate on the org's RAM cap (429 org resource pool exhausted).
+  # Never fatal: a failed sweep leaves the lane as it was, and the proof judges the candidate as before.
+  if ( cd "$GIGA" && python3 giga.py sweep --help >/dev/null 2>&1 ); then
+    log "sweep: giga leftovers older than 30 min (lane lock held)"
+    ( cd "$GIGA" && timeout 600 python3 giga.py sweep --target lane --older-min 30 2>&1 | grep -vE '^swept ' | tail -3 ) \
+      || log "sweep: failed (exit $?); the proof runs on the lane as it is"
+  fi
   log "proof: giga correctness (light, --parallel ${PT_PROOF_PARALLEL:-4}) from $GIGA"
   gr=0
   # One proof, one file: giga --out appends, and a re-roll of the same commit (a re-gate) otherwise reads the
