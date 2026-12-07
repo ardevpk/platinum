@@ -1380,6 +1380,8 @@ export const volumes = pgTable('volumes', {
   deletionStartedAt: timestamp('deletion_started_at', { withTimezone: true }),
   deletionCompletedAt: timestamp('deletion_completed_at', { withTimezone: true }),
   deletionError: text('deletion_error'),
+  // Read by the runner caches' listing (runners/apiCaches.ts used_bytes).
+  usageBytes: bigint('usage_bytes', { mode: 'number' }).notNull().default(0),
   objectCount: integer('object_count').notNull().default(0),
   generation: integer('generation').notNull().default(1),
   // ── Volumes v1 (type='vol', driver='vold') ──────────────────────────────

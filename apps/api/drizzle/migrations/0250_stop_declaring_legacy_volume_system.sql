@@ -3,7 +3,7 @@
 -- (volume_node_replicas) in db/schema.ts.
 --
 -- Expand-contract: this release only stops the code from naming 41 tables and
--- 53 columns (the drizzle snapshot moves with it, so the next generated
+-- 52 columns (the drizzle snapshot moves with it, so the next generated
 -- migration does not drop them by surprise). The tables and columns stay in the
 -- database until the contract migration in apps/api/migrations drops them, one
 -- release later, so a control plane still on the previous build keeps working.

@@ -59,21 +59,19 @@ describe('the bounded RPO is on by default', () => {
 
   test('a format 2 single writer under the RPO gets the soft index, so a slow inline index cannot hold its saves past the target', async () => {
     // Chunked root disk and chunked work volume: on by default with the RPO.
-    expect(mountPolicy(ORG, 14, true, 2).asyncIndex).toBe(true);
-    expect(mountPolicy(ORG, 14, false, 2, true).asyncIndex).toBe(true);
-    // Format 1 commits with no index at all under asyncIndex: unchanged, still the org flag's.
-    expect(mountPolicy(ORG, 14, true, 1).asyncIndex).toBe(undefined);
+    expect(mountPolicy(ORG, 14, true).asyncIndex).toBe(true);
+    expect(mountPolicy(ORG, 14, false, true).asyncIndex).toBe(true);
     // A shared mount and an old host: never.
-    expect(mountPolicy(ORG, 14, false, 2).asyncIndex).toBe(undefined);
-    expect(mountPolicy(ORG, 11, true, 2).asyncIndex).toBe(undefined);
+    expect(mountPolicy(ORG, 14, false, false).asyncIndex).toBe(undefined);
+    expect(mountPolicy(ORG, 11, true).asyncIndex).toBe(undefined);
     // The org's switches still win: async index off, or the RPO off.
     for (const o of [{ volAsyncIndex: false }, { volRpo: false }]) {
       await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: o } }]);
-      try { expect(mountPolicy(ORG, 14, true, 2).asyncIndex).toBe(undefined); } finally { await seed(); }
+      try { expect(mountPolicy(ORG, 14, true).asyncIndex).toBe(undefined); } finally { await seed(); }
     }
     // So does the global flag, when stored off.
     await seed([{ key: K.VOL_ASYNC_INDEX, value: false }]);
-    try { expect(mountPolicy(ORG, 14, true, 2).asyncIndex).toBe(undefined); } finally { await seed(); }
+    try { expect(mountPolicy(ORG, 14, true).asyncIndex).toBe(undefined); } finally { await seed(); }
   });
 
   test('a writable home (drive) mount carries it, without the older cliff; a read-only view does not', () => {

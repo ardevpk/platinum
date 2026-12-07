@@ -1,5 +1,5 @@
 {
-  "id": "69a1bd7d-8677-4b27-8694-c532bdda1721",
+  "id": "4749d0ab-fd1f-41e7-a4a0-f84b8ca92b5c",
   "prevId": "0e4ec017-0e38-48b5-99ef-9dbe7531e95f",
   "version": "7",
   "dialect": "postgresql",
@@ -21588,6 +21588,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "usage_bytes": {
+          "name": "usage_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "object_count": {
           "name": "object_count",
