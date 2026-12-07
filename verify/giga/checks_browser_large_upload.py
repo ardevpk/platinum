@@ -7,7 +7,7 @@ one write (the load lane, production: 128 MiB) it is one write that follows the 
 (writeWhileArriving, movePartCmd). Either way the guest's file appears in the parts folder while the body arrives.
 It must answer 201 with the bytes' sha256; the guest's file must hash the same and be listed, and nothing may be
 left in the parts folder. Then a 40 MB body that stops half way: the check holds the connection open until the
-guest has a file of it in the parts folder, then closes it. Within 30 s nothing of that body may be in the guest
+guest has a file of it in the parts folder, then closes it (bytes, not just an opened file: a guest write opens its file before any data). Within 30 s nothing of that body may be in the guest
 (no part, no file), it may not be listed, and that must still hold 3 s later. On a target reached directly
 (http://, the PR and load lanes) a part must reach the guest before the cut; behind an edge that buffers request
 bodies none can, which is noted and not a failure. Measured: the 40 MB upload.
@@ -34,6 +34,15 @@ def browsers_files_large_upload(ctx):
     left); a 40 MB body that stops half way leaves no part and no file in the guest and is not listed."""
     with browsers_on(ctx), failure_metric(ctx):
         _large_upload(ctx)
+
+
+def _part_bytes(ctx, sid):
+    """Bytes in the guest's parts folder: what has reached the guest of a write, not just a file it opened."""
+    out, _, _ = ctx.exec(sid, f"stat -c %s {PARTS_DIR}/* 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}'", timeout_ms=60000, check_rc=False)
+    try:
+        return int(str(out).strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Fail(f"could not read the guest's parts folder: {str(out)[:200]}")
 
 
 def _guest(ctx, sid, name):
@@ -106,7 +115,7 @@ def _large_upload(ctx):
         try:
             t0, seen = clock(), 0
             while clock() - t0 < PART_WAIT_S and not seen:
-                seen = _guest(ctx, sid, cut)[0]
+                seen = _part_bytes(ctx, sid)
                 if not seen:
                     time.sleep(0.5)
         finally:

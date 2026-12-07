@@ -217,11 +217,12 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       // Checked before the body is read: a browser that is not there, not running or not the caller's.
       await files.ownSandbox(auth, id);
-      // A raw body over one part (files.receivingPartBytes(), 16 MiB) goes up in parts. Each part goes to the guest as
-      // soon as the spool holds it, while the rest of the body still arrives: the guest's writes no longer wait for the
-      // whole body (about 1 s of a 100 MB upload). The part size does not follow a larger transport write (128 MiB on
-      // the load lane), which would leave every upload under the cap one write after its whole body. The parts stay in
-      // the guest's parts directory until the join, and a failed upload removes them, so the browser never sees a
+      // A raw body over one part (files.receivingPartBytes(), 16 MiB) is written to the guest while it still arrives,
+      // instead of after the whole body (about 1 s of a 100 MB upload). On a transport whose single write is 16 MiB
+      // (Dev) it goes up in parts, each sent once the spool holds it, joined at the end. On one that takes the whole
+      // body in one write (128 MiB: the load lane, production) it is one write that follows the spool, renamed into
+      // place (files.ts writeWhileArriving): no join, no copy. Either way the file stays in the guest's parts
+      // directory until the body is in and checked, and a failed upload removes it, so the browser never sees a
       // partial file.
       const partBytes = files.receivingPartBytes();
       if (!boundary && declared !== null && declared > partBytes) {

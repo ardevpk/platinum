@@ -65,9 +65,10 @@ const partFiles = new Map<string, Uint8Array>();
 /** Part writes the guest has begun (each reads its whole range first, then takes `writeMs`). */
 let partWritesStarted = 0;
 const joins: number[] = [];
-/** Whole-body parts renamed into place (files.ts writeWhileArriving), and streamed whole-body writes to fail. */
+/** Whole-body parts renamed into place (files.ts writeWhileArriving); bytes the guest got for them; how the next one fails. */
 const moves: string[] = [];
-let failWholeWrites = 0;
+let wholeBytesReceived = 0;
+let failWholeWrite: null | 'transport' | 'guest' = null;
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const answer = (o: object) => ({ ok: true, exit_code: (o as any).ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
 const realInvm = await import('../invmAgent');
@@ -129,8 +130,27 @@ mock.module('../invmAgent', () => ({
   },
   writeFileStream: async (sid: string, path: string, body: ReadableStream<Uint8Array>, size: number) => {
     if (path.startsWith('/var/lib/pt-browser-files/parts/')) partWritesStarted++;
-    if (path.endsWith('-whole') && failWholeWrites > 0) { failWholeWrites--; await body.cancel(); throw new Error('write_file: no ack'); }
-    const b = new Uint8Array(await new Response(body).arrayBuffer());
+    const fail = path.endsWith('-whole') ? failWholeWrite : null;
+    if (fail) failWholeWrite = null;
+    // Read as the guest does, chunk by chunk; a write that breaks leaves what arrived, as a real one does.
+    const chunks: Uint8Array[] = [];
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        if (path.endsWith('-whole')) wholeBytesReceived += value.length;
+        if (fail) {
+          await reader.cancel();
+          throw new Error(fail === 'transport' ? 'vsock write_file: not done within 300000 ms' : 'write_file: no space left on device');
+        }
+      }
+    } catch (e) {
+      if (path.startsWith('/var/lib/pt-browser-files/parts/')) partFiles.set(path, Buffer.concat(chunks));
+      throw e;
+    }
+    const b = new Uint8Array(Buffer.concat(chunks));
     await Bun.sleep(writeMs);
     expect(b.length).toBe(size);
     // No single write is over what the host transport carries.
@@ -433,10 +453,12 @@ dbTest('with the transport\'s single write raised to 128 MiB (the load lane), a 
   const big = wide();
   const started = partWritesStarted;
   const [joinsBefore, movesBefore] = [joins.length, moves.length];
+  const received = wholeBytesReceived;
   let writingWhileReceiving = false;
   writeMax = 128 * 2 ** 20 - 4096;
   try {
-    const body = heldBody(big, 16 * 2 ** 20, () => (writingWhileReceiving = partWritesStarted > started));
+    // Released only once the guest holds the first 16 MiB: bytes, not just an opened write.
+    const body = heldBody(big, 16 * 2 ** 20, () => (writingWhileReceiving = wholeBytesReceived - received >= 16 * 2 ** 20));
     const res = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=wide.bin`, { body, headers: { 'content-length': String(big.length) }, duplex: 'half' } as RequestInit);
     expect(res.status).toBe(201);
     expect(await res.json()).toMatchObject({ name: 'wide.bin', size: big.length, sha256: sha(big) });
@@ -450,7 +472,7 @@ dbTest('with the transport\'s single write raised to 128 MiB (the load lane), a 
   } finally { writeMax = null; }
 }, 60_000);
 
-dbTest('behind a 128 MiB transport, a body that ends short is a length mismatch and leaves no part and no file; a streamed write that fails while the body is fine is written again from the whole body', async () => {
+dbTest('behind a 128 MiB transport, a body that ends short is a length mismatch and leaves no part and no file; a streamed write the transport gives up on is written again from the whole body; one the guest refuses is not', async () => {
   const b = await newBrowser({ name: 'files-wide-short' });
   const big = wide();
   writeMax = 128 * 2 ** 20 - 4096;
@@ -465,16 +487,25 @@ dbTest('behind a 128 MiB transport, a body that ends short is a length mismatch 
     expect(partFiles.size).toBe(0);
 
     // The transport gives up on the streamed write (its 300 s ceiling, a slow client): the whole body is written again.
-    failWholeWrites = 1;
+    failWholeWrite = 'transport';
     const movesBefore = moves.length;
     const again = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=again.bin`, { body: big, headers: { 'content-length': String(big.length) } });
     expect(again.status).toBe(201);
     expect(await again.json()).toMatchObject({ name: 'again.bin', size: big.length, sha256: sha(big) });
     expect(sha(disk(b.sandbox_id).uploads.get('again.bin')!)).toBe(sha(big));
-    expect(failWholeWrites).toBe(0);
+    expect(failWholeWrite).toBeNull();
     expect(moves.length).toBe(movesBefore + 1);
     expect(partFiles.size).toBe(0);
-  } finally { writeMax = null; failWholeWrites = 0; }
+
+    // The guest refuses the write (a full disk): that is the answer, with no second write and nothing left behind.
+    failWholeWrite = 'guest';
+    const writes = partWritesStarted;
+    const refused = await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=full.bin`, { body: big, headers: { 'content-length': String(big.length) } });
+    expect(refused.status).toBeGreaterThanOrEqual(500);
+    expect(partWritesStarted).toBe(writes + 1);
+    expect(disk(b.sandbox_id).uploads.has('full.bin')).toBe(false);
+    expect(partFiles.size).toBe(0);
+  } finally { writeMax = null; failWholeWrite = null; }
 }, 60_000);
 
 dbTest('a raw upload over one transport write whose body ends short is a length mismatch, and no part is left behind, not even one still being written', async () => {

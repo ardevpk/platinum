@@ -104,7 +104,7 @@ test('the move step: a whole-body part is renamed over the file (same inode, not
     // A browser's first upload: no upload has made its directory yet.
     const dest = join(dir, 'uploads', 'up loaded "x".bin');
     const part = join(dir, 'w-whole');
-    writeFileSync(part, 'WHOLE');
+    writeFileSync(part, 'WHOLE', { mode: 0o600 });
     const before = inode(part);
     expect(run(movePartCmd(dest, part))).toEqual({ ok: true });
     expect(readFileSync(dest, 'utf8')).toBe('WHOLE');

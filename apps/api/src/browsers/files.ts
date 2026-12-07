@@ -229,7 +229,6 @@ export function joinPartsCmd(dest: string, joined: string, parts: string[]): str
   return ['sh', '-c', script, 'join', dest, joined, ...parts];
 }
 
-/** Write `size` bytes as parts no larger than one transport write, then join them into `dest` in the guest. */
 /** The guest step that renames one whole-body part into `dest` (one filesystem: no copy), its folder made first. */
 export function movePartCmd(dest: string, part: string): string[] {
   const script = 'dest=$1; part=$2; '
@@ -257,8 +256,11 @@ async function writeWhileArriving(
     try {
       await writeFileStream(sid, part, follow(0, size), size, 0o600, 120_000, signal);
     } catch (e) {
-      // The body failed (the route aborts `signal` with its error) or the caller left: nothing more is written.
-      if (signal?.aborted) throw e;
+      // The body failed (the route aborts `signal` with its error) or the caller left: nothing more is written. The
+      // guest refusing the write (a full disk) is its answer too; only the transport giving up (`vsock write_file`:
+      // no progress, past its ceiling, no ack) is worth a second write once the whole body is here.
+      if (signal?.aborted || !(e instanceof Error) || !e.message.startsWith('vsock write_file')) throw e;
+      console.warn(`[browser-files] the streamed write of a ${size}-byte upload failed; writing it again from the whole body: ${e.message}`);
       streamed = false;
     }
     sha256 = await checked;
@@ -267,10 +269,17 @@ async function writeWhileArriving(
     await execInvm(sid, ['rm', '-f', '--', part], STEP_TIMEOUT_MS).catch(() => {});
     throw e;
   }
-  await step(sid, movePartCmd(dest, part), STEP_TIMEOUT_MS);
+  try {
+    await step(sid, movePartCmd(dest, part), STEP_TIMEOUT_MS);
+  } catch (e) {
+    // The step removes the part itself when the move fails; this covers a step that never reached the guest.
+    await execInvm(sid, ['rm', '-f', '--', part], STEP_TIMEOUT_MS).catch(() => {});
+    throw e;
+  }
   return sha256;
 }
 
+/** Write `size` bytes as parts no larger than one transport write, then join them into `dest` in the guest. */
 async function writeInParts(
   sid: string, dest: string, size: number, partBytes: number,
   body: (start: number, end: number) => Promise<ReadableStream<Uint8Array>>, signal: AbortSignal | undefined,
