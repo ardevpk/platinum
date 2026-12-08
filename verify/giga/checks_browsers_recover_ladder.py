@@ -137,3 +137,48 @@ def _loads(ctx, sid):
 
 def _agent_log(ctx, sid):
     return ctx.exec(sid, "grep -a '\\[pt-captcha\\] recover' /var/log/pt-app.log | tail -4 | cut -c1-200")[0].strip().replace("\n", " | ")[:600]
+
+
+# The lane has no residential proxy provider, so browsers.recover_ladder (a managed browser whose first page an
+# edge refuses) skips there on every gate. What the lane can prove is the grant itself: the two per-org switches the
+# ladder runs under, set and read back, a non-boolean refused, the old values put back (as browsers.exit_quality_switch
+# for the exit filter).
+_LADDER_FIELDS = ("browserBlockRecovery", "browserBlockLadder")
+
+
+@check("browsers.recover_ladder_switch", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_recover_ladder_switch(ctx):
+    """The exit ladder's per-org switches: browserBlockRecovery and browserBlockLadder set and read back together, a non-boolean refused, the old values back."""
+    from checks_browsers import _operator_key
+    from checks_browser_proxy_targeting import _org
+    import gutil as g
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target: the exit ladder is turned on per org by an override")
+    org = _org(ctx)
+
+    def patch(body):
+        code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", body, retry_503=False,
+                             headers={"Authorization": f"Bearer {admin}"})
+        return code, b if isinstance(b, dict) else {"raw": str(b)[:200]}
+
+    code, r = patch({"set": {f: True for f in _LADDER_FIELDS}})
+    if code != 200 or not r.get("ok"):
+        raise Fail(f"PATCH org-overrides {{set: browserBlockRecovery, browserBlockLadder true}} -> {code}: {str(r)[:200]}")
+    old = {f: (r.get("old") or {}).get(f) for f in _LADDER_FIELDS}
+    try:
+        entry = r.get("entry") or {}
+        if any(entry.get(f) is not True for f in _LADDER_FIELDS):
+            raise Fail(f"the org's override entry does not read both switches true after the PATCH: {str(entry)[:200]}")
+        code, bad = patch({"set": {"browserBlockLadder": "yes"}})
+        if code != 400:
+            raise Fail(f"a non-boolean browserBlockLadder was not refused: {code} {str(bad)[:200]}")
+    finally:
+        back_set = {f: v for f, v in old.items() if isinstance(v, bool)}
+        back_unset = [f for f, v in old.items() if not isinstance(v, bool)]
+        code, back = patch({**({"set": back_set} if back_set else {}), **({"unset": back_unset} if back_unset else {})})
+        if code != 200 or not back.get("ok"):
+            raise Fail(f"the org overrides {', '.join(_LADDER_FIELDS)} were not restored: {code} {str(back)[:200]}")
+        got = {f: (back.get("entry") or {}).get(f) for f in _LADDER_FIELDS}
+        if got != {f: (v if isinstance(v, bool) else None) for f, v in old.items()}:
+            raise Fail(f"after the restore the org reads {got}, not {old}")
