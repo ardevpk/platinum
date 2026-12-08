@@ -2132,6 +2132,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/source/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVSourceCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/source/sync": {
         parameters: {
             query?: never;
@@ -3726,9 +3742,9 @@ export interface components {
             /** @description vsr_<ulid> */
             id: string;
             /** @enum {string} */
-            direction: "import" | "export";
+            direction: "import" | "export" | "verify";
             /** @enum {string} */
-            state: "queued" | "running" | "done" | "failed";
+            state: "queued" | "running" | "done" | "failed" | "canceled";
             created_at: string;
             started_at?: string | null;
             finished_at?: string | null;
@@ -3739,7 +3755,18 @@ export interface components {
             skipped?: number;
             /** @description Changed in both the bucket and the volume since the last sync; neither side was written. */
             conflicts: number;
+            /** @description Copies that failed; for a verify run, objects missing from the volume or different in size or content. */
             failed?: number;
+            /** @description Objects of the bucket listing an import or verify has gone through. */
+            scanned?: number;
+            /** @description The listed sizes of those objects. */
+            scanned_bytes?: number;
+            /** @description A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped. */
+            resumable?: boolean;
+            /** @description A verify run's counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed. */
+            summary?: {
+                [key: string]: number;
+            };
             problems?: {
                 path: string;
                 reason: string;
@@ -3761,7 +3788,7 @@ export interface components {
             /** @description Keys under it are the volume files; empty for the whole bucket. */
             prefix: string;
             /** @enum {string} */
-            state: "importing" | "exporting" | "ready" | "error";
+            state: "importing" | "exporting" | "verifying" | "ready" | "error";
             error?: {
                 code?: string;
                 message?: string;
@@ -3779,10 +3806,12 @@ export interface components {
             prefix?: string;
             /** @description Default us-east-1 for aws, auto otherwise. */
             region?: string;
-            /** @description https origin; r2 and custom only. */
+            /** @description r2: the https account origin. custom: an https origin, optionally with the path the S3 API is served under (https://host/storage/v1/s3). */
             endpoint?: string;
             access_key_id: string;
             secret_access_key: string;
+            /** @description Temporary credentials' session token; sealed with the keys. */
+            session_token?: string;
         };
         /** @description A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it. */
         LegacyVolume: {
@@ -12053,6 +12082,53 @@ export interface operations {
             };
         };
     };
+    postV1VolumesVSourceCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSourceRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1VolumesVSourceSync: {
         parameters: {
             query?: never;
@@ -12066,10 +12142,13 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
+                     * @description verify compares the bucket with the volume (count, size, MD5 or SHA-256) and writes neither.
                      * @default import
                      * @enum {string}
                      */
-                    direction?: "import" | "export";
+                    direction?: "import" | "export" | "verify";
+                    /** @description import only: continue the last failed or cancelled import from where it stopped. */
+                    resume?: boolean;
                 };
             };
         };
