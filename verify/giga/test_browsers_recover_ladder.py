@@ -54,5 +54,24 @@ class LadderPage(unittest.TestCase):
             self.assertEqual(f.read().split(), ["1", "2", "3"])
 
 
+class LadderConfig(unittest.TestCase):
+    """ladder_config reads the agent config apps/api/src/browsers/captcha.ts agentConfig writes."""
+
+    def test_ladder_on(self):
+        cfg = c.ladder_config('{"endpoint":"https://x","token":"t","mode":"auto","wait":{},"recover":true,"recover_switches":3,"recover_budget_ms":8000}')
+        self.assertEqual(cfg, {"recover": True, "switches": 3, "budget_ms": 8000})
+
+    def test_recovery_alone(self):
+        cfg = c.ladder_config('{"mode":"auto","recover":true}')
+        self.assertEqual(cfg, {"recover": True, "switches": None, "budget_ms": None})
+
+    def test_no_recovery(self):
+        self.assertEqual(c.ladder_config('{"mode":"auto"}')["recover"], False)
+
+    def test_missing_or_garbled(self):
+        for text in ("", "not json", "[1]"):
+            self.assertEqual(c.ladder_config(text), {"recover": None, "switches": None, "budget_ms": None})
+
+
 if __name__ == "__main__":
     unittest.main()

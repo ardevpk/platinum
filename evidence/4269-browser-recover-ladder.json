@@ -67,11 +67,18 @@
   },
   {
    "id": "verify/giga/checks_browsers_recover_ladder.py::browsers.recover_ladder",
-   "kind": "giga",
+   "kind": "e2e",
    "command": "~/.cache/browser-walls-fp/pr2/giga-flow-dev.ts RUNS=3: the check's page (its _SITE, served in the guest on a new *.localhost name) and flow against Dev, one browser with this commit's agent and the ladder's config written into its guest (Dev's control plane runs main, and the check's grant step needs the target's operator credential), one with main's agent",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "With main's agent as Dev deploys it: still refused after 30 s, 1 exit move, 2 loads (3 of 3). With this commit's agent: served in 14-16 s after 2-3 exit moves, 3 loads (3 of 3)"
+  },
+  {
+   "id": "verify/giga/checks_browsers_recover_ladder.py::browsers.recover_ladder_grant",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --check browsers.recover_ladder_grant",
+   "result": "pass",
+   "fails_without_change": false
   },
   {
    "id": "verify/giga/test_browsers_recover_ladder.py (the check's page served by node on loopback: two document loads refused as Akamai's edge, the third served, subresources not counted)",
@@ -96,8 +103,8 @@
    "why": "Dev runs main until this merges; those are proven by blockRecovery.test.ts and blockRecovery.int.test.ts (real Postgres). After merge: the org-override grant and the same runs without writing the agent in by hand"
   },
   {
-   "what": "dynamic test browsers.recover_ladder through its own grant step on the lane",
-   "why": "it grants browserBlockRecovery and browserBlockLadder with the target's operator credential; its page and flow ran on Dev through the same steps with the agent written in by hand, and the whole check runs on the lane from this PR's giga"
+   "what": "browsers.recover_ladder as a release-gate dynamic test",
+   "why": "it needs a managed residential proxy and the load lane has none: from 6d00ec5b7 (2026-12-07) every gate skipped it (400 residential_proxy_unavailable) and failed Features. recover_ladder_grant needs no proxy."
   },
   {
    "what": "pre-prod gate on this head",

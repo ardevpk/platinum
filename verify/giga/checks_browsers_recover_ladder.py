@@ -14,6 +14,7 @@ moved). Without it (browserBlockRecovery alone, one switch a site) the page is s
 switch. A target with no residential provider, or no operator credential to grant the switches, skips.
 """
 import base64
+import json
 import os
 import time
 
@@ -35,6 +36,7 @@ http.createServer((req, res) => {
 }).listen(PORT, '127.0.0.1', () => fs.writeFileSync('/tmp/giga-ladder.ready', 'ok'));
 """.replace("PORT", str(PORT))
 _LADDER_ON = "grep -c '\"recover_switches\":3' /var/lib/pt-browser-launch/captcha.json 2>/dev/null || true"
+_AGENT_CONFIG = "cat /var/lib/pt-browser-launch/captcha.json 2>/dev/null || true"
 
 
 @check("browsers.recover_ladder", "browsers", kind="correctness", cost="heavy", serial=True)
@@ -69,6 +71,68 @@ def browsers_recover_ladder(ctx):
                 ctx.metric("browsers_recover_ladder_without", "still refused after 30 s, one switch")
             finally:
                 ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+
+
+@check("browsers.recover_ladder_grant", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_recover_ladder_grant(ctx):
+    """The org's browserBlockLadder grant reaches a new browser's CAPTCHA agent: with it the agent's config carries recovery
+    and 3 switches within a budget; with recovery alone, recovery and no ladder. Needs no residential provider (the browser
+    has no managed proxy), so it runs where browsers.recover_ladder skips."""
+    with browsers_on(ctx), failure_metric(ctx):
+        for ladder in (True, False):
+            with _granted(ctx, {"captchaSolving": True, "browserBlockRecovery": True, "browserBlockLadder": ladder}):
+                bid, cfg = _create_plain(ctx, ladder)
+                try:
+                    if not cfg["recover"]:
+                        raise Fail(f"browserBlockRecovery granted, but the agent's config has no recover: {cfg}")
+                    if ladder and not (cfg["switches"] == 3 and (cfg["budget_ms"] or 0) > 0):
+                        raise Fail(f"browserBlockLadder granted, but the agent's config is {cfg} (want 3 switches and a budget)")
+                    if not ladder and (cfg["switches"] is not None or cfg["budget_ms"] is not None):
+                        raise Fail(f"browserBlockLadder off, but the agent's config still has the ladder: {cfg}")
+                finally:
+                    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        ctx.metric("browsers_recover_ladder_grant", "ladder on: 3 switches; off: recovery alone")
+
+
+def ladder_config(text):
+    """The recovery fields of the CAPTCHA agent's config (/var/lib/pt-browser-launch/captcha.json): recover, switches,
+    budget_ms; None for each when the file is empty or not JSON."""
+    try:
+        doc = json.loads(text or "")
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict):
+        return {"recover": None, "switches": None, "budget_ms": None}
+    return {"recover": doc.get("recover") is True, "switches": doc.get("recover_switches"), "budget_ms": doc.get("recover_budget_ms")}
+
+
+def _create_plain(ctx, want):
+    """A running browser with captcha "auto" and no proxy whose agent's config has the ladder as `want` (the grants reach
+    every control-plane node within a config refresh, so a create before it is deleted and made again). (id, config)."""
+    end = clock() + SETTLE_S
+    while True:
+        ctx.reserve()
+        code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-ladder-grant-{os.urandom(4).hex()}",
+                                                         "captcha": {"solve": "auto", "max_solves": 1}, "max_duration_minutes": 15},
+                                timeout=240, retry_503=False)
+        mc = made.get("code") if isinstance(made, dict) else None
+        if code == 503 and mc in ("captcha_solving_unavailable", "browser_template_unavailable"):
+            raise Skip(f"this target cannot make the browser: {mc}")
+        sid = made.get("sandbox_id") if isinstance(made, dict) else None
+        if sid:
+            ctx.adopt(sid)
+        if code == 403 and mc == "captcha_solving_not_enabled" and clock() < end:
+            time.sleep(3)
+            continue
+        if code != 201 or not isinstance(made, dict) or made.get("status") != "running" or not sid:
+            raise Fail(f"create -> {code}: {str(mc or made)[:160]}")
+        cfg = ladder_config(ctx.exec(sid, _AGENT_CONFIG)[0])
+        if cfg["recover"] and (cfg["switches"] == 3) == want:
+            return made["id"], cfg
+        ctx.req("DELETE", f"/v1/browsers/{made['id']}", timeout=120)
+        if clock() > end:
+            raise Fail(f"browserBlockRecovery and browserBlockLadder={want} granted, but a create's agent config is {cfg} after {SETTLE_S} s")
+        time.sleep(3)
 
 
 def _create(ctx, want):
