@@ -113,7 +113,7 @@
   },
   {
    "what": "dynamic test browsers.recover_ladder on the lane",
-   "why": "The lane has no residential proxy provider: every pre-prod gate since this merged skipped it (400 residential_proxy_unavailable, 5b834020e through 08b2cec55), which failed the release's Features stage. The gate runs browsers.recover_ladder_switch (the grant the ladder runs under); recover_ladder itself runs where a provider is (Dev, Prod)."
+   "why": "The lane has no residential proxy provider: every gate since this merged skipped it (400 residential_proxy_unavailable), failing Features. The gate runs browsers.recover_ladder_switch (the ladder's grant); recover_ladder runs where a provider is (Dev, Prod)."
   }
  ],
  "rollback": "Turn it off per org: limits.org_overrides[org].browserBlockLadder = false (or unset); new browsers take one exit per site again and the stored memory expires within the hour. Revert the PR to drop the ladder, the memory and the PerimeterX class. No migration.",
