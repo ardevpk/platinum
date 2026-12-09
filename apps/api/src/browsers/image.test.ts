@@ -19,6 +19,7 @@ import {
   kindOfTemplate, proxyListeningCmd, restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, HUMAN_ENV, WM_READY, ZOOM_RESET,
   CAMO_ENV, CHROMIUM_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3, strictStealth,
   DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, CAPTCHA_AGENT_READY, captchaAgentInstallCmd,
+  WEB_CACHE_DIRS, WEB_CACHE_ENV, WEB_CACHE_SEED_BUDGET_S, WEB_CACHE_SEED_DIR, WEB_CACHE_SEED_PASSES, WEB_CACHE_SEED_URLS,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
 import { claimPorts } from '../test/ports';
@@ -580,7 +581,8 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(HEADFUL_EXPANDED).toContain('[ -n "$w" ] || echo "[pt-browser] WARNING: warm-up never answered"');
   // boot_id is read before the image is taken, so every copy of one image shares it.
   expect(HEADFUL_EXPANDED.slice(HEADFUL_EXPANDED.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  cat \/proc\/sys\/kernel\/random\/boot_id >\/dev\/null\n  : >\/run\/pt-browser\/warm\n/);
-  expect(BROWSER_EXPANDED).not.toContain('kill -0 $c');
+  // The headless warm-up's own wait does not end on a dead warm-up (the web cache seed's wait for its exit does).
+  expect(BROWSER_EXPANDED).not.toContain('|| ! kill -0 $c 2>/dev/null ||');
   // The headless supervisor has no display.
   expect(BROWSER_EXPANDED).not.toContain('Xvfb');
   // Both still fit a global template's entrypoint cap (both templates are global), as a
@@ -595,6 +597,140 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(BROWSER_KINDS.headless.route).toBe('/from-spec');
   // Each supervisor holds before Chromium from the guest bundle's hold.sh, not inline.
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) expect(sup).not.toContain('if [ -n "$PT_BROWSER_CAPTURE" ]');
+});
+
+// ── the warm web cache (WEB_CACHE_SEED, WEB_CACHE_INSTALL) ─────────────────
+
+/** The browser user's prefix, as the hold runs it; a test runs the snippet as itself. */
+const AS_BROWSER_TEXT = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups -- ';
+/** The lines of an expanded supervisor from the one starting with `from` to the one starting with `to`, inclusive. */
+function linesBetween(text: string, from: string, to: string): string {
+  const lines = text.split('\n');
+  const a = lines.findIndex((l) => l.startsWith(from));
+  const b = lines.findIndex((l, i) => i >= a && l.startsWith(to));
+  expect(a).toBeGreaterThanOrEqual(0);
+  expect(b).toBeGreaterThanOrEqual(a);
+  return lines.slice(a, b + 1).join('\n');
+}
+
+test('the builder seeds the web cache with its warm-up Chromium, before it kills it, in both templates', () => {
+  for (const [sup, text] of [[BROWSER_SUPERVISOR, BROWSER_EXPANDED], [HEADFUL_SUPERVISOR, HEADFUL_EXPANDED]] as const) {
+    // The seed walker is in the guest bundle, and minified like every other guest program.
+    expect(guestFiles(sup)['web-seed.js']).toContain('Browser.close');
+    const hold = text.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
+    const answered = text.indexOf('until curl -sf -m 1 http://127.0.0.1:9222/json/version', hold);
+    const seed = text.indexOf(`timeout ${WEB_CACHE_SEED_BUDGET_S + 30} node $R/web-seed.js 9222 ${WEB_CACHE_SEED_BUDGET_S} ${WEB_CACHE_SEED_PASSES} 'https://en.wikipedia.org/wiki/Main_Page' `, hold);
+    const killed = text.indexOf('  kill -9 $c\n', hold);
+    const ready = text.indexOf(': >/run/pt-browser/warm', hold);
+    expect(answered).toBeGreaterThan(hold);
+    expect(seed).toBeGreaterThan(answered);
+    expect(killed).toBeGreaterThan(seed);
+    expect(ready).toBeGreaterThan(killed);
+    // Every URL of the list, in order, and nothing else is walked.
+    expect(text.slice(seed).split('\n')[0]).toContain(WEB_CACHE_SEED_URLS.map((u) => `'${u}'`).join(' ') + ' >$R/web-seed.out 2>&1; then');
+    // Kept by the browser user, only the two cache directories of the throwaway profile.
+    expect(text).toContain(`${AS_BROWSER_TEXT}sh -c 'mkdir -m 700 "$1" && mv "$2/Default/Cache" "$1/" && { [ ! -d "$2/Default/Code Cache" ] || mv "$2/Default/Code Cache" "$1/"; }' web-seed ${WEB_CACHE_SEED_DIR} /run/pt-browser/warm-profile`);
+    // Said either way; never fatal.
+    expect(text).toContain('echo "[pt-browser] WARNING: no web cache seed: ');
+  }
+  // Within the capture condition's time with the warm-up's own wait (60 s) and Chromium's close (10 s).
+  expect(60 + WEB_CACHE_SEED_BUDGET_S + 30 + 10).toBeLessThan(BROWSER_TEMPLATE_BUILD.capture_condition.timeoutSec);
+  expect(WEB_CACHE_DIRS).toEqual(['Cache', 'Code Cache']);
+});
+
+/** The builder's seed block, run as this user against `d`: a stand-in walker exiting `walk`, and a
+ *  stand-in Chromium that exits after `lifeS` seconds (Browser.close). */
+async function runSeed(d: string, walk: number, lifeS: number) {
+  const warm = join(d, 'warm-profile'), seedDir = join(d, 'seed');
+  for (const p of ['Default/Cache/index-dir', 'Default/Code Cache/js']) mkdirSync(join(warm, p), { recursive: true });
+  writeFileSync(join(warm, 'Default/Cache/data_0'), 'asset');
+  writeFileSync(join(warm, 'Default/Code Cache/js/index'), 'code');
+  writeFileSync(join(warm, 'Default/Cookies'), 'sid=secret');
+  writeFileSync(join(warm, 'Local State'), '{}');
+  writeFileSync(join(d, 'web-seed.sh'), `echo '{"visited":3,"loaded":3}'; exit ${walk}\n`);
+  const block = linesBetween(BROWSER_EXPANDED, `  rm -rf ${WEB_CACHE_SEED_DIR}`, '  [ -d /var/lib/platinum-browser/web-cache-seed/Cache ] &&')
+    .replaceAll(AS_BROWSER_TEXT, '').replaceAll(WEB_CACHE_SEED_DIR, seedDir).replaceAll('/run/pt-browser/warm-profile', warm)
+    .replace(/node \$R\/web-seed\.js [^>]*>/, 'sh $R/web-seed.sh >');
+  const p = Bun.spawn(['sh', '-c', `R=${d}; sleep ${lifeS} & c=$!\n${block}`], { stdout: 'pipe', stderr: 'pipe' });
+  await p.exited;
+  return { out: await new Response(p.stdout).text(), seedDir };
+}
+
+test('the seed keeps only the HTTP and code caches of the throwaway profile, and only from a walk that loaded and a Chromium that closed', async () => {
+  const d1 = mkdtempSync(join(tmpdir(), 'web-seed-'));
+  const ok = await runSeed(d1, 0, 0.2);
+  expect(ok.out).toContain('[pt-browser] web cache seeded: {"visited":3,"loaded":3}');
+  expect(readdirSync(ok.seedDir).sort()).toEqual(['Cache', 'Code Cache']);
+  expect(readFileSync(join(ok.seedDir, 'Cache/data_0'), 'utf8')).toBe('asset');
+  expect(statSync(ok.seedDir).mode & 0o777).toBe(0o700);
+  // The profile's cookies and state never leave it.
+  expect(existsSync(join(d1, 'warm-profile/Default/Cookies'))).toBe(true);
+  // A walk that loaded nothing keeps no seed.
+  const d2 = mkdtempSync(join(tmpdir(), 'web-seed-'));
+  const failed = await runSeed(d2, 1, 0.2);
+  expect(failed.out).toContain('[pt-browser] WARNING: no web cache seed: ');
+  expect(existsSync(failed.seedDir)).toBe(false);
+  // A Chromium still running 10 s after Browser.close (its cache may be half written) keeps none either.
+  const d3 = mkdtempSync(join(tmpdir(), 'web-seed-'));
+  const open = await runSeed(d3, 0, 30);
+  expect(open.out).toContain('[pt-browser] WARNING: no web cache seed: ');
+  expect(existsSync(open.seedDir)).toBe(false);
+}, 40_000);
+
+/** The release's install line, run as this user on `d`'s seed and profile with the env `env`. */
+function runInstall(d: string, env: Record<string, string>): string {
+  const line = linesBetween(BROWSER_EXPANDED, `  [ "$${WEB_CACHE_ENV}" = 1 ]`, `  [ "$${WEB_CACHE_ENV}" = 1 ]`)
+    .replaceAll(AS_BROWSER_TEXT, '').replaceAll(WEB_CACHE_SEED_DIR, join(d, 'seed')).replaceAll('/var/lib/platinum-browser/profile', join(d, 'profile'));
+  return Bun.spawnSync(['sh', '-c', `${line}\ntrue`], { env: { PATH: process.env.PATH ?? '', ...env } }).stdout.toString();
+}
+function seeded(d: string, code = true) {
+  mkdirSync(join(d, 'seed/Cache'), { recursive: true });
+  writeFileSync(join(d, 'seed/Cache/data_0'), 'asset');
+  if (code) { mkdirSync(join(d, 'seed/Code Cache/js'), { recursive: true }); writeFileSync(join(d, 'seed/Code Cache/js/index'), 'code'); }
+  mkdirSync(join(d, 'profile'), { recursive: true });
+  return d;
+}
+
+test('a released browser starts on the seed only when its create asked for it, and only on an empty profile', () => {
+  // Asked: both directories move into the profile before Chromium starts, and leave the seed.
+  const on = seeded(mkdtempSync(join(tmpdir(), 'web-cache-')));
+  expect(runInstall(on, { [WEB_CACHE_ENV]: '1' })).toContain('[pt-browser] the profile starts with the warm web cache');
+  expect(readFileSync(join(on, 'profile/Default/Cache/data_0'), 'utf8')).toBe('asset');
+  expect(readFileSync(join(on, 'profile/Default/Code Cache/js/index'), 'utf8')).toBe('code');
+  expect(existsSync(join(on, 'seed/Cache'))).toBe(false);
+  // Not asked (the default), or asked with any other value: the profile stays empty, the seed unused.
+  for (const env of [{}, { [WEB_CACHE_ENV]: '0' }, { [WEB_CACHE_ENV]: 'yes' }] as Record<string, string>[]) {
+    const off = seeded(mkdtempSync(join(tmpdir(), 'web-cache-')));
+    expect(runInstall(off, env)).toBe('');
+    expect(readdirSync(join(off, 'profile'))).toEqual([]);
+    expect(existsSync(join(off, 'seed/Cache/data_0'))).toBe(true);
+  }
+  // A profile that already has its Default directory keeps it as it is.
+  const used = seeded(mkdtempSync(join(tmpdir(), 'web-cache-')));
+  mkdirSync(join(used, 'profile/Default'));
+  writeFileSync(join(used, 'profile/Default/Cookies'), 'mine');
+  expect(runInstall(used, { [WEB_CACHE_ENV]: '1' })).toBe('');
+  expect(readdirSync(join(used, 'profile/Default'))).toEqual(['Cookies']);
+  // No seed (a failed seed, or a cold boot's disk): nothing, and no error.
+  const none = mkdtempSync(join(tmpdir(), 'web-cache-'));
+  mkdirSync(join(none, 'profile'));
+  expect(runInstall(none, { [WEB_CACHE_ENV]: '1' })).toBe('');
+  // A seed without a code cache still gives its HTTP cache.
+  const half = seeded(mkdtempSync(join(tmpdir(), 'web-cache-')), false);
+  expect(runInstall(half, { [WEB_CACHE_ENV]: '1' })).toContain('warm web cache');
+  expect(readdirSync(join(half, 'profile/Default'))).toEqual(['Cache']);
+});
+
+test('the install runs after the create env is exported and before the CDP proxy or any Chromium of the browser', () => {
+  for (const text of [BROWSER_EXPANDED, HEADFUL_EXPANDED]) {
+    const exported = text.indexOf('export "$l"');
+    const install = text.indexOf(`  [ "$${WEB_CACHE_ENV}" = 1 ] && [ -d ${WEB_CACHE_SEED_DIR}/Cache ] && ${AS_BROWSER_TEXT}sh -c`);
+    const proxy = text.indexOf('node $R/cdp-proxy.js');
+    const loop = text.lastIndexOf('/usr/bin/chromium $(cat $R/$cf)');
+    expect(install).toBeGreaterThan(exported);
+    expect(proxy).toBeGreaterThan(install);
+    expect(loop).toBeGreaterThan(install);
+  }
 });
 
 // A managed-proxy browser's DNS-over-HTTPS policy (DOH_POLICY): the supervisor writes it when the

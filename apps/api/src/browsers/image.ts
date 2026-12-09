@@ -961,7 +961,7 @@ export function expandedSupervisor(supervisorText: string): string {
   return supervisorText.replace(/^(?:\.|sh) \$R\/([\w-]+\.sh)(\n|$)/gm, (m, name: string) => (f[name] ? `${f[name].replace(/\n?$/, '\n')}` : m));
 }
 // The minifier gives a module that names __dirname or __filename an empty one of its own.
-for (const src of [CDP_PROXY_JS, STEALTH_JS, ORIGIN_GUARD_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS]) {
+for (const src of [CDP_PROXY_JS, STEALTH_JS, ORIGIN_GUARD_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS, guestFile('web-cache-seed.cjs')]) {
   if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
 }
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
@@ -1000,6 +1000,79 @@ const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
 // node too (118 MB): the guest's CDP proxy is node, and a create waits for it to listen; cold, that
 // took 718 ms p50 of a 1.2 s create (Dev 2026-12-03, waterfall in #3965).
 const READ_CHROMIUM = 'cat /opt/chrome-for-testing/* /usr/local/bin/node >/dev/null 2>&1';
+
+/**
+ * The warm web cache (flags.browser_web_cache, off by default; an org's browserWebCache, config.ts
+ * browserWebCacheEnabled). Every browser starts on an empty profile, so its first visit to any site
+ * fetches every stylesheet, script and font again and compiles every script from source: on a 2 vCPU
+ * browser that is CPU the page's own work waits behind.
+ *
+ * The capture builder seeds a cache (guest/web-cache-seed.cjs): before it kills its warm-up Chromium
+ * (the throwaway profile, never a customer's), it drives that Chromium through WEB_CACHE_SEED_URLS,
+ * public pages of sites agents visit most, WEB_CACHE_SEED_PASSES times within WEB_CACHE_SEED_BUDGET_S,
+ * closes it, and keeps only the profile's HTTP disk cache and V8 code cache (WEB_CACHE_DIRS) in
+ * WEB_CACHE_SEED_DIR, the browser user's. Every other file of that profile (its cookies, its storage)
+ * is deleted with it, as before. A seed that fails (no network in the builder, no page loaded, Chromium
+ * not closing) is no seed, said in the log, and the capture goes on: no browser depends on it.
+ *
+ * At the restore, once the create's env is exported, a browser whose env has WEB_CACHE_ENV=1 starts on
+ * a profile that holds the seed: the browser user moves both directories into the empty profile
+ * before Chromium first starts. A browser without it starts as every browser did before, its profile
+ * empty; the seed stays unused on its disk. A cold boot (no capture on the host) has no seed.
+ *
+ * What a page can learn from it, and the bounds:
+ * - Only stylesheets, scripts, fonts and images are kept: the seed makes every other response
+ *   uncacheable (no page, no API answer), sets no cookie or storage, and Chromium never writes a
+ *   Set-Cookie header into its cache. The pages are public, fetched with no login, so nothing in the
+ *   cache is any person's.
+ * - Chromium's HTTP cache and code cache are keyed by the top-level site (cache partitioning): a site
+ *   can tell whether its own assets are cached (by timing), never another site's. A site of the list
+ *   sees a browser that has visited it before, as most people's browsers have.
+ * - The seed is the same in every browser restored from one host's image (taken at that host's
+ *   capture, its responses' dates included): a site of the list could tell two such browsers had the
+ *   same cache. Its pages' own Date and ETag values are what they would match on, and an image is
+ *   captured again at each template build and host roll.
+ * - The browser's fingerprint is untouched: Chromium's switches, the init script and the profile's
+ *   other files are those of a browser without it.
+ */
+export const WEB_CACHE_ENV = 'PT_BROWSER_WEB_CACHE';
+/** The browser user's, beside the profile (on the root disk, so a restore has it). */
+export const WEB_CACHE_SEED_DIR = `${HOME_DIR}/web-cache-seed`;
+/** The profile directories kept from the seed: Chromium's HTTP disk cache and its V8 code cache. */
+export const WEB_CACHE_DIRS = ['Cache', 'Code Cache'] as const;
+/** Public pages of sites agents visit most, in order: no login, no query string, none a test drives. */
+export const WEB_CACHE_SEED_URLS = [
+  'https://en.wikipedia.org/wiki/Main_Page', 'https://en.wikipedia.org/wiki/United_States',
+  'https://en.wikipedia.org/wiki/Albert_Einstein', 'https://en.wikipedia.org/wiki/Python_(programming_language)',
+  'https://en.wikipedia.org/wiki/Paris', 'https://en.wikipedia.org/wiki/Photosynthesis',
+  'https://www.google.com/', 'https://github.com/', 'https://www.amazon.com/', 'https://www.youtube.com/',
+  'https://stackoverflow.com/questions', 'https://developer.mozilla.org/en-US/', 'https://www.bbc.com/news',
+  'https://www.reddit.com/',
+] as const;
+/** Passes over the list: a script's code cache is made the second time Chromium runs it. */
+export const WEB_CACHE_SEED_PASSES = 2;
+/** The seed's time, inside the capture condition's 300 s with the warm-up's own wait (up to 60 s). */
+export const WEB_CACHE_SEED_BUDGET_S = 120;
+const WEB_CACHE_SEED_JS = guestFile('web-cache-seed.cjs');
+const SEED_ARGS = (() => {
+  for (const u of WEB_CACHE_SEED_URLS) if (!/^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9_./()-]*$/.test(u)) throw new Error(`seed URL not safe unquoted: ${u}`);
+  return `${CHROMIUM_CDP_PORT} ${WEB_CACHE_SEED_BUDGET_S} ${WEB_CACHE_SEED_PASSES} ${WEB_CACHE_SEED_URLS.map((u) => `'${u}'`).join(' ')}`;
+})();
+/** The builder's seed, run while the warm-up Chromium ($c) answers: the walk (bounded by `timeout`),
+ *  then Chromium's own exit after Browser.close (at most 10 s), then, as the browser user, the two
+ *  directories moved out of the throwaway profile. Anything short of that keeps no seed. */
+const WEB_CACHE_SEED = `  rm -rf ${WEB_CACHE_SEED_DIR}
+  if timeout ${WEB_CACHE_SEED_BUDGET_S + 30} node $R/web-seed.js ${SEED_ARGS} >$R/web-seed.out 2>&1; then
+    i=0; while kill -0 $c 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    kill -0 $c 2>/dev/null || ${AS_BROWSER} sh -c 'mkdir -m 700 "$1" && mv "$2/Default/Cache" "$1/" && { [ ! -d "$2/Default/Code Cache" ] || mv "$2/Default/Code Cache" "$1/"; }' web-seed ${WEB_CACHE_SEED_DIR} ${WARM_PROFILE} || rm -rf ${WEB_CACHE_SEED_DIR}
+  fi
+  [ -d ${WEB_CACHE_SEED_DIR}/Cache ] && echo "[pt-browser] web cache seeded: $(tail -c 300 $R/web-seed.out)" || echo "[pt-browser] WARNING: no web cache seed: $(tail -c 300 $R/web-seed.out)"
+`;
+/** A released guest whose create asked for the warm cache: the seed into the still-empty profile, as
+ *  the browser user, before Chromium first starts. A profile that already has a Default directory
+ *  (none should, at a restore) is left as it is. */
+const WEB_CACHE_INSTALL = `  [ "$${WEB_CACHE_ENV}" = 1 ] && [ -d ${WEB_CACHE_SEED_DIR}/Cache ] && ${AS_BROWSER} sh -c '[ ! -e "$2/Default" ] && mkdir -m 700 "$2/Default" && mv "$1/Cache" "$2/Default/" && { [ ! -d "$1/Code Cache" ] || mv "$1/Code Cache" "$2/Default/"; }' web-cache ${WEB_CACHE_SEED_DIR} ${PROFILE_DIR} && echo "[pt-browser] the profile starts with the warm web cache"
+`;
 
 /**
  * The capture builder never hands out its Chromium. A memory image is restored into every
@@ -1062,7 +1135,7 @@ ${display ? '' : `  [ -n "$${LIVE_CLASS_ENV}" ] && . $R/live.sh
 ${display ? `${HOLD_WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} ${CHROMIUM_START_URL} &
   c=$! i=0
   until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 ${display ? '|| ! kill -0 $c 2>/dev/null ' : ''}|| [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
-${display ? WARM_ANSWERED : ''}  kill -9 $c
+${display ? WARM_ANSWERED : ''}${WEB_CACHE_SEED}  kill -9 $c
   ${KC}
   rm -rf ${WARM_PROFILE}
   ${READ_CHROMIUM}
@@ -1073,7 +1146,7 @@ ${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; d
   while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <<PTENV
 $pt_env
 PTENV
-  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
+${WEB_CACHE_INSTALL}  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
 fi
 `;
 }
@@ -1349,6 +1422,7 @@ exit
 const guestScripts = (display: boolean, capture: boolean): Record<string, string> => ({
   ...(display ? { 'display.sh': HEADFUL_DISPLAY, 'workarea.sh': HEADFUL_WORK_AREA_FROM_ENV } : {}), ...(capture ? { 'hold.sh': captureHold(display) } : {}),
   ...(capture && !display ? { 'live.sh': LIVE_SH, 'live-profile.js': shrinker.transformSync(LIVE_PROFILE_JS) } : {}),
+  ...(capture ? { 'web-seed.js': shrinker.transformSync(WEB_CACHE_SEED_JS) } : {}),
 });
 
 /** Session recording (recordings.ts): while the create's recorder file is in the launch directory
