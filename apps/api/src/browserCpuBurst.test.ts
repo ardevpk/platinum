@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  __setConfigValueForTest, browserCpuBurstAnywhere, browserCpuBurstFor, browserSizeFor, ORG_OVERRIDE_PATCH_FIELDS, validateOrgOverrides,
+  __setConfigValueForTest, browserCpuBurstAnywhere, browserCpuBurstFor, browserSizeFor, burstCpuMaxFor, ORG_OVERRIDE_PATCH_FIELDS, validateOrgOverrides,
 } from './config';
 import {
   ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, BURST_VCPUS, HEADFUL_TEMPLATE,
@@ -102,12 +102,23 @@ describe('a burst org\'s browsers', () => {
     expect(poolClass('o', b, 'tpl_1', 'us-east')).not.toBe(burst);
   });
 
-  test('the restore names the capture\'s threads to the host only when they are above the charge', () => {
+  test('a restore names the capture\'s threads to the host only for the browsers service\'s create of a granted org', () => {
+    __setConfigValueForTest('limits.org_overrides', { o: { browserCpuBurst: true }, big: { browserVcpu: 4, browserCpuBurst: true } });
+    expect(burstCpuMaxFor('o', true, 4, 2)).toBe(4);
+    // A plain sandbox create naming the burst template, the same org's: capped at its charge.
+    expect(burstCpuMaxFor('o', false, 4, 2)).toBeUndefined();
+    // Another org's browser, or the org's after the grant is taken back: the same.
+    expect(burstCpuMaxFor('other', true, 4, 2)).toBeUndefined();
+    // Every other template (no capture threads, or none above the charge).
+    expect(burstCpuMaxFor('o', true, undefined, 2)).toBeUndefined();
+    expect(burstCpuMaxFor('o', true, 4, 4)).toBeUndefined();
+    __setConfigValueForTest('limits.org_overrides', {});
+    expect(burstCpuMaxFor('o', true, 4, 2)).toBeUndefined();
     const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
     const at = src.indexOf("op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create'");
     expect(at).toBeGreaterThan(0);
     const restorePayload = src.slice(at, src.indexOf('[COLD_FALLBACK_KEY]', at));
-    expect(restorePayload).toContain('...(cfg!.vcpus && cfg!.vcpus > body.cpu ? { cpuMax: cfg!.vcpus } : {}),');
+    expect(restorePayload).toContain('...(burstCpuMaxFor(auth.orgId, !!serviceMeta, cfg!.vcpus, body.cpu) ? { cpuMax: cfg!.vcpus } : {}),');
     // The cold create never sends it: a cold boot has exactly body.cpu vCPUs.
     const createPayload = src.slice(src.indexOf('[COLD_FALLBACK_KEY]', at), src.indexOf('createBootSnapshot:', at));
     expect(createPayload).not.toContain('cpuMax');

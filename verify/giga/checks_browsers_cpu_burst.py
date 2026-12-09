@@ -116,10 +116,10 @@ def browsers_cpu_burst(ctx):
     with browsers_on(ctx), failure_metric(ctx):
         org = _org(ctx)
         old = _read(ctx, admin, org)
-        if OTHER in old:
-            _override(ctx, admin, org, {"unset": [OTHER]})
-        _override(ctx, admin, org, {"set": {FIELD: True}})
         try:
+            if OTHER in old:
+                _override(ctx, admin, org, {"unset": [OTHER]})
+            _override(ctx, admin, org, {"set": {FIELD: True}})
             code, lim, _ = ctx.req("GET", "/v1/browsers/limits")
             size = (lim or {}).get("browser_size") if isinstance(lim, dict) else None
             if code != 200 or not size or (size.get("cpu"), size.get("ram_mb")) != (2, 2048):

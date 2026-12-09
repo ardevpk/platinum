@@ -372,8 +372,13 @@ esac
 		return nil
 	}
 	liveResizePoll, liveResizeSettle = time.Millisecond, 200*time.Millisecond
+	// The entry is charged what the VM runs (a cold boot's cpu is its vCPUs).
+	cpu := 2
+	if c, err := parseCHCompute([]byte(before)); err == nil && c.BootVcpus > 0 {
+		cpu = c.BootVcpus
+	}
 	vmsMu.Lock()
-	vms[id] = &vmEntry{apiSock: filepath.Join(r.dir, "api.sock"), cpu: 2, ramMb: 2048}
+	vms[id] = &vmEntry{apiSock: filepath.Join(r.dir, "api.sock"), cpu: cpu, ramMb: 2048}
 	vmsMu.Unlock()
 	t.Cleanup(func() {
 		liveResizeGuest, liveResizeCHPid, liveResizeProcRoot, liveResizeSetProps, liveResizePoll, liveResizeSettle = oldGuest, oldPid, oldProc, oldSet, oldPoll, oldSettle
@@ -434,6 +439,25 @@ func TestResizeLiveCPUShrinkLowersTheQuotaAfterwards(t *testing.T) {
 	}
 	if res["cpu"] != 2 || res["partial"] != false {
 		t.Fatalf("result %v", res)
+	}
+}
+
+// A VM that runs more vCPU threads than it is charged for (a burst browser,
+// cpu_burst.go) is not resized live: a resize to its threads would plan nothing
+// while the control plane bills them.
+func TestResizeLiveRefusesAVMWithMoreThreadsThanItsCharge(t *testing.T) {
+	id := "sbx_lr_burst"
+	r := newLiveResizeRig(t, id, chInfoJSON("Running", 4, 4, 2048, 0, 0, 2048), "")
+	r.guest = []*liveGuestCompute{{CPUsOnline: 4, CPUsPresent: 4}}
+	vmsMu.Lock()
+	vms[id].cpu = 2
+	vmsMu.Unlock()
+	_, err := resizeSandboxLive(id, 4, 2048)
+	if err == nil || !strings.HasPrefix(err.Error(), liveResizeUnsupported) {
+		t.Fatalf("resize of a 4-thread VM charged 2: %v, want %q", err, liveResizeUnsupported)
+	}
+	if c := r.calls(t); len(c) != 0 || len(r.props) != 0 {
+		t.Fatalf("a refused resize touched the VM: calls %q props %q", c, r.props)
 	}
 }
 

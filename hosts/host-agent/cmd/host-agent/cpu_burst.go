@@ -15,19 +15,19 @@ package main
 // starve whole vCPUs on a busy host, and a guest thread (or a lock holder) on
 // one of them would stall; that is worse than a 2 vCPU guest.
 //
-// cpuMax arrives on sandbox.restore_clone. An agent without this file ignores
-// it and caps the VM at its charge: before a host roll a burst browser has no
-// more than it is charged for. A memory stop keeps cpuMax in the stop meta
-// (stopSnapMeta.CpuMax), so its resume is weighted and capped the same. The
-// jail marker keeps the charge for a VM a restarted agent adopts: entryFromDisk
-// reads the VM's vCPUs from CH, which are its threads, not its charge.
+// cpuMax arrives on sandbox.restore_clone, only for the browsers service's own
+// create of an org granted it. An agent without this file ignores it and caps
+// the VM at its charge: before a host roll a burst browser has no more than it
+// is charged for. A memory stop keeps cpuMax in the stop meta
+// (stopSnapMeta.CpuMax), so its resume is weighted and capped the same. A VM a
+// restarted agent adopts is read back from its own scope (adoptedCPU): CH
+// reports its threads, the scope's CPUWeight its charge.
 
 import (
 	"encoding/json"
-	"fmt"
-	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -35,27 +35,15 @@ import (
 // vmCPUMax: sandboxID -> the VM's threads, held only while above its charge.
 var vmCPUMax sync.Map
 
-// cpuBurstMarker, in the VM's jail: "<charge> <threads>", only while it bursts.
-const cpuBurstMarker = "cpu-burst"
-
 // setVMCPUMax records a VM's threads (cpuMax) beside its charge (cpu) before
-// its launch, and its jail marker with them. cpuMax at or below cpu (or no
-// charge) means the VM does not burst: both are cleared.
+// its launch. cpuMax at or below cpu (or no charge) means the VM does not
+// burst: any earlier record is cleared.
 func setVMCPUMax(sandboxID string, cpu, cpuMax int) {
-	marker := filepath.Join(jailDirFor(sandboxID), cpuBurstMarker)
 	if cpu <= 0 || cpuMax <= cpu {
 		vmCPUMax.Delete(sandboxID)
-		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
-			log.Printf("[cpu-burst] %s: remove %s: %v", sandboxID, marker, err)
-		}
 		return
 	}
 	vmCPUMax.Store(sandboxID, cpuMax)
-	if err := os.WriteFile(marker, []byte(fmt.Sprintf("%d %d\n", cpu, cpuMax)), 0o644); err != nil {
-		// The launch is unaffected; only an adoption after an agent restart
-		// would record the VM at its threads.
-		log.Printf("[cpu-burst] %s: write %s: %v", sandboxID, marker, err)
-	}
 }
 
 // vmCPUMaxFor is the VM's cap in vCPUs: its threads while it bursts, else its
@@ -78,19 +66,58 @@ func stopMetaCPUMax(sandboxID string, cpu int) int {
 	return 0
 }
 
-// adoptedCPU is the charge of a VM a restarted agent adopts with vcpus vCPUs:
-// its marker's charge when the marker names exactly those threads (the burst
-// is then recorded again), else vcpus, as before.
-func adoptedCPU(sandboxID, jailDir string, vcpus int) int {
-	b, err := os.ReadFile(filepath.Join(jailDir, cpuBurstMarker))
+// scopeCPU reads the CPUWeight and the CPUQuota (whole cores; 0 = none) of a
+// sandbox's live VM scope under scopeDir: what its launch gave it, whichever
+// agent launched it. ok is false when it has none (launched uncapped) or more
+// than one holds processes.
+func scopeCPU(scopeDir, sandboxID string) (weight, quotaCores int, ok bool) {
+	dirs, _ := filepath.Glob(filepath.Join(scopeDir, "pt-vm-"+sandboxID+"-*.scope"))
+	var live string
+	for _, d := range dirs {
+		if b, err := os.ReadFile(filepath.Join(d, "cgroup.procs")); err == nil && len(strings.TrimSpace(string(b))) > 0 {
+			if live != "" {
+				return 0, 0, false
+			}
+			live = d
+		}
+	}
+	if live == "" {
+		return 0, 0, false
+	}
+	wb, err := os.ReadFile(filepath.Join(live, "cpu.weight"))
 	if err != nil {
+		return 0, 0, false
+	}
+	if weight, err = strconv.Atoi(strings.TrimSpace(string(wb))); err != nil {
+		return 0, 0, false
+	}
+	if mb, err := os.ReadFile(filepath.Join(live, "cpu.max")); err == nil {
+		// "<quota> <period>" in microseconds, or "max <period>".
+		if f := strings.Fields(string(mb)); len(f) == 2 {
+			q, qerr := strconv.Atoi(f[0])
+			p, perr := strconv.Atoi(f[1])
+			if qerr == nil && perr == nil && p > 0 {
+				quotaCores = q / p
+			}
+		}
+	}
+	return weight, quotaCores, true
+}
+
+// adoptedCPU is the charge a restarted agent records for a VM it adopts with
+// vcpus vCPUs (CH's own count, its threads). A scope weighted below its
+// threads is a VM that runs more threads than it is charged for: a burst
+// browser, a memory clone of one, or one an older agent restored capped at its
+// charge. It is recorded at its charge, and its burst kept while its quota is
+// above that. Anything else (no scope, the minimum weight 100, a weight at or
+// above its threads) is recorded at vcpus, as before.
+func adoptedCPU(sandboxID string, vcpus int) int {
+	w, q, ok := scopeCPU(chScopeDir, sandboxID)
+	if !ok || w <= 100 || w%100 != 0 || w/100 >= vcpus {
 		return vcpus
 	}
-	var charge, threads int
-	if n, _ := fmt.Sscanf(strings.TrimSpace(string(b)), "%d %d", &charge, &threads); n != 2 || threads != vcpus || charge <= 0 || charge >= threads {
-		return vcpus
-	}
-	vmCPUMax.Store(sandboxID, threads)
+	charge := w / 100
+	setVMCPUMax(sandboxID, charge, min(q, vcpus))
 	return charge
 }
 

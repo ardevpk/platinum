@@ -3214,6 +3214,17 @@ export function browserCpuBurstAnywhere(): boolean {
   try { return Object.values(cfgJson<Record<string, { browserCpuBurst?: unknown; browserVcpu?: unknown }>>(K.ORG_OVERRIDES) || {}).some((e) => e?.browserCpuBurst === true && e?.browserVcpu !== 4); }
   catch { return false; }
 }
+/**
+ * The vCPU threads a restore names to the host (the restore_clone payload's cpuMax), or undefined. A
+ * capture's threads (seedBaker.ts SnapshotConfig.vcpus) above the sandbox's charge (`cpu`), and only for
+ * the browsers service's own create (`browserService`: its in-process call, api/sandboxes.ts
+ * serviceMetadataOf) of an org with the grant now. Every other create from a burst template (a plain
+ * sandbox create naming it, another org's, an org whose grant was taken back) restores it with no cpuMax:
+ * the host caps such a VM at its charge.
+ */
+export function burstCpuMaxFor(orgId: string, browserService: boolean, captureVcpus: number | undefined, cpu: number): number | undefined {
+  return browserService && captureVcpus !== undefined && captureVcpus > cpu && browserCpuBurstFor(orgId) ? captureVcpus : undefined;
+}
 /** One org's browser size (browsers/image.ts browserSpec): 4 (browserVcpuFor), else 'burst' (browserCpuBurstFor), else 2. */
 export function browserSizeFor(orgId: string): 2 | 4 | 'burst' {
   const vcpu = browserVcpuFor(orgId);

@@ -111,7 +111,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, burstCpuMaxFor, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -7644,10 +7644,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // so every other restore's payload is what it was.
               ...(restoreFastNetEnabled(auth.orgId) ? { fastNet: true } : {}),
               // A burst browser's capture (seedBaker.ts SnapshotConfig.vcpus) has more vCPU
-              // threads than the sandbox is charged (body.cpu): the host caps its VM at them and
-              // weighs it as body.cpu (host-agent cpu_burst.go). Sent only then, so every other
-              // restore's payload is what it was; an agent without it caps the VM at body.cpu.
-              ...(cfg!.vcpus && cfg!.vcpus > body.cpu ? { cpuMax: cfg!.vcpus } : {}),
+              // threads than the sandbox is charged (body.cpu): for the browsers service's own
+              // create of an org granted it (config.ts burstCpuMaxFor), the host caps its VM at
+              // them and weighs it as body.cpu (host-agent cpu_burst.go). Sent only then, so every
+              // other restore's payload is what it was; without it the host caps the VM at body.cpu.
+              ...(burstCpuMaxFor(auth.orgId, !!serviceMeta, cfg!.vcpus, body.cpu) ? { cpuMax: cfg!.vcpus } : {}),
               // The cold-only fields of the create below, so a restore the host
               // reports broken falls back to a cold boot of this same sandbox
               // with exactly this payload (restoreColdFallback.ts). The shared

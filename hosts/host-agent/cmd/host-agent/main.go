@@ -6853,14 +6853,14 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 	if h := info.Config.Memory.HotpluggedSize; h != nil && *h > 0 {
 		ramBytes += *h
 	}
-	// A burst VM (cpu_burst.go) is recorded at its charge, from its jail
-	// marker, not at its vCPUs: its next stop and resume are weighted by it.
+	// A burst VM (cpu_burst.go) is recorded at its charge, read from its own
+	// scope, not at its vCPUs: its next stop and resume are weighted by it.
 	return &vmEntry{
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac, vsockCid: cid,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
 		chState:         info.State,
-		cpu:             adoptedCPU(sandboxID, jailDir, info.Config.Cpus.BootVcpus),
+		cpu:             adoptedCPU(sandboxID, info.Config.Cpus.BootVcpus),
 		ramMb:           int(ramBytes / (1024 * 1024)),
 	}, nil
 }

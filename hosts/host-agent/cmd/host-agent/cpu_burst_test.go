@@ -41,23 +41,16 @@ func TestVMScopeArgsCapWeighsTheChargeAndCapsTheThreads(t *testing.T) {
 	}
 }
 
-func withBurstJail(t *testing.T, sandboxID string) string {
+func withBurstState(t *testing.T, sandboxID string) {
 	t.Helper()
-	old := dataRoot
-	dataRoot = t.TempDir()
-	t.Cleanup(func() { dataRoot = old; vmCPUMax.Delete(sandboxID) })
-	jail := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jail, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return jail
+	t.Cleanup(func() { vmCPUMax.Delete(sandboxID) })
 }
 
 func TestScopedLaunchOfABurstVM(t *testing.T) {
 	snapshotLaunchState(t)
 	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true, BuildSlice: true})
 	const sbx = "sbx_burst"
-	withBurstJail(t, sbx)
+	withBurstState(t, sbx)
 
 	setVMCPUMax(sbx, 2, 4)
 	args := launchCH(sbx, 2, 2048, []string{"--api-socket", "/tmp/b.sock"}).Args
@@ -77,38 +70,70 @@ func TestScopedLaunchOfABurstVM(t *testing.T) {
 	}
 }
 
+// fakeScope writes a VM scope as systemd leaves it: its weight, its quota and
+// whether a process holds it.
+func fakeScope(t *testing.T, dir, sandboxID, suffix, weight, quota string, live bool) {
+	t.Helper()
+	d := filepath.Join(dir, "pt-vm-"+sandboxID+"-"+suffix+".scope")
+	procs := ""
+	if live {
+		procs = "4242\n"
+	}
+	for name, body := range map[string]string{"cpu.weight": weight + "\n", "cpu.max": quota + "\n", "cgroup.procs": procs} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestBurstSurvivesStopAndAdoption(t *testing.T) {
 	const sbx = "sbx_burst_adopt"
-	jail := withBurstJail(t, sbx)
-
+	withBurstState(t, sbx)
 	setVMCPUMax(sbx, 2, 4)
 	if got := stopMetaCPUMax(sbx, 2); got != 4 {
 		t.Fatalf("a stop records cpuMax %d, want 4", got)
 	}
-	if b, err := os.ReadFile(filepath.Join(jail, cpuBurstMarker)); err != nil || strings.TrimSpace(string(b)) != "2 4" {
-		t.Fatalf("jail marker %q (%v), want \"2 4\"", b, err)
-	}
-	// A restarted agent adopts the VM from CH, which reports 4 vCPUs: the
-	// marker gives back its charge, and the burst.
-	vmCPUMax.Delete(sbx)
-	if cpu := adoptedCPU(sbx, jail, 4); cpu != 2 || vmCPUMaxFor(sbx, cpu) != 4 {
-		t.Fatalf("adopted at cpu %d, cap %d; want 2 and 4", cpu, vmCPUMaxFor(sbx, cpu))
-	}
-	// A marker that does not name the VM's vCPUs is ignored: adopted as before.
-	vmCPUMax.Delete(sbx)
-	if cpu := adoptedCPU(sbx, jail, 8); cpu != 8 || vmCPUMaxFor(sbx, cpu) != 8 {
-		t.Fatalf("a mismatched marker changed the adoption: cpu %d", cpu)
-	}
-	// Not bursting: nothing recorded, the marker gone, adoption as before.
 	setVMCPUMax(sbx, 2, 2)
 	if got := stopMetaCPUMax(sbx, 2); got != 0 {
 		t.Fatalf("a VM of its charge records cpuMax %d", got)
 	}
-	if _, err := os.Stat(filepath.Join(jail, cpuBurstMarker)); !os.IsNotExist(err) {
-		t.Fatalf("the marker outlived the burst: %v", err)
+
+	old := chScopeDir
+	t.Cleanup(func() { chScopeDir = old })
+	for _, tc := range []struct {
+		name          string
+		weight, quota string
+		vcpus         int
+		wantCPU, cap  int
+	}{
+		// A burst VM: CH says 4 vCPUs, its scope says charge 2, cap 4.
+		{"burst", "200", "400000 100000", 4, 2, 4},
+		// One an older agent restored (capped at its charge), or a memory clone
+		// of a burst browser: charge 2, no burst.
+		{"capped at its charge", "200", "200000 100000", 4, 2, 2},
+		// Every other VM: recorded at its vCPUs, as before.
+		{"plain", "200", "200000 100000", 2, 2, 2},
+		{"live-resized", "800", "800000 100000", 8, 8, 8},
+		{"launched without a spec", "100", "100000 100000", 2, 2, 2},
+		{"uncapped quota", "200", "max 100000", 4, 2, 2},
+	} {
+		chScopeDir = t.TempDir()
+		vmCPUMax.Delete(sbx)
+		fakeScope(t, chScopeDir, sbx, "1", tc.weight, tc.quota, true)
+		fakeScope(t, chScopeDir, sbx, "0", "400", "400000 100000", false) // a collected scope of an earlier boot
+		cpu := adoptedCPU(sbx, tc.vcpus)
+		if cpu != tc.wantCPU || vmCPUMaxFor(sbx, cpu) != tc.cap {
+			t.Fatalf("%s: adopted at cpu %d cap %d, want %d and %d", tc.name, cpu, vmCPUMaxFor(sbx, cpu), tc.wantCPU, tc.cap)
+		}
 	}
-	if cpu := adoptedCPU(sbx, jail, 4); cpu != 4 {
-		t.Fatalf("adopted at %d with no marker, want 4", cpu)
+	// No scope (launched uncapped): its vCPUs.
+	chScopeDir = t.TempDir()
+	vmCPUMax.Delete(sbx)
+	if cpu := adoptedCPU(sbx, 4); cpu != 4 || vmCPUMaxFor(sbx, cpu) != 4 {
+		t.Fatalf("no scope: adopted at %d", cpu)
 	}
 }
 
@@ -153,10 +178,15 @@ func TestBurstIsWiredThroughRestoreStopAndResume(t *testing.T) {
 	if s, p := strings.Index(resume, "setVMCPUMax(sandboxID, meta.Cpu, meta.CpuMax)"), strings.Index(resume, "prelaunchCH(sandboxID, meta.Cpu"); s < 0 || p < 0 || s > p {
 		t.Fatal("a memory resume must apply the recorded burst before its launch")
 	}
-	if !strings.Contains(funcBody(t, readSource(t, "live_resize.go"), "func resizeSandboxLive("), "setVMCPUMax(sandboxID, cpu, 0)") {
-		t.Fatal("a live resize must end the burst")
+	lr := readSource(t, "live_resize.go")
+	resize := funcBody(t, lr, "func resizeSandboxLive(")
+	if r, p := strings.Index(resize, "if charge > 0 && charge < before.BootVcpus {"), strings.Index(resize, "planLiveResize(before, cpu, ramMb)"); r < 0 || p < 0 || r > p {
+		t.Fatal("a live resize must refuse a VM with more threads than its charge before it plans")
 	}
-	if !strings.Contains(funcBody(t, mainSrc, "func entryFromDiskT("), "adoptedCPU(sandboxID, jailDir, info.Config.Cpus.BootVcpus)") {
+	if !strings.Contains(funcBody(t, lr, "func liveRangeFor("), "if v.cpu > 0 && v.cpu < c.BootVcpus {") {
+		t.Fatal("a VM with more threads than its charge must offer no live CPU range")
+	}
+	if !strings.Contains(funcBody(t, mainSrc, "func entryFromDiskT("), "adoptedCPU(sandboxID, info.Config.Cpus.BootVcpus)") {
 		t.Fatal("an adopted VM must take its charge from its burst marker")
 	}
 }
