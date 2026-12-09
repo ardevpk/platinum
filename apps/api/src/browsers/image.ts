@@ -1004,8 +1004,13 @@ const READ_CHROMIUM = 'cat /opt/chrome-for-testing/* /usr/local/bin/node >/dev/n
 /**
  * The warm web cache (flags.browser_web_cache, off by default; an org's browserWebCache, config.ts
  * browserWebCacheEnabled). Every browser starts on an empty profile, so its first visit to any site
- * fetches every stylesheet, script and font again and compiles every script from source: on a 2 vCPU
- * browser that is CPU the page's own work waits behind.
+ * fetches every stylesheet, script and font again and compiles every script from source.
+ *
+ * What it buys, measured on Dev (2 vCPU browsers on a Xeon E5-2640 v3 host, 2026-12-09): a first page
+ * through the managed proxy 254 ms sooner (p50 2494 -> 1966 ms, 16 pairs); with no proxy nothing
+ * (Wikipedia from these hosts is not network-bound: first load p50 572 -> 562 ms, 10 restores). The
+ * third-party throughput loop's actions/s do not move either way (2.67 -> 2.63 without a proxy, 24 pairs;
+ * the page's own scripts spend the first page's saving in the next actions): the loop is CPU-bound.
  *
  * The capture builder seeds a cache (guest/web-cache-seed.cjs): before it kills its warm-up Chromium
  * (the throwaway profile, never a customer's), it drives that Chromium through WEB_CACHE_SEED_URLS,

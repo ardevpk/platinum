@@ -1,0 +1,142 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-web-cache",
+ "pr": 4375,
+ "commit": "fc7d67b4e663f6174da3a236dfca765ff45763b3",
+ "claim": "A granted org's browsers start with the template's seeded web cache: 9 of 22 first-visit assets from disk, a first page via the managed proxy 254 ms sooner; loop actions/s unchanged.",
+ "metrics": [
+  {
+   "name": "first_visit_static_assets_from_disk_cache_p50",
+   "unit": "responses",
+   "before": 0,
+   "after": 9,
+   "n": 10,
+   "where": "dev",
+   "source": "~/dev/sbx-bench/wc/realab.sh: restores of a global Dev template built from this commit's BROWSER_TEMPLATE_BUILD (wctest-browser-3d8e0ae1-baf562ab, same recipe hash as browser-3d8e0ae1-baf562ab) captured on Dev hosts, env PT_BROWSER_START=1 + the linux fingerprint's PT_BROWSER_UA, PT_BROWSER_WEB_CACHE=1 or unset, alternated; first navigation to en.wikipedia.org/wiki/Main_Page on Chromium's own port: fromDiskCache stylesheets/scripts/fonts/images of 22 (p50)."
+  },
+  {
+   "name": "first_visit_load_event_p50",
+   "unit": "ms",
+   "before": 572,
+   "after": 562,
+   "n": 10,
+   "where": "dev",
+   "source": "Same runs: Page.navigate to the load event, measured in the guest. p95 848 without, 884 with: the cache does not shorten a first Wikipedia load from these hosts, which is not network-bound."
+  },
+  {
+   "name": "throughput_loop_actions_per_s_p50_emulated_install",
+   "unit": "actions/s",
+   "before": 2.67,
+   "after": 2.63,
+   "n": 24,
+   "where": "dev",
+   "source": "EMULATION of the install: ~/dev/sbx-bench/repo/benchmarks/browser/local/wcab.ts 24 plain,base,warm on fresh 2 vCPU Dev browsers (Xeon E5-2640 v3, browserPreferHosts), the third-party throughput loop's 10 actions; base = Chromium restarted, warm = the cache this commit's seed made (wcseed2.ts, cache-v3.tgz) moved into the profile and Chromium restarted; same article per round, order rotated. Paired task ratio warm/base 1.029, 95% CI 0.989-1.072."
+  },
+  {
+   "name": "throughput_loop_task_ms_p95_emulated_install",
+   "unit": "ms",
+   "before": 5265,
+   "after": 5391,
+   "n": 24,
+   "where": "dev",
+   "source": "Same run (wcab.ts, ab-warm3.jsonl): task ms p95; p50 3752 before, 3796 after."
+  },
+  {
+   "name": "managed_proxy_first_navigation_p50",
+   "unit": "ms",
+   "before": 2494,
+   "after": 1966,
+   "n": 16,
+   "where": "dev",
+   "source": "EMULATION of the install with the managed proxy (US exit): wcab.ts 20 base,warm, WC_BODY proxy managed US, cache-v3.tgz (ab-proxy-early.jsonl): the loop's first page.goto over the 16 rounds where both ran (same article); paired difference p50 -254 ms. 4 rounds lost to Dev capacity (503 no capacity) while the 25-wide runs held the host."
+  },
+  {
+   "name": "managed_proxy_loop_actions_per_s_p50",
+   "unit": "actions/s",
+   "before": 1.42,
+   "after": 1.59,
+   "n_before": 17,
+   "n_after": 16,
+   "where": "dev",
+   "source": "Same run: actions/s p50 over every task; paired task ratio warm/base 0.991, 95% CI 0.843-1.134 (16 pairs, warm faster in 8): the first page's saving is spent by the page's own scripts in the next actions."
+  },
+  {
+   "name": "capture_seed_time",
+   "unit": "s",
+   "after": 90.7,
+   "n": 1,
+   "where": "dev",
+   "source": "The capture builder's own log line on Dev (host_20XP2S7P7J6E978GCBBE867WRJ): [pt-browser] web cache seeded: visited 28, loaded 28, pages 39, assets 1097, refused 871, ms 90737. Added to every capture of the browser templates."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/image.test.ts",
+   "kind": "shell",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the file does not load: SyntaxError Export named 'WEB_CACHE_DIRS' not found in image.ts (the seed block, the install line and their order in both holds do not exist)."
+  },
+  {
+   "id": "apps/api/src/browsers/guest/web-cache-seed.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/web-cache-seed.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main all 4 fail (no guest/web-cache-seed.cjs). With the first version of the seed (pages rewritten at the response stage) the first test fails on the patterns: the cache stored the pages with their own headers (Dev cache-v1, Main_Page entry with max-age=0 must-revalidate)."
+  },
+  {
+   "id": "apps/api/src/browsers/webCacheFlag.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/webCacheFlag.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the file does not load: browserWebCacheEnabled is not exported by config.ts."
+  },
+  {
+   "id": "verify/giga/test_browsers_web_cache.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_browsers_web_cache",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against main's image.ts and config.ts: test_lines_page_and_override_are_the_apis fails, the log line [pt-browser] the profile starts with the warm web cache is not in image.ts."
+  },
+  {
+   "id": "verify/giga/checks_browsers_web_cache.py::browsers.web_cache",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check browsers.web_cache (heavy, serial; runs in the pre-prod gate)",
+   "result": "not_run",
+   "fails_without_change": false,
+   "without_change": "Not run yet: the lane runs it on this head. Its logic was run by hand on Dev against this commit's template (realab.sh above): on 9 of 22 from disk, off 0 of 22, 0 cookies before the first navigation."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "fc7d67b4e663f6174da3a236dfca765ff45763b3",
+   "result": "pass",
+   "detail": "This commit's browser template (recipe hash baf562ab) built as a global Dev template and captured on two Dev hosts: the builder seeded (28 pages walked, 512 cache entries, no page among them), a restore with PT_BROWSER_WEB_CACHE=1 moved it into the profile, one without left the profile empty; 20 restores, 0 cookies.",
+   "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcreal.ts and wc/realab.sh; template tpl_01M9E85P7ZXA8ETY8TD00BZM6X"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test browsers.web_cache on the lane",
+   "why": "Needs this head deployed with its template captured; the bench lane runs it. Recorded here once it has."
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "Not run by hand; the gate runs at release on the candidate."
+  },
+  {
+   "what": "the throughput loop on the real path",
+   "why": "Dev runs main, so browsers of this commit exist only on the lane; the loop numbers above move the seed into a running browser and restart Chromium (labelled emulation)."
+  }
+ ],
+ "rollback": "Unset limits.org_overrides[org].browserWebCache (or leave flags.browser_web_cache off, the default); revert the PR to stop the capture's seed walk.",
+ "links": [
+  "apps/api/src/browsers/guest/web-cache-seed.cjs",
+  "apps/api/src/browsers/image.ts"
+ ]
+}
