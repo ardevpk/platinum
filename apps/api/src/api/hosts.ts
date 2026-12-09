@@ -1696,6 +1696,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
+    // A host with a direct-routing name that came back on a new address: its A record follows now,
+    // not at its next certificate check (directCert.ts followHostAddress). Background, never fatal;
+    // one region_state read when the host has no direct name.
+    if (body.publicIp) {
+      void import('../directCert').then(({ followHostAddress }) => followHostAddress(id))
+        .catch((e) => console.error(`[direct-cert] ${id}: address follow failed: ${(e as Error).message}`));
+    }
     // Surface a host that registered into a region we don't recognise. The
     // agent defaults REGION to "fr-par" when unset, so a mis-provisioned or
     // legacy host can claim a region it isn't in — which silently mis-places
@@ -6474,6 +6481,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Loaded on first use: the host routes' own imports stay as they were (directRouting.ts reads browsers).
     const { admitDirect } = await import('../directRouting');
     const r = await admitDirect(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // DIRECT ROUTING CERTIFICATE (apps/api/src/directCert.ts): the host's EDGE sends a CSR for its own
+  // wildcard, made with a key that never leaves it; answered 202 while the CP orders it, then 200
+  // with the certificate. Pinned to the caller's own host like the routes beside it.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/direct-cert', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // The edge asks every 30 s while an order runs, every few hours otherwise.
+    if (!rateAllow(`direct-cert:${hostId}`, envFloat('PT_DIRECT_CERT_RATE_PER_S', 0.2), envInt('PT_DIRECT_CERT_BURST', 5))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(30)));
+      return c.json({ reason: 'rate-limited' }, 429);
+    }
+    const { requestDirectCert } = await import('../directCert');
+    const r = await requestDirectCert(hostId, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
   .post('/:id/direct-sync', async (c) => {

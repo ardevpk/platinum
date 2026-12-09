@@ -86,7 +86,7 @@ beforeAll(async () => {
       PT_DIRECT_TCP: '0', AUTO_RESUME_MS: '1000', EDGE_GUEST_RECHECK_MS: '0',
       EDGE_DIRECT_PORT: String(direct), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX,
       EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'),
-      EDGE_DIRECT_SYNC_MS: '200', EDGE_ROLE: 'all',
+      EDGE_DIRECT_SYNC_MS: '200', EDGE_DIRECT_TLS_FROM_CP: '0', EDGE_ROLE: 'all',
     },
     stdout: 'pipe', stderr: 'pipe',
   });
@@ -207,7 +207,7 @@ test('two processes: the proxy (:80) never serves direct, the direct one has no 
   expect(ssl.exitCode).toBe(0);
   const [p80, pDirect, pDirect80] = [await freePort(), await freePort(), await freePort()];
   const sock = join(mkdtempSync('/tmp/edr-'), 'c.sock');
-  const shared = { EDGE_DIRECT_PORT: String(pDirect), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX,
+  const shared = { EDGE_DIRECT_PORT: String(pDirect), EDGE_DIRECT_HOSTNAME: '127.0.0.1', EDGE_DIRECT_SUFFIX: SUFFIX, EDGE_DIRECT_TLS_FROM_CP: '0',
     EDGE_DIRECT_TLS_CERT_FILE: join(dir, 'tls.crt'), EDGE_DIRECT_TLS_KEY_FILE: join(dir, 'tls.key'), EDGE_DIRECT_CONTROL_SOCKET: sock };
   const proxy = await spawnRole({ ...shared, EDGE_PORT: String(p80) }, '[edge-proxy] listening on');
   const direct = await spawnRole({ ...shared, EDGE_PORT: String(pDirect80), EDGE_ROLE: 'direct' }, '[edge-direct] listening on');
