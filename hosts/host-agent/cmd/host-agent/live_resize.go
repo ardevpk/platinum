@@ -605,6 +605,9 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	if err != nil {
 		return nil, err
 	}
+	// A resized VM is a VM of its new size: a burst (cpu_burst.go) ends here, so
+	// its next stop does not record threads the resize took away.
+	setVMCPUMax(sandboxID, cpu, 0)
 	// The guest has to be able to take what it is given BEFORE the hypervisor
 	// gives it: a vCPU nobody onlines and memory no driver plugs would be billed
 	// and never usable.

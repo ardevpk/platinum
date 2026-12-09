@@ -28,7 +28,7 @@ import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
+  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserSizeFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { creditGateBlockReason, creditGateRefusal } from '../billingGate';
@@ -156,8 +156,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     b: bucketName(b), t: templateId, r: region ?? '',
     camo: browserCamoWave(orgId), human: browserHumanLikeEnabled(orgId), act: browserActionSpeedEnabled(orgId),
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
-    // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
-    vcpu: browserVcpuFor(orgId),
+    // The org's browser size (2, 4 or 'burst'): its own template already (t), and its sandbox's size, both of the size.
+    vcpu: browserSizeFor(orgId),
     // A managed bucket's exit was checked at the fill with the org's exit quality filter as it was then
     // (exitQuality.ts): turning it on retires the pooled browsers whose exits it never judged.
     ...(b.country !== null && exitHostingFilterEnabled(orgId) ? { exitq: 1 } : {}),
@@ -234,8 +234,8 @@ export const CLAIMED_BROWSER = sql`current_setting('pt.claimed_browser', true)`;
 export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false, claim = false, fast = false): Promise<boolean> {
   if (region && !orgMayUseRegion(orgId, region)) return false;
   if (b.country && !residentialProxyEnabled()) return false;
-  // The org's browser size (config.ts browserVcpuFor), as its sandbox create will ask.
-  const size = browserSpec(b.kind, browserVcpuFor(orgId)).sandbox;
+  // The org's browser size (config.ts browserSizeFor), as its sandbox create will ask: a burst one's is 2 vCPU.
+  const size = browserSpec(b.kind, browserSizeFor(orgId)).sandbox;
   // A claim's own transaction checks the room with the claimed browser in it, and the credit gate beside
   // it (claimPooled, ClaimFields.creditGate), so neither is read here: no round trip before the claim.
   // An org whose creates take the gate's recent admit (spawnFewerRoundTrips, creditGateCache.ts) is
@@ -704,7 +704,7 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   let started = 0;
   // The region's room (poolCapacity.ts): no fill past the pool's share of the region's vCPU, nor one
   // that leaves the region less free than creates keep. Unread (a database error): no fill this pass.
-  const cpuOf = (orgId: string, key: string) => browserSpec(key.startsWith('headful') ? 'headful' : 'headless', browserVcpuFor(orgId)).sandbox.cpu;
+  const cpuOf = (orgId: string, key: string) => browserSpec(key.startsWith('headful') ? 'headful' : 'headless', browserSizeFor(orgId)).sandbox.cpu;
   const rowCpu = (r: PooledRow) => r.cpu ?? cpuOf(r.orgId, r.key);
   // Fills in flight whose row is not written yet (createBrowser inserts it after its first reads): each
   // will be one, unplaced, so it counts now too.

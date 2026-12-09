@@ -280,7 +280,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // directRouting: one org's previews and browser CDP connections may reach the sandbox's host directly (directRoutingEnabled).
 // browserFastClaim: one org's warm-pool claims take fewer database round trips (browserFastClaimEnabled).
 // inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'browserCpuBurst']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -429,6 +429,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserRegion',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
   'browserVcpu',
+  // Browsers: one org's burst browsers, 4 vCPU threads charged as 2 (browserCpuBurstFor, browsers/image.ts BURST_VCPUS).
+  'browserCpuBurst',
   // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
   'browserLiveImage',
   // Browsers: one org's restored managed-proxy creates answered before the exit check, browserAnswerAtRestoreOn().
@@ -3195,6 +3197,29 @@ export function browserVcpu4Anywhere(): boolean {
   catch { return false; }
 }
 
+/**
+ * One org's burst browsers: limits.org_overrides[org].browserCpuBurst true (off for every org by default).
+ * A burst browser is the default 2 vCPU, 2 GiB sandbox (what placement, the warm pool, the org's pool and
+ * billing count) on its own template, whose capture is taken at 4 vCPUs (browsers/image.ts BURST_VCPUS).
+ * The host weighs its VM as its 2 vCPUs and caps it at its 4 (host-agent cpu_burst.go): it uses up to 4
+ * cores while the host has them idle and gets a 2 vCPU VM's share when it does not. A 4 vCPU org
+ * (browserVcpuFor) keeps its 4 vCPU browsers: the admin PATCH refuses both at once.
+ */
+export function browserCpuBurstFor(orgId: string): boolean {
+  try { return (cfgJson<Record<string, { browserCpuBurst?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserCpuBurst === true; }
+  catch { return false; }
+}
+/** Whether any org has burst browsers: the template keeper builds the burst templates only then. */
+export function browserCpuBurstAnywhere(): boolean {
+  try { return Object.values(cfgJson<Record<string, { browserCpuBurst?: unknown; browserVcpu?: unknown }>>(K.ORG_OVERRIDES) || {}).some((e) => e?.browserCpuBurst === true && e?.browserVcpu !== 4); }
+  catch { return false; }
+}
+/** One org's browser size (browsers/image.ts browserSpec): 4 (browserVcpuFor), else 'burst' (browserCpuBurstFor), else 2. */
+export function browserSizeFor(orgId: string): 2 | 4 | 'burst' {
+  const vcpu = browserVcpuFor(orgId);
+  return vcpu === 2 && browserCpuBurstFor(orgId) ? 'burst' : vcpu;
+}
+
 /** The most ready browsers one org may be given per bucket (limits.org_overrides[org].browserWarmPoolSize),
  *  above browsers.warm_pool_size's own maximum: an org that creates 50 at once needs 26 or more for its
  *  median create to be a claim. */
@@ -4711,6 +4736,10 @@ export async function patchOrgOverride(
     // A bigger browser is a bigger sandbox: the org's per-sandbox caps (its own, else its tier's, else
     // the platform's) must take it, or every browser create of the org would be refused at the sandbox
     // create (sandboxes.ts overSpecCap). Judged when the patch touches the size or those caps.
+    // Burst browsers are the 2 vCPU size's: an org has one or the other (browserSizeFor), never both stored.
+    if (entry.browserVcpu === 4 && entry.browserCpuBurst === true && ['browserVcpu', 'browserCpuBurst'].some((f) => f in set)) {
+      throw new Error('browserCpuBurst is for 2 vCPU browsers, and this org has browserVcpu 4: unset one of them');
+    }
     if (entry.browserVcpu === 4 && ['browserVcpu', 'maxCpu', 'maxRamMb', 'tier'].some((f) => f in set || unset.includes(f))) {
       const lim = entrySpecLimits(entry as SpecEntry);
       const ram = 4 * BROWSER_RAM_MB_PER_VCPU;

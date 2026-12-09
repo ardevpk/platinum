@@ -566,6 +566,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		"--seccomp", "true",
 	}
 	_ = vsockCid
+	setVMCPUMax(sandboxID, snapCpu, 0) // a snapshot restore runs at its own vCPUs (cpu_burst.go)
 	cmd, err := restoreVMLaunch.startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
 	if err != nil {
 		if tapName != "" {
@@ -1111,15 +1112,19 @@ type cloneImage struct {
 	// an org with restoreFastNet; off by default, so every other restore runs
 	// the stamp exactly as before.
 	fastNet bool
+	// cpuMax: a burst VM's vCPU threads above its charge (cpu_burst.go), from
+	// the restore_clone payload; never above the vCPUs the image restores with.
+	// 0 for every other clone: capped at its charge, as before.
+	cpuMax int
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0)
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
-// may send (fastNet: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool) (string, error) {
+// may send (fastNet and cpuMax: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuMax int) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1140,7 +1145,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 	return restoreCloneFrom(sandboxID, cloneImage{
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
-		thawFS: meta.FsFrozen,
+		thawFS: meta.FsFrozen, cpuMax: cpuMax,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1324,6 +1329,8 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
 	}
+	// A burst VM: its scope's cap is its threads, never more than the image has.
+	setVMCPUMax(sandboxID, cpu, min(img.cpuMax, snapshotBootVcpus(cfgBytes)))
 	cmd, err := startCH(sandboxID, cpu, ramMb, args, openLogShared(jailDir, "ch.log"))
 	if err != nil {
 		clearUFFDSessionMarker(jailDir)

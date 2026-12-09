@@ -7643,6 +7643,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // a native agent (host-agent restoreCloneOpts). Sent only when on,
               // so every other restore's payload is what it was.
               ...(restoreFastNetEnabled(auth.orgId) ? { fastNet: true } : {}),
+              // A burst browser's capture (seedBaker.ts SnapshotConfig.vcpus) has more vCPU
+              // threads than the sandbox is charged (body.cpu): the host caps its VM at them and
+              // weighs it as body.cpu (host-agent cpu_burst.go). Sent only then, so every other
+              // restore's payload is what it was; an agent without it caps the VM at body.cpu.
+              ...(cfg!.vcpus && cfg!.vcpus > body.cpu ? { cpuMax: cfg!.vcpus } : {}),
               // The cold-only fields of the create below, so a restore the host
               // reports broken falls back to a cold boot of this same sandbox
               // with exactly this payload (restoreColdFallback.ts). The shared

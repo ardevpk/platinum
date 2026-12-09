@@ -40,11 +40,11 @@ import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
+import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserCpuBurstAnywhere, browserSizeFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
-  browserSpec, DEFAULT_BROWSER_VCPU, type BrowserVcpu,
+  browserSpec, DEFAULT_BROWSER_VCPU, type BrowserSize,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
@@ -285,18 +285,18 @@ const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, qu
 // ── template ────────────────────────────────────────────────────────────────
 
 /** The template a create runs on. Its region is the one a create that names none inherits. */
-type BrowserTemplate = { id: string; name: string; region: string | null; vcpu?: BrowserVcpu };
+type BrowserTemplate = { id: string; name: string; region: string | null; vcpu?: BrowserSize };
 
 /** A kind at a size: the default size is BROWSER_KINDS[kind] itself, a bigger one its own template
  *  (image.ts browserSpec). */
-const kindSpec = (kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) => (vcpu === DEFAULT_BROWSER_VCPU ? BROWSER_KINDS[kind] : browserSpec(kind, vcpu));
+const kindSpec = (kind: BrowserKind, vcpu: BrowserSize = DEFAULT_BROWSER_VCPU) => (vcpu === DEFAULT_BROWSER_VCPU ? BROWSER_KINDS[kind] : browserSpec(kind, vcpu));
 
 // Each kind (image.ts BROWSER_KINDS) has its own template and its own earlier recipes; the
 // prefixes do not overlap, so one kind's template never serves the other's create.
-async function currentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU, keep = false) {
+async function currentTemplate(kind: BrowserKind, vcpu: BrowserSize = DEFAULT_BROWSER_VCPU, keep = false) {
   return keep ? keptTemplate(kind, vcpu) : readCurrentTemplate(kind, vcpu);
 }
-async function readCurrentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) {
+async function readCurrentTemplate(kind: BrowserKind, vcpu: BrowserSize = DEFAULT_BROWSER_VCPU) {
   const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
@@ -314,7 +314,7 @@ const TEMPLATE_KEEP_MS = 5_000;
 type CurrentTemplate = Awaited<ReturnType<typeof readCurrentTemplate>>;
 const keptTemplates = new Map<string, { t: CurrentTemplate; at: number }>();
 const templateReads = new Map<string, Promise<CurrentTemplate>>();
-function keptTemplate(kind: BrowserKind, vcpu: BrowserVcpu): Promise<CurrentTemplate> {
+function keptTemplate(kind: BrowserKind, vcpu: BrowserSize): Promise<CurrentTemplate> {
   const key = `${kind}/${vcpu}`;
   const hit = keptTemplates.get(key);
   const age = hit ? Date.now() - hit.at : Infinity;
@@ -324,7 +324,7 @@ function keptTemplate(kind: BrowserKind, vcpu: BrowserVcpu): Promise<CurrentTemp
   }
   return readTemplateKept(key, kind, vcpu);
 }
-function readTemplateKept(key: string, kind: BrowserKind, vcpu: BrowserVcpu): Promise<CurrentTemplate> {
+function readTemplateKept(key: string, kind: BrowserKind, vcpu: BrowserSize): Promise<CurrentTemplate> {
   const running = templateReads.get(key);
   if (running) return running;
   const sent = Date.now();
@@ -338,7 +338,7 @@ function readTemplateKept(key: string, kind: BrowserKind, vcpu: BrowserVcpu): Pr
 /** Test seam: forget the kept templates. */
 export function __resetKeptTemplatesForTests(): void { keptTemplates.clear(); templateReads.clear(); }
 /** Starts the reads readyTemplate(keep) makes for a kind at a size, so they run beside the caller's own. */
-function prefetchTemplate(kind: BrowserKind, vcpu: BrowserVcpu): void {
+function prefetchTemplate(kind: BrowserKind, vcpu: BrowserSize): void {
   if (vcpu !== DEFAULT_BROWSER_VCPU) void keptTemplate(kind, vcpu).catch(() => {});
   void keptTemplate(kind, DEFAULT_BROWSER_VCPU).catch(() => {});
 }
@@ -389,8 +389,8 @@ const refusals = new Map<string, Refusals>();
 // that finds the current template missing. Resolves once the templates route answered.
 const upgrading = new Map<string, Promise<void>>();
 /** A kind at a size, as the build state below is kept: "headless", "headless@4". */
-const sizeKey = (kind: BrowserKind, vcpu: BrowserVcpu) => (vcpu === DEFAULT_BROWSER_VCPU ? kind : `${kind}@${vcpu}`);
-function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<void> {
+const sizeKey = (kind: BrowserKind, vcpu: BrowserSize) => (vcpu === DEFAULT_BROWSER_VCPU ? kind : `${kind}@${vcpu}`);
+function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx, vcpu: BrowserSize = DEFAULT_BROWSER_VCPU): Promise<void> {
   if (!isHomeRegion()) return Promise.resolve();
   const key = sizeKey(kind, vcpu);
   const running = upgrading.get(key);
@@ -435,9 +435,10 @@ export async function buildBrowserTemplates(as?: AuthCtx): Promise<void> {
 }
 
 /** The sizes whose templates are kept built: the 4 vCPU ones (browserSpec) only while an org has 4 vCPU
- *  browsers (config.ts browserVcpuFor), since each is a whole template build and a capture on every host. */
-function browserSizesInUse(): BrowserVcpu[] {
-  return browserVcpu4Anywhere() ? [DEFAULT_BROWSER_VCPU, 4] : [DEFAULT_BROWSER_VCPU];
+ *  browsers (config.ts browserVcpuFor), the burst ones only while an org has burst browsers
+ *  (browserCpuBurstFor), since each is a whole template build and a capture on every host. */
+function browserSizesInUse(): BrowserSize[] {
+  return [DEFAULT_BROWSER_VCPU, ...(browserVcpu4Anywhere() ? [4 as const] : []), ...(browserCpuBurstAnywhere() ? ['burst' as const] : [])];
 }
 
 /** One pass of the keeper: every kind's current template is built before any create asks for it.
@@ -523,7 +524,7 @@ export function startBrowserTemplateKeeper(isLeader: () => boolean): void {
 
 /** Why the current template of a kind (at a size) is not there when its build failed: the newest row
  *  of its name is a failed one, or (this process's own) the templates route refused the last attempt. */
-async function lastFailure(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<{ id: string | null; reason: string } | null> {
+async function lastFailure(kind: BrowserKind, vcpu: BrowserSize = DEFAULT_BROWSER_VCPU): Promise<{ id: string | null; reason: string } | null> {
   const [last] = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
     .from(templates).where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template)))
     .orderBy(desc(templates.createdAt)).limit(1);
@@ -554,11 +555,13 @@ function templateUnavailable(auth: AuthCtx, kind: BrowserKind, failure: { id: st
 // the home region (its leader normally started it at boot), and a create nothing serves waits.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
-async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU, keep = false): Promise<BrowserTemplate> {
+async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false, vcpu: BrowserSize = DEFAULT_BROWSER_VCPU, keep = false): Promise<BrowserTemplate> {
   // A bigger browser (config.ts browserVcpuFor): its own template, whose capture is taken at its size, so
   // a create restores it. Until that is built (its first minutes for the org, or after a deploy that
   // changed the recipe), the kind's own template serves it at that size: a cold boot (a capture restores
-  // only at the size it was taken at, sandboxes.ts), so slower to start, never smaller.
+  // only at the size it was taken at, sandboxes.ts), so slower to start, never smaller. A burst browser
+  // (browserCpuBurstFor) is the default size's sandbox: until its own template is built, the kind's own
+  // serves it as a plain 2 vCPU browser, restored as every other.
   if (vcpu !== DEFAULT_BROWSER_VCPU) {
     const sized = await currentTemplate(kind, vcpu, keep);
     if (sized?.state === 'ready') return { id: sized.id, name: kindSpec(kind, vcpu).template, region: sized.region, vcpu };
@@ -576,7 +579,7 @@ async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = fa
 /** The operator path: build the pinned global template of a kind through the real templates route
  *  (admin only, checked there too). Optional: the home region builds it by itself. Elsewhere it
  *  only reads it: a build there would pin every create that names no region to that region. */
-export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless', vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<{ status: number; body: any }> {
+export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless', vcpu: BrowserSize = DEFAULT_BROWSER_VCPU): Promise<{ status: number; body: any }> {
   const { template: name, build, route } = kindSpec(kind, vcpu);
   const t = await currentTemplate(kind, vcpu);
   if (t) return { status: 200, body: { id: t.id, name, state: t.state } };
@@ -1056,7 +1059,7 @@ export async function createBrowser(
   // on the template it read itself.
   const fast = !input.pool && browserFastClaimEnabled(auth.orgId);
   // A keyed create reads its template beside its replay read (readyTemplate then finds it kept, or joins the read).
-  if (fast && idemKey) prefetchTemplate(input.headful ? 'headful' : 'headless', browserVcpuFor(auth.orgId));
+  if (fast && idemKey) prefetchTemplate(input.headful ? 'headful' : 'headless', browserSizeFor(auth.orgId));
   const replayed = await prior();
   if (replayed) return { status: 200, body: await replay(auth, replayed) };
   if (input.mode === 'auto') input = await withAuto(auth, input);
@@ -1116,9 +1119,9 @@ export async function createBrowser(
   // the control plane holds its recordings to, whatever the config says later.
   if (input.record) input = { ...input, recorder: recorderSettings() };
   // A proxy, request signing, restricted CDP, the CAPTCHA solver, recording, a viewport and extensions all need the current recipe's guest.
-  // The org's browser size (config.ts browserVcpuFor): its template carries it to the sandbox create.
+  // The org's browser size (config.ts browserSizeFor): its template carries it to the sandbox create.
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha || !!input.auto
-    || !!input.record || !!input.viewport || !!input.extensions?.length, browserVcpuFor(auth.orgId), fast);
+    || !!input.record || !!input.viewport || !!input.extensions?.length, browserSizeFor(auth.orgId), fast);
   // The current recipe's template of the kind, at the default size or at the org's own (its own template).
   const current = template.name === BROWSER_KINDS[kind].template || template.name === kindSpec(kind, template.vcpu).template;
   // The warm pool (warmPool.ts): a create of a granted org that asks for nothing a pooled browser lacks
@@ -2254,7 +2257,7 @@ function ownRegion(): string | null {
 /** Whether the org may have a pooled browser of the bucket now, in the region its fills land in
  *  (warmPool.ts poolAdmits): the keeper's check, the same as a claim's. */
 export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<boolean> {
-  const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
+  const t = await currentTemplate(b.kind, browserSizeFor(orgId));
   return poolAdmits(orgId, b, poolRegion(t?.region ?? null));
 }
 
@@ -2263,7 +2266,7 @@ export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<bo
  *  browser is always on the current recipe, restored from this region's own copy). */
 export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string | null> {
   // The org's size's template (a bigger browser's own): none filled until that one is ready.
-  const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
+  const t = await currentTemplate(b.kind, browserSizeFor(orgId));
   if (t?.state !== 'ready') return null;
   const region = poolRegion(t.region);
   if (!await templateCopiedHere(t.id, region)) return null;

@@ -3326,6 +3326,7 @@ func handle(ctx context.Context, c hostCommand) {
 		volFinalCommit(p.SandboxID, volGuestAlive)
 		volHoldForTeardown(p.SandboxID)
 		stopVM(p.SandboxID)
+		vmCPUMax.Delete(p.SandboxID) // its burst (cpu_burst.go) goes with it
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}
 		}
@@ -5618,9 +5619,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// The org has restoreFastNet (CP restoreFastNetEnabled): skip the shell
 			// MAC stamp for a native agent. Absent = false = the stamp, as before.
 			FastNet bool `json:"fastNet,omitempty"`
+			// A burst VM (cpu_burst.go): the vCPU threads its capture has, above
+			// its charge (cpu). Absent = a VM of its charge, as before.
+			CpuMax int `json:"cpuMax,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuMax)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -5842,6 +5846,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		}
 	}
 	vmsMu.Unlock()
+	// A cold boot has exactly cpu vCPUs: no burst (cpu_burst.go), whatever an
+	// earlier restore of this sandbox had.
+	setVMCPUMax(sandboxID, cpu, 0)
 
 	// Pre-flight: kernel + rootfs must exist on THIS host. Templates are
 	// host-local in v1; the scheduler doesn't know which hosts have which
@@ -6846,12 +6853,14 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 	if h := info.Config.Memory.HotpluggedSize; h != nil && *h > 0 {
 		ramBytes += *h
 	}
+	// A burst VM (cpu_burst.go) is recorded at its charge, from its jail
+	// marker, not at its vCPUs: its next stop and resume are weighted by it.
 	return &vmEntry{
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac, vsockCid: cid,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
 		chState:         info.State,
-		cpu:             info.Config.Cpus.BootVcpus,
+		cpu:             adoptedCPU(sandboxID, jailDir, info.Config.Cpus.BootVcpus),
 		ramMb:           int(ramBytes / (1024 * 1024)),
 	}, nil
 }

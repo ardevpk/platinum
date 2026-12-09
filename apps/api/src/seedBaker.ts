@@ -17,7 +17,7 @@ import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
 import { K, cfgNumber, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
-import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, browserSpec } from "./browsers/image";
+import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_SIZES, browserSpec, captureVcpusOf } from "./browsers/image";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -108,6 +108,12 @@ type SnapshotConfig = {
   // "test -f /run/ready". Polled via /exec.
   readyCmd?: string;
   readyCmdTimeoutSec?: number;  // default 180
+  // The vCPUs its builder boots with, and so every restore of its capture has, when that is more
+  // than `cpu`: a burst browser's template (browsers/image.ts captureVcpusOf). `cpu` stays what a
+  // create of the template asks and is charged, and what the restore gate matches (sandboxes.ts);
+  // the restore names these threads to the host (cpuMax), which caps the VM at them and weighs it
+  // as `cpu` (host-agent cpu_burst.go). Unset for every other config: captured at `cpu`.
+  vcpus?: number;
 };
 
 // DEPRECATION DEBT: the two hardcoded kortix entries below predate stateful
@@ -300,7 +306,15 @@ export function statefulCfgFor(tpl: { id: string; name: string; orgId?: string |
     // Capture-time builder env: bakes per-project state (repo, tokens) into
     // the warm snapshot so forks start with it already present.
     envVars: (tpl.captureEnv ?? undefined) as Record<string, string> | undefined,
+    // A burst browser's template is captured at its threads (SnapshotConfig.vcpus).
+    ...burstVcpus(tpl),
   };
+}
+
+/** SnapshotConfig.vcpus for a template: its capture's vCPUs when above its default_cpu, else nothing. */
+function burstVcpus(tpl: { name: string; orgId?: string | null; defaultCpu: number }): { vcpus?: number } {
+  const v = captureVcpusOf(tpl.name, tpl.orgId);
+  return v && v > tpl.defaultCpu ? { vcpus: v } : {};
 }
 
 // Warm files are a cache, not the template catalogue. Keep new/recent templates
@@ -736,7 +750,7 @@ export function hostSnapshotsFrom(snaps: unknown, pageCacheV: unknown): HostSnap
 
 /** The global templates the current browser recipes build, one per kind and size (image.ts browserSpec). */
 const CURRENT_BROWSER_TEMPLATES: ReadonlySet<string> = new Set(
-  (Object.keys(BROWSER_KINDS) as Array<keyof typeof BROWSER_KINDS>).flatMap((k) => BROWSER_VCPUS.map((v) => browserSpec(k, v).template)));
+  (Object.keys(BROWSER_KINDS) as Array<keyof typeof BROWSER_KINDS>).flatMap((k) => BROWSER_SIZES.map((v) => browserSpec(k, v).template)));
 
 /** A current browser template's snapshot this host baked with the cache dropped, on a host that now keeps it. */
 export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null }, inv?: HostSnapshots): boolean {
@@ -915,14 +929,18 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // must run the guest kernel the template was built with (guestKernel.ts); a
   // host on another kernel refuses here instead of relaunching a VM that never
   // reaches vsock-ready.
+  // A burst browser's builder (SnapshotConfig.vcpus) boots, is placed and is
+  // charged at its threads: it is a full VM of that size while it lives, and its
+  // capture is what every restore of the template has.
+  const builderCpu = cfg.vcpus ?? cfg.cpu;
   const placement = targetHostId
     ? await scheduleOnHost(targetHostId, {
-        cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel,
+        cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel,
         // A named host is still fenced by pool: maintainOnce already skips the
         // rest, and an admin capture naming a dedicated host is refused here.
         pools: bakePoolsFor(tpl.orgId),
       })
-    : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
+    : await schedule({ cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
   if (!placement) return false;
 
   const builderId = `sbx_${ulid()}`;
@@ -939,7 +957,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       templateId: tpl.id,
       hostId: placement.hostId,
       state: "provisioning",
-      cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
+      cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
       vsockCid: placement.vsockCid,
       metadata: { pool: true, snapshotBuilder: true, snapshotName: cfg.snapshotName },
     });
@@ -949,7 +967,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       op: "sandbox.create",
       payload: {
         sandboxId: builderId,
-        cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
+        cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
         vsockCid: placement.vsockCid,
         kernelPath: tpl.kernelPath,
         rootfsPath: tpl.rootfsPath,

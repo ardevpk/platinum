@@ -296,7 +296,8 @@ func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	cmd := exec.Command("systemd-run", append(append(vmScopeArgs(unitName, cpu, ramMb), "--"), argv...)...)
+	// A burst VM (cpu_burst.go) is capped at its threads, weighted as its charge.
+	cmd := exec.Command("systemd-run", append(append(vmScopeArgsCap(unitName, cpu, vmCPUMaxFor(sandboxID, cpu), ramMb), "--"), argv...)...)
 	cmd.Env = sandboxChildProcessEnv()
 	return cmd
 }
@@ -315,11 +316,18 @@ func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 // exec.Command can't express); the long form also avoids the "Unknown assignment:
 // =CPUWeight=400" error the -p=KEY=VAL form threw.
 func vmScopeArgs(unitName string, cpu, ramMb int) []string {
+	return vmScopeArgsCap(unitName, cpu, cpu, ramMb)
+}
+
+// vmScopeArgsCap is vmScopeArgs for a VM that may run more vCPU threads (cpuMax)
+// than it is charged for (cpu): CPUWeight is its charge's, CPUQuota its threads'
+// (cpu_burst.go). cpuMax at or below cpu is a VM of its charge, as vmScopeArgs.
+func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 	weight := cpu * 100
 	if weight < 100 {
 		weight = 100
 	}
-	cpuQuotaPct := cpu * 100
+	cpuQuotaPct := max(cpu, cpuMax) * 100
 	if cpuQuotaPct < 100 {
 		cpuQuotaPct = 100
 	}

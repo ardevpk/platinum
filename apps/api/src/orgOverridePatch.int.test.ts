@@ -169,3 +169,19 @@ dbTest('browserVcpu 4 is taken only with per-sandbox caps that fit it, and the c
   await patchOrgOverride(OTHER, { unset: ['browserVcpu'] }, 'test');
   expect([current()[FREE].browserVcpu, current()[OTHER].browserVcpu, current()[ORG].futureField]).toEqual([undefined, undefined, 'must-survive']);
 });
+
+// Burst browsers (config.ts browserCpuBurstFor) are the 2 vCPU size's: a boolean, written and taken back by
+// the admin PATCH, and never stored beside browserVcpu 4 (an org has one size or the other).
+dbTest('browserCpuBurst is a boolean the PATCH sets and unsets, never beside browserVcpu 4', async () => {
+  await expect(patchOrgOverride(OTHER, { set: { browserCpuBurst: 'yes' } }, 'test')).rejects.toThrow('browserCpuBurst');
+  await patchOrgOverride(OTHER, { set: { browserCpuBurst: true } }, 'test');
+  expect(current()[OTHER].browserCpuBurst).toBe(true);
+  await expect(patchOrgOverride(OTHER, { set: { browserVcpu: 4 } }, 'test')).rejects.toThrow('browserCpuBurst is for 2 vCPU browsers');
+  await patchOrgOverride(OTHER, { set: { browserVcpu: 4 }, unset: ['browserCpuBurst'] }, 'test');
+  await expect(patchOrgOverride(OTHER, { set: { browserCpuBurst: true } }, 'test')).rejects.toThrow('this org has browserVcpu 4');
+  expect([current()[OTHER].browserVcpu, current()[OTHER].browserCpuBurst]).toEqual([4, undefined]);
+  await patchOrgOverride(OTHER, { unset: ['browserVcpu'] }, 'test');
+  await patchOrgOverride(OTHER, { set: { browserCpuBurst: true } }, 'test');
+  await patchOrgOverride(OTHER, { unset: ['browserCpuBurst'] }, 'test');
+  expect([current()[OTHER].browserVcpu, current()[OTHER].browserCpuBurst, current()[ORG].futureField]).toEqual([undefined, undefined, 'must-survive']);
+});

@@ -930,6 +930,41 @@ dbTest('a fill whose CAPTCHA agent does not idle still pools the browser', async
   } finally { captchaIdleExit = 0; }
 });
 
+// Burst browsers (config.ts browserCpuBurstFor, image.ts BURST_VCPUS): an org granted browserCpuBurst gets
+// browsers on their own template (captured at 4 vCPUs) once it is built, and the kind's own while it builds,
+// and every one asks, and so is charged, the default 2 vCPU, 2 GiB sandbox.
+dbTest('an org with burst browsers: its own template once built, the kind\'s while it builds, always charged 2 vCPU and 2 GiB', async () => {
+  const { __setConfigValueForTest } = await import('../config');
+  const burst = browserSpec('headless', 'burst').template;
+  const burstId = await makeTemplate(pg);
+  try {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserCpuBurst: true } });
+    await pg`UPDATE templates SET name = ${burst}, org_id = NULL, state = 'building' WHERE id = ${burstId}`;
+    reset();
+    const a = await call('POST', '/v1/browsers', {});
+    expect(a.status).toBe(201);
+    expect([creates.at(-1).template, creates.at(-1).cpu, creates.at(-1).ram_mb]).toEqual([templateId, 2, 2048]);
+    await pg`UPDATE templates SET state = 'ready' WHERE id = ${burstId}`;
+    reset();
+    const b = await call('POST', '/v1/browsers', {});
+    expect(b.status).toBe(201);
+    expect([creates.at(-1).template, creates.at(-1).cpu, creates.at(-1).ram_mb, creates.at(-1).disk_gb]).toEqual([burstId, 2, 2048, 10]);
+    expect(Object.keys(creates.at(-1).envVars ?? {})).toContain('PT_BROWSER_UA');
+    // The org's limits read the size it is charged.
+    const lim = await call('GET', '/v1/browsers/limits');
+    expect([lim.body?.browser_size?.cpu, lim.body?.browser_size?.ram_mb]).toEqual([2, 2048]);
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    reset();
+    const c = await call('POST', '/v1/browsers', {});
+    expect(c.status).toBe(201);
+    expect([creates.at(-1).template, creates.at(-1).cpu, creates.at(-1).ram_mb]).toEqual([templateId, 2, 2048]);
+    for (const x of [a, b, c]) await call('DELETE', `/v1/browsers/${x.body.id}`);
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    await pg`UPDATE templates SET state = 'failed', name = ${'gone-' + burstId} WHERE id = ${burstId}`;
+  }
+});
+
 // A per-org browser size (config.ts browserVcpuFor, image.ts browserSpec): an org granted browserVcpu 4
 // gets 4 vCPU, 4 GiB browsers, on their own template once it is built (its capture is taken at that size,
 // so a create restores it), and on the kind's template at that size until then (a cold boot).

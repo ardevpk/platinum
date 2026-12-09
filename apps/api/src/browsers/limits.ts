@@ -37,7 +37,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import { BROWSER_SANDBOX, browserSpec } from './image';
-import { K, browserDefaultPlatform, browserIdleTimeoutDefault, browserVcpuFor } from '../config';
+import { K, browserDefaultPlatform, browserIdleTimeoutDefault, browserSizeFor } from '../config';
 import { meterPrice } from '../meterCharge';
 import { quotedPrices } from '../billingFinalize';
 import { effectiveOrgPool, orgPoolUsage, regionSupply } from '../orgPool';
@@ -224,8 +224,9 @@ export async function browserLimits(auth: AuthCtx) {
   ]);
   const pool = effectiveOrgPool(auth.orgId, supply);
   const cap = { cpu: pool.maxTotalCpu, ramMb: pool.maxTotalRamMb, diskGb: pool.maxTotalDiskGb };
-  // The org's browser size (config.ts browserVcpuFor: 2 vCPU, or 4 for an org granted it).
-  const size = browserSpec('headless', browserVcpuFor(auth.orgId)).sandbox;
+  // The org's browser size (config.ts browserSizeFor: 2 vCPU, or 4 for an org granted it; a burst one is
+  // charged as its 2 vCPU, 2 GiB sandbox).
+  const size = browserSpec('headless', browserSizeFor(auth.orgId)).sandbox;
   return {
     running,
     max_running: fit(cap, size),
