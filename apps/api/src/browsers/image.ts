@@ -1015,16 +1015,27 @@ const READ_CHROMIUM = 'cat /opt/chrome-for-testing/* /usr/local/bin/node >/dev/n
  * is deleted with it, as before. A seed that fails (no network in the builder, no page loaded, Chromium
  * not closing) is no seed, said in the log, and the capture goes on: no browser depends on it.
  *
+ * The seed asks with the user agent a browser of the default platform carries (fingerprint.ts, linux:
+ * the pinned Chromium's own, "HeadlessChrome" read as "Chrome"). That matters: Wikipedia answers its
+ * load.php stylesheets, scripts and icons with Vary: User-Agent, and Chromium's cache keeps one entry per
+ * URL and answers it only to a request with the user agent it was stored with. A browser with a Windows or
+ * macOS fingerprint is answered from the seed only where a site does not vary on it (Dev, 2026-12-09, a
+ * restore of a capture of this template, first visit to the list's first page: 12 of 22 and 12 of 23 static
+ * assets from the disk cache with the linux user agent, 3 of 27 with Chromium's headless one, 0 of 26 for
+ * a restore of the same image without WEB_CACHE_ENV).
+ *
  * At the restore, once the create's env is exported, a browser whose env has WEB_CACHE_ENV=1 starts on
  * a profile that holds the seed: the browser user moves both directories into the empty profile
  * before Chromium first starts. A browser without it starts as every browser did before, its profile
  * empty; the seed stays unused on its disk. A cold boot (no capture on the host) has no seed.
  *
  * What a page can learn from it, and the bounds:
- * - Only stylesheets, scripts, fonts and images are kept: the seed makes every other response
- *   uncacheable (no page, no API answer), sets no cookie or storage, and Chromium never writes a
- *   Set-Cookie header into its cache. The pages are public, fetched with no login, so nothing in the
- *   cache is any person's.
+ * - Only stylesheets, scripts, fonts and images are kept: the seed fetches each page itself and hands
+ *   it to Chromium uncacheable (a page never reaches Chromium's network stack, so never its cache),
+ *   refuses every other request (no API answer, no beacon), sets no cookie or storage, and Chromium
+ *   never writes a Set-Cookie header into its cache. The pages are public, fetched with no login, so
+ *   nothing in the cache is any person's (Dev, 2026-12-09: 512 entries, scripts, stylesheets, fonts and
+ *   images; no page).
  * - Chromium's HTTP cache and code cache are keyed by the top-level site (cache partitioning): a site
  *   can tell whether its own assets are cached (by timing), never another site's. A site of the list
  *   sees a browser that has visited it before, as most people's browsers have.

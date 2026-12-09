@@ -9,10 +9,13 @@
 import { expect, test } from 'bun:test';
 import { gzipSync } from 'node:zlib';
 import { join } from 'node:path';
+import { CHROME_FULL_VERSION, fingerprintFor } from '../fingerprint';
 
 const SEED = join(import.meta.dir, 'web-cache-seed.cjs');
 const hasNode = Bun.spawnSync(['node', '--version']).exitCode === 0;
 const PAGE = '<!doctype html><title>a page</title><script src=/app.js></script>';
+/** The pinned Chromium's own user agent, headless (its /json/version), as the warm-up reports it. */
+const HEADLESS_UA = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/${CHROME_FULL_VERSION.split('.')[0]}.0.0.0 Safari/537.36`;
 
 /** A site: /a answers a page with a cookie, validators and a gzip body; /r redirects to /a. */
 function site() {
@@ -35,7 +38,7 @@ function devtools(fetchEnableError = false) {
     fetch(req, s) {
       if (new URL(req.url).pathname === '/json/version') {
         return Response.json({ webSocketDebuggerUrl: `ws://127.0.0.1:${s.port}/devtools/browser/x`,
-          'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36' });
+          'User-Agent': HEADLESS_UA });
       }
       return s.upgrade(req) ? undefined : new Response('', { status: 400 });
     },
@@ -91,8 +94,11 @@ test.skipIf(!hasNode)('pages never reach Chromium\'s network stack, static asset
     expect(out).toMatchObject({ visited: 4, loaded: 4, pages: 4, assets: 4, refused: 8 });
     // Every request, paused before it is sent.
     expect(d.seen.patterns).toEqual([{ urlPattern: '*', requestStage: 'Request' }]);
-    // A desktop Chrome's user agent, not the headless one, on the pages too; no cookie sent.
-    const ua = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36';
+    // A desktop Chrome's user agent, not the headless one, on the pages too; no cookie sent. It is the one a
+    // browser of the default platform (linux) carries, byte for byte: Wikipedia's assets vary on User-Agent, and
+    // Chromium's cache answers such an entry only to a request with the user agent it was stored with.
+    const ua = fingerprintFor('any', { platform: 'linux' }).userAgent;
+    expect(ua).toBe(HEADLESS_UA.replace('HeadlessChrome', 'Chrome'));
     expect(d.seen.ua).toBe(ua);
     // (Only the walk's own paths: a machine's port probe may ask the stand-in site for / too.)
     const walk = a.asked.filter((x) => x.path === '/a' || x.path === '/r');
