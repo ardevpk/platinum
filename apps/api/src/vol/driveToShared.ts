@@ -63,14 +63,14 @@ import { waitForCommand } from '../api/_helpers';
 import { execInvm } from '../invmAgent';
 import { commitById, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { factsSql } from './convertSyncMode';
-import { diffCommits, mutateFiles, readFile, statFile, writeFile } from './files';
+import { diffCommits, filePieces, mutateFiles, readFile, statFile, writeFile } from './files';
 import { GatewayError } from './gateway';
 import { hostVolV } from './fastack';
 import { assertMountedImagesCurrent, mountedImages, prepareMountSet, volMountPayload, type MountRow } from './mounts';
 import { newMountId } from './paths';
 import { volumeFormat, type Author } from './service';
 import { admitSharedfsWriter, fleetMovesAgents, GUEST_SHARE_CAP, GUEST_UPGRADE_CAP, hostSharedfsV, SHAREDFS_V_MOVES_AGENT, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
-import { sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFiles';
+import { sfsAdopt, sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFiles';
 import { sfsChanges } from './sharedfsHistory';
 import { gatewayVolumeSide, type VolEntry, type VolumeSide } from './source/volumeSide';
 
@@ -379,22 +379,10 @@ export async function claimMoveLease(volumeId: string, opts: { clock?: () => num
 }
 
 /**
- * The content of one drive file for the shared volume: the one seam between
- * the tree (planTree, metadata only) and the data.
- *
- * Primary path, once shared volumes are on format 2 (#3685): metadata only.
- * A format 2 drive's file is already pieces in the org store; this returns
- * the file's {size, refs, spans} and the sink calls the file API's adopt
- * instead of a PUT, so no byte is read or written. It waits on a gateway
- * read that maps a file at a commit to its pieces (index extents, image
- * blocks, recipes): neither main nor #3685 has one yet.
- *
- * Fallback, and the only path until then: today a shared volume stores its
- * own 1 MiB chunks (hosts/sharedfs/internal/wire/wire.go ChunkSize), so the
- * content is the file's bytes, read from the drive's commit through its
- * gateway (index extents to blocks) and written by the file API, which
- * chunks them. Only this function and the one put in copyPass change when the
- * ref path lands; the plan, the fence, the flip and the rollback do not.
+ * The content of one drive file for the shared volume, as bytes: the
+ * fallback of the two content paths (adoptFile is the primary one), read
+ * from the drive's commit through its gateway (index extents to blocks) and
+ * written by the file API, which chunks them and stores their pieces.
  */
 function driveContent(vol: VolumeRecord, at: CommitRecord, e: TreeEntry): ReadableStream<Uint8Array> {
   // Range by range: one gateway read is bounded in time (files.ts readFile),
@@ -453,8 +441,62 @@ async function retrying<T>(fn: () => Promise<T>, check: () => void = () => {}): 
 export type Guard = { check(): void; signal?: AbortSignal };
 const NO_GUARD: Guard = { check() {} };
 
-/** One pass: what it wrote, and where its time went (the two listings; the file copies). */
-export type PassStats = { files: number; bytes: number; links: number; dirs: number; removed: number; skipped: number; ms: number; listMs: number; filesMs: number };
+/** One pass: what it wrote, and where its time went (the two listings; the file copies). adopted: files of `files` named by their pieces, no byte copied. */
+export type PassStats = { files: number; bytes: number; adopted: number; links: number; dirs: number; removed: number; skipped: number; ms: number; listMs: number; filesMs: number };
+
+/**
+ * A pass's state of the pieces path: on until it fails ADOPT_FAILURES_OFF
+ * times (a file API without adopt, a metad without the org store), or at
+ * once when the gateway has no pieces read (an older host): every file after
+ * copies its bytes.
+ */
+type AdoptState = { on: boolean; failures: number };
+const ADOPT_FAILURES_OFF = 3;
+/** A gateway refusal about this one file (stored whole, too many pieces, an ext4 refusal, gone): its bytes are copied, the path stays on. */
+const filePiecesRefusal = (e: unknown) => e instanceof GatewayError && e.status >= 400 && e.status < 500 && e.code !== 'not_found' && e.code !== 'forbidden';
+
+/**
+ * The primary content path: a file of a format 2 drive is already pieces in
+ * the org's store, which is also the shared volume's store
+ * (hosts/sharedfs/internal/metad orgstore.go). The gateway maps the file at
+ * the commit to its pieces (volgw pieces.go: index extents, image blocks,
+ * their recipes) and the file API's adopt names them for the shared file:
+ * no piece is stored again, and a full 1 MiB chunk that is exactly an image
+ * block (a file the gateway wrote, or ext4 placed on the 1 MiB grid) is
+ * named by that block without being read (metad adopt.go). Every other chunk
+ * is assembled once in metad to learn its name (sha256 of its bytes): read
+ * from the store, never written. false: copy the file's bytes instead
+ * (driveContent).
+ */
+async function adoptFile(volumeId: string, vol: VolumeRecord, at: CommitRecord, e: TreeEntry, st: AdoptState, guard: Guard): Promise<boolean> {
+  if (!st.on || e.size === 0) return false;
+  const fail = (why: string, off = false) => {
+    st.failures++;
+    if (st.on && (off || st.failures >= ADOPT_FAILURES_OFF)) {
+      st.on = false;
+      console.warn(`[drive-to-shared] ${volumeId}: copying file bytes from here on, not adopting pieces: ${why}`);
+    }
+    return false;
+  };
+  guard.check();
+  let pieces;
+  try {
+    pieces = await filePieces(vol, at, e.path);
+  } catch (err: any) {
+    if (filePiecesRefusal(err)) return false;
+    return fail(`pieces of /${e.path}: ${err?.message ?? err}`, err instanceof GatewayError && err.code === 'not_found');
+  }
+  if (pieces?.size !== e.size) return fail(`pieces of /${e.path} name ${pieces?.size} bytes, the listing ${e.size}`);
+  guard.check();
+  try {
+    await sfsAdopt(volumeId, `/${e.path}`, pieces, { org: vol.orgId, mtimeMs: e.mtime, mode: perm(e.mode) || undefined, mkdirs: true, signal: guard.signal });
+    return true;
+  } catch (err: any) {
+    guard.check();
+    if (guard.signal?.aborted) throw err;
+    return fail(`adopt of /${e.path}: ${err?.message ?? err}`);
+  }
+}
 
 const notFound = (e: unknown) => e instanceof VolConflict && e.code === 'path_not_found';
 
@@ -539,11 +581,18 @@ export async function copyPass(volumeId: string, drive: VolumeSide, at: string, 
     plan = planTree(src.map(fromVol), dst);
   }
   const p = plan;
-  const out: PassStats = { files: p.files.length, bytes: 0, links: p.links.length, dirs: p.dirs.length, removed: p.removes.length, skipped: p.skipped.length, ms: 0, listMs: Date.now() - t0, filesMs: 0 };
+  const out: PassStats = { files: p.files.length, bytes: 0, adopted: 0, links: p.links.length, dirs: p.dirs.length, removed: p.removes.length, skipped: p.skipped.length, ms: 0, listMs: Date.now() - t0, filesMs: 0 };
+  // Pieces only from a format 2 drive; a format 1 one stores its blocks whole.
+  const adopt: AdoptState = { on: volumeFormat(vol) >= 2, failures: 0 };
   await pool(p.removes, parallel, async (x) => { await retrying(() => sfsFiles.remove(volumeId, `/${x}`, true, { signal }), check).catch((e) => { if (!notFound(e)) throw e; }); });
   await byDepth(p.dirs, parallel, false, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`, {}, { signal }), check); });
   const tf = Date.now();
   await pool(p.files, parallel, async (e) => {
+    if (await adoptFile(volumeId, vol, commit, e, adopt, guard)) {
+      out.adopted++;
+      out.bytes += e.size;
+      return;
+    }
     await retrying(() => sfsFiles.put(volumeId, `/${e.path}`, driveContent(vol, commit, e), { mtimeMs: e.mtime, mode: perm(e.mode) || undefined, mkdirs: true, size: e.size, signal }), check);
     out.bytes += e.size;
   });

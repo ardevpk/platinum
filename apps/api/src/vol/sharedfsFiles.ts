@@ -335,6 +335,22 @@ export const sfsFiles: SfsFiles = {
   remove(vol, path, recursive, o = {}) { return json(call('DELETE', vol, 'file', { path, recursive }, { signal: o.signal })); },
 };
 
+/** A file's content as format 2 pieces of the org's store: the body the file API's adopt takes (the gateway's pieces read). */
+export type FilePieces = { size: number; refs: unknown[]; spans: unknown[]; blocks?: string[] };
+
+/**
+ * Create (or replace) the file at `path` whose content is `pieces`, already
+ * in the store of `org`: metad names them and stores no file byte again
+ * (hosts/sharedfs/internal/fileapi format2.go, metad adopt.go). Answers the
+ * entry, as a put does.
+ */
+export function sfsAdopt(vol: string, path: string, pieces: FilePieces, o: CallOpts & { org: string; mtimeMs?: number; mode?: number; mkdirs?: boolean }): Promise<{ entry: SfsEntry; stamp: string | null }> {
+  return json(call('POST', vol, 'adopt', {
+    path, org: o.org, mtime_ms: o.mtimeMs && o.mtimeMs > 0 ? Math.floor(o.mtimeMs) : undefined,
+    mode: o.mode !== undefined ? o.mode.toString(8) : undefined, mkdirs: o.mkdirs,
+  }, { body: new TextEncoder().encode(JSON.stringify(pieces)), timeoutMs: 600_000, signal: o.signal, headers: { 'content-type': 'application/json' } }));
+}
+
 /**
  * A shared volume's counters as the metadata service keeps them: inodes
  * (files, folders and links, the root left out), logical bytes (the sizes of

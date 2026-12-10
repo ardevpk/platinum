@@ -335,7 +335,14 @@ func (s *ChunkStore) assembleRaw(sha string, blob []byte) ([]byte, *volfmt.Recip
 	}
 	raw := buf[:recipeLen(rec)]
 	if shaHex(raw) != sha {
-		return nil, nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
+		// A block writer's recipe of the same name leaves the block's
+		// trailing zeros out (volimg chunkplan.go: zero units get no span),
+		// and a recipe is replaced by whichever writer comes last: the chunk
+		// is then the whole 1 MiB block.
+		if len(raw) == len(buf) || shaHex(buf) != sha {
+			return nil, nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
+		}
+		raw = buf
 	}
 	return raw, rec, nil
 }

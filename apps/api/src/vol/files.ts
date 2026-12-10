@@ -17,6 +17,7 @@ import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue, type Attribution, type OnBehalfOf } from './validate';
 import { entryOut, listEntryOut } from './listEntry';
+import type { FilePieces } from './sharedfsFiles';
 
 export const MERGE_WAIT_MS = 30_000;
 
@@ -209,6 +210,16 @@ export async function statFile(vol: VolumeRecord, at: CommitRecord, path: string
     ...entryOut(e), mode: Number(e.mode ?? 0), uid: Number(e.uid ?? 0), gid: Number(e.gid ?? 0),
     symlink_target: e.symlinkTarget ?? null, version: e.version ?? null, commit_id: at.id,
   };
+}
+
+/**
+ * A file of a format 2 commit as the format 2 pieces that hold its bytes
+ * (volgw pieces.go): the body a shared volume's adopt takes. 409 not_pieces
+ * when a block of it is stored whole; 413 too_many_pieces past the gateway's
+ * bound. A gateway from before the route answers 404 not_found.
+ */
+export function filePieces(vol: VolumeRecord, at: CommitRecord, path: string): Promise<FilePieces> {
+  return gatewayCall(vol, 'GET', 'pieces', { query: { ...refQuery(refOf(at)), path: apiPath(path) }, timeoutMs: 120_000 });
 }
 
 /** The gateway's raw response, streamed through. The caller copies status and headers. */

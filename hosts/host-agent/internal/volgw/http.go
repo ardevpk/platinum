@@ -249,7 +249,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var err error
 	switch {
-	case r.Method == http.MethodGet && (rest == "ls" || rest == "stat" || rest == "read"):
+	case r.Method == http.MethodGet && (rest == "ls" || rest == "stat" || rest == "read" || rest == "pieces"):
 		if org, vol, err = g.authorize(r, org, vol, "read"); err != nil {
 			break
 		}
@@ -280,6 +280,12 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		case "read":
 			err = g.serveRead(w, r, org, vol, ref, p)
 			if err == nil {
+				return
+			}
+		case "pieces":
+			var res *PiecesResult
+			if res, err = g.Pieces(ctx, org, vol, ref, p); err == nil {
+				writeJSON(w, 200, res)
 				return
 			}
 		}
