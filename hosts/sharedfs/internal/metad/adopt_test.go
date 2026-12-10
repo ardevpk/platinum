@@ -209,45 +209,52 @@ func TestAdoptWrongBlockNameIsAssembled(t *testing.T) {
 }
 
 // TestAdoptMeasure (PT_ADOPT_MEASURE=<MiB>): one file of a block volume
-// moved to a shared volume three ways, the store bytes each reads and writes
-// and its time (a local fake S3 with no latency: CPU, hashing and the
-// store's own work only): the bytes PUT as the file API's put stores them,
-// adopt without block names, adopt with them.
+// moved to a shared volume three ways, each in a store of its own holding
+// only the block volume's objects, with the store bytes each reads and
+// writes and its time (a local fake S3 with no latency: CPU, hashing and
+// the store's own work, no network): the bytes PUT as the file API's put
+// stores them (the drive's read of them through its gateway is not
+// counted), adopt without block names, adopt with them.
 func TestAdoptMeasure(t *testing.T) {
 	mib, _ := strconv.Atoi(os.Getenv("PT_ADOPT_MEASURE"))
 	if mib <= 0 {
 		t.Skip("PT_ADOPT_MEASURE=<MiB> runs it")
 	}
-	e, f := s3Env(t, testVolRoot)
 	file := randChunk(mib<<20 + 300<<10)
-	req, blocks := blockVolumeFile(t, e, file)
-	for _, v := range []string{"put", "plain", "named"} {
-		if err := e.s.SetVolOrg(v, "org_a"); err != nil {
-			t.Fatal(err)
-		}
-		e.dial(v, "A", false, "")
-	}
 	type m struct {
 		read, written int64
 		ms            float64
 	}
-	run := func(fn func()) m {
+	run := func(fn func(e *tenv, req AdoptReq, blocks []string)) m {
+		e, f := s3Env(t, testVolRoot)
+		req, blocks := blockVolumeFile(t, e, file)
+		if err := e.s.SetVolOrg("v", "org_a"); err != nil {
+			t.Fatal(err)
+		}
+		e.dial("v", "A", false, "")
 		e.s.orgs.DropCache(true)
 		r0, w0 := f.packGetBytes.Load(), f.putBytes.Load()
 		t0 := time.Now()
-		fn()
+		fn(e, req, blocks)
 		return m{f.packGetBytes.Load() - r0, f.putBytes.Load() - w0, float64(time.Since(t0).Microseconds()) / 1000}
 	}
-	named := req
-	named.Blocks = blocks
-	// last, the put: the file's bytes in, chunked and stored (its pieces
-	// are new to this metad's catalog, as a block writer's are)
-	byName := run(func() { postAdopt(t, e, "named", named) })
-	plain := run(func() { postAdopt(t, e, "plain", req) })
-	put := run(func() {
+	put := run(func(e *tenv, _ AdoptReq, _ []string) {
 		for off := 0; off < len(file); off += 1 << 20 {
-			e.orgPut("org_a", file[off:min(off+1<<20, len(file))])
+			b := file[off:min(off+1<<20, len(file))]
+			req, _ := http.NewRequest(http.MethodPut, "http://"+e.http+"/chunk/"+shaHex(b)+"?o=org_a", bytes.NewReader(b))
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil || resp.StatusCode != 200 {
+				t.Fatalf("put chunk: %v %v", err, resp)
+			}
+			resp.Body.Close()
 		}
+		cs := orgStoreOf(t, e, "org_a")
+		waitFor(t, "upload", func() bool { return cs.pending.Load() == 0 })
+	})
+	plain := run(func(e *tenv, req AdoptReq, _ []string) { postAdopt(t, e, "v", req) })
+	byName := run(func(e *tenv, req AdoptReq, blocks []string) {
+		req.Blocks = blocks
+		postAdopt(t, e, "v", req)
 	})
 	for _, x := range []struct {
 		n string
