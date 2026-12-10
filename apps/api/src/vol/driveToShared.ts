@@ -1375,7 +1375,9 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
     const force = prev ? (p: string, fp: string) => prev.get(p) !== fp
       : (_p: string, _fp: string, mtime: number) => since !== null && mtime > since;
     const s = await blockPass(volumeId, sides, headNow, at, force, parallel, guard);
-    out.passes!.push(s);
+    // The counters only: an outcome is kept (admin batches), a pass's per-file maps are not.
+    const { fps: _f, unlinked: _u, head: _h, hardlinked: _l, ...counts } = s;
+    out.passes!.push({ ...counts, links: s.unlinked.length });
     fps = s.fps;
     headNow = s.head;
     notCarried = { links: s.unlinked, hardlinked: s.hardlinked, skipped: s.skipped };
