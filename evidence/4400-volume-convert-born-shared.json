@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-convert-born-shared",
+  "pr": 4400,
+  "commit": "5d82217066248669a64ae5f0a3a8efaccd3481d2",
+  "claim": "A volume created shared converts to block through POST /v1/volumes/{v}/convert: dry run 200 eligible (409 born_shared before); blockPass carries bytes, mode and mtime.",
+  "metrics": [
+    {
+      "name": "POST /v1/volumes/{v}/convert {\"to\":\"block\",\"dry_run\":true} on a volume created shared",
+      "unit": "HTTP status",
+      "before": 409,
+      "after": 200,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55493/pt bun test src/api/volumes.convert.int.test.ts (scratch Postgres 16, bun run db:migrate), test 'to block: a volume created shared is eligible ...'; before: api/volumes.ts, vol/convertVolume.ts and vol/driveToShared.ts from 4689196aa"
+    },
+    {
+      "name": "files written per block commit by a pass of 1200 small files",
+      "unit": "files per commit",
+      "before": 1,
+      "after": 500,
+      "n_before": 1200,
+      "n_after": 1200,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/driveToShared.toBlock.test.ts, test 'many files go in batches of at most 500' (3 commits: 500/500/200); before: the write-back in rollbackDrive at 4689196aa made one writeFile commit per file (read from the code)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/driveToShared.toBlock.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/driveToShared.toBlock.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 4689196aa the file does not load: blockPass and classFor are not exported (they do not exist)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.convert.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55493/pt bun test src/api/volumes.convert.int.test.ts: 13 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/volumes.ts, vol/convertVolume.ts and vol/driveToShared.ts from 4689196aa: 11 pass, 2 fail (a volume created shared answered 409 born_shared; a run to block stopped at write_back, not size)"
+    },
+    {
+      "id": "packages/cli/test/volume-convert.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test: 367 pass; packages/mcp bun test: 311 pass; sdk-ts test/volumes.test.ts: 39 pass; sdk-py tests/test_volumes.py: 40 passed",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [],
+  "not_measured": [
+    {
+      "what": "dynamic test verify/giga/checks_volume_convert.py::volume.convert.born_shared_to_block against a live API",
+      "why": "written and registered (giga.py list shows it) but not run: no live environment serves this branch and the PR lane no longer runs PR heads; it runs at the pre-prod gate once merged"
+    },
+    {
+      "what": "a real move to block through a gateway and metad (passes, pause_ms, flip)",
+      "why": "the local stack has no gateway, and this machine's disk (98% full) makes the local test metad refuse writes; the passes are proven against fake sides only"
+    }
+  ],
+  "rollback": "Revert the squash commit: a volume created shared answers 409 born_shared again and the move back returns to the per-file write-back. Volumes already moved stay block; no schema change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4400",
+    "apps/api/src/vol/driveToShared.ts",
+    "apps/api/src/vol/service.ts",
+    "apps/api/src/vol/grow.ts"
+  ]
+}
