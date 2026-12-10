@@ -7,11 +7,13 @@
 
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { BFCACHE_ENV, BFCACHE_OFF_SWITCH } from './image';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import { KILL_CHROMIUM, NO_DAD, ROOT_NO_BARRIER } from './image';
+import { LIST_STEPS, LIST_STEP_ENVS } from './image';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
@@ -1132,6 +1134,25 @@ const IMAGE_POLICY = `{
 }
 `;
 
+test('back/forward cache: Chromium starts from its list less --disable-back-forward-cache only when the create asked for it', () => {
+  expect(BFCACHE_OFF_SWITCH).toBe('--disable-back-forward-cache');
+  expect(LIST_STEP_ENVS.has(BFCACHE_ENV)).toBe(true);
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const files = guestFiles(sup);
+    for (const [camo, bf, list, on] of [['', '', 'chromium.flags', false], ['', '1', 'chromium.flags', true], ['3', '1', 'chromium-camo3.flags', true],
+      ['4', '1', 'chromium-camo3.flags', true], ['3', '', 'chromium-camo3.flags', false], ['', '0', 'chromium.flags', false], ['', 'yes', 'chromium.flags', false]] as const) {
+      const base = files[list].split(' ');
+      // The switch sits between two others in every shipped list, where the step's pattern (a space each side) finds it.
+      expect(base.indexOf(BFCACHE_OFF_SWITCH)).toBeGreaterThan(0);
+      expect(base.indexOf(BFCACHE_OFF_SWITCH)).toBeLessThan(base.length - 1);
+      const got = listChosen(sup, { ...(camo ? { [CAMO_ENV]: camo } : {}), ...(bf ? { [BFCACHE_ENV]: bf } : {}) });
+      expect([camo, bf, got]).toEqual([camo, bf, on ? base.filter((f) => f !== BFCACHE_OFF_SWITCH) : base]);
+    }
+  }
+  // The capture builder's warm-up keeps the regular list.
+  expect(BROWSER_EXPANDED).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile');
+});
+
 test('the boot policy edit: permissions at their defaults, new tabs blank, no file dialog, valid JSON, idempotent', () => {
   const d = mkdtempSync(join(tmpdir(), 'browser-policy-'));
   const f = join(d, 'policy.json');
@@ -1186,6 +1207,32 @@ test('the supervisor starts Chromium with the wave-3 switches only when the crea
   }
   expect(BROWSER_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
   expect(HEADFUL_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
+});
+
+/** The supervisor's list choice and list steps, run in sh over its guest bundle: the switches Chromium starts with. */
+function listChosen(sup: string, env: Record<string, string>): string[] {
+  const lines = sup.split('\n');
+  const at = lines.findIndex((l) => l.includes('cf=chromium.flags'));
+  const R = mkdtempSync(join(tmpdir(), 'list-'));
+  try {
+    for (const [k, v] of Object.entries(guestFiles(sup))) if (k.endsWith('.flags') || /^flags-[a-z]+\.sh$/.test(k)) writeFileSync(join(R, k), v);
+    const r = Bun.spawnSync(['sh', '-c', `${lines[at]}\n${lines[at + 1]}\ncat "$R/$cf"`], { env: { PATH: process.env.PATH!, R, ...env } });
+    if (r.exitCode !== 0) throw new Error(`list choice: ${r.stderr.toString()}`);
+    return r.stdout.toString().trim().split(/\s+/);
+  } finally { rmSync(R, { recursive: true, force: true }); }
+}
+
+test('list steps: the supervisor sources each one after it picks a list; with no step env set, Chromium gets the shipped list', () => {
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const lines = sup.split('\n');
+    const at = lines.findIndex((l) => l.includes('cf=chromium.flags'));
+    expect(lines[at + 1]).toBe('  for s in $R/flags-*.sh; do [ -f "$s" ] && . "$s"; done');
+    const files = guestFiles(sup);
+    for (const name of Object.keys(LIST_STEPS)) expect(files[name]).toBe(LIST_STEPS[name]);
+    expect(listChosen(sup, {})).toEqual(files['chromium.flags'].split(' '));
+    expect(listChosen(sup, { [CAMO_ENV]: '3' })).toEqual(files['chromium-camo3.flags'].split(' '));
+  }
+  expect(LIST_STEP_ENVS.size).toBe(Object.keys(LIST_STEPS).length);
 });
 
 test('the shipped init script: wave 3 strict, the script every other browser gets as it shipped before', () => {
