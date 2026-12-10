@@ -2107,6 +2107,40 @@ function bumpActivity(sandboxId: string): void {
     .catch((e) => console.warn(`[bumpActivity] ${sandboxId} update failed:`, e?.message ?? e));
 }
 
+// The region's supply as a create reads it (the org pool's share ceiling,
+// orgPool.ts). An entry at least half its 30 s TTL old is answered as it is and
+// read again in the background (regionSupply `ahead`), so under steady traffic
+// no create waits for that read; before, one create per 30 s per control plane
+// paid it in line. The answer is the cached supply either way, never older than
+// the TTL.
+const createSupply = () => regionSupply(db, Date.now(), true);
+
+// A create's template last_used_at bump (seedBaker's use-driven resolution).
+// THROTTLED IN SQL: it only writes when the stamp is over 2 minutes old, so a
+// burst of spawns from one hot template collapses to a single row write instead
+// of N row-lock contentions — the baker only needs minute-granularity recency.
+// THROTTLED HERE TOO: the SQL throttle still cost every create a request-pool
+// connection and a round trip (~55 ms for a write on prod) to change nothing.
+// This process sends it at most once per template per 2 minutes; the SQL
+// throttle stays for the other control planes. A send that fails is forgotten,
+// so the next create sends it again, as before.
+const TEMPLATE_USE_BUMP_MS = 120_000;
+const templateUseBumped = new Map<string, number>();
+function bumpTemplateLastUsed(tplId: string): void {
+  const now = Date.now();
+  if (now - (templateUseBumped.get(tplId) ?? 0) < TEMPLATE_USE_BUMP_MS) return;
+  if (templateUseBumped.size > 10_000) templateUseBumped.clear();   // unbounded-growth backstop
+  templateUseBumped.set(tplId, now);
+  fireForget('bump-last-used',
+    dbGlobal.update(templates).set({ lastUsedAt: new Date() })
+      .where(sqlExpr`${templates.id} = ${tplId} AND (${templates.lastUsedAt} IS NULL OR ${templates.lastUsedAt} < now() - interval '2 minutes')`)
+      .then(() => undefined)
+      .catch((e: any) => {
+        if (templateUseBumped.get(tplId) === now) templateUseBumped.delete(tplId);
+        console.warn(`[spawn] last_used bump ${tplId}: ${e?.message ?? e}`);
+      }));
+}
+
 // Wrap fire-and-forget promises so failures land in journalctl instead of
 // disappearing into the void. Use this instead of bare `.catch(() => {})`
 // — silent swallow was hiding broken audit logging + missed webhook deliveries.
@@ -5681,6 +5715,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (raw.template) {
         return c.json({ error: 'pass either `template` or `image`, not both' }, 400);
       }
+      const inlineSpec = { ...raw.image, region: raw.region };
+      // spawnFewerRoundTrips: the inline template's read goes out now, beside
+      // the credit gate's answer, from THE INLINE LOOKUP CACHE (api/templates.ts)
+      // when it holds the row. Only the read is early: the gate below still
+      // refuses first, and the build or any write waits for it.
+      const inlineEarly = fewerRoundTrips ? import('./templates').then((m) => m.readInlineTemplate(inlineSpec, auth, 'cached')) : undefined;
+      inlineEarly?.catch(() => {}); // a refusal by the gate never reads it
       // Credit gate BEFORE the inline-image build. resolveImageSpecToTemplate
       // runs podman on the shared build fleet, and this handler's own credit
       // gate (creditGateBlockReason, further down pre-tx) fires only AFTER the
@@ -5707,8 +5748,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // for the build, and stop waiting before the held timeout does.
       const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
       try {
-        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth,
-          { waitTimeoutMs: INLINE_BUILD_WAIT_MS });
+        let { templateId, cached } = await resolveImageSpecToTemplate(inlineSpec, auth,
+          { waitTimeoutMs: INLINE_BUILD_WAIT_MS, read: inlineEarly });
+        // A kept answer is re-checked by the by-id lookup the template is judged
+        // with below (p_template, which then finds it in that lookup's cache):
+        // a template gone, not ready or redirected since is read again, uncached.
+        // A lookup that fails leaves the kept answer to p_template, whose own
+        // lookup (a failure is never cached) then fails as it always did.
+        if (cached) {
+          const live = await lookupTpl(templateId).then((row) => ({ row }), () => null);
+          if (live && (!live.row || live.row.id !== templateId || live.row.state !== 'ready')) {
+            const { readInlineTemplate } = await import('./templates');
+            ({ templateId } = await resolveImageSpecToTemplate(inlineSpec, auth,
+              { waitTimeoutMs: INLINE_BUILD_WAIT_MS, read: readInlineTemplate(inlineSpec, auth, 'fresh') }));
+          }
+        }
         raw.template = templateId;
         platformTemplate = true;
       } catch (e) {
@@ -5900,15 +5954,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
-    // gate the spawn on it. THROTTLED: only writes when the timestamp is stale
-    // (>2 min) so a burst of spawns from one hot template collapses to a single
-    // row write instead of N row-lock contentions — the baker only needs
-    // minute-granularity recency, not per-spawn precision.
-    fireForget('bump-last-used',
-      dbGlobal.update(templates).set({ lastUsedAt: new Date() })
-        .where(sqlExpr`${templates.id} = ${tpl.id} AND (${templates.lastUsedAt} IS NULL OR ${templates.lastUsedAt} < now() - interval '2 minutes')`)
-        .then(() => undefined)
-        .catch((e: any) => console.warn(`[spawn] last_used bump ${tpl.id}: ${e?.message ?? e}`)));
+    // gate the spawn on it. Throttled twice: see bumpTemplateLastUsed.
+    bumpTemplateLastUsed(tpl.id);
 
     // Spec defaulting: if the caller didn't send cpu/ram_mb/disk_gb, prefer
     // the WARM-POOL spec for this template name above the template's own
@@ -6250,7 +6297,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let claimFailed = false;
       // Given back on every way out, a throw while the claim's own inputs are read included.
       if (slot) try {
-        const caps = effectiveOrgPool(auth.orgId, await regionSupply());
+        const caps = effectiveOrgPool(auth.orgId, await createSupply());
         poolClaimSent = true; createCommit.sent = true;
         claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
           name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
@@ -6645,7 +6692,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Its placement is one statement inside the transaction, chosen in SQL:
       // the burst-spread pick chooses in this process, so it takes the ordinary path.
       && !burstSpread;
-    const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
+    const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await createSupply()) : null;
     let early: { id: string; pool: string; facts?: ReservedHostFacts } | null | undefined;
     let earlyKept = false;
     // Set once a spawn transaction has begun; see the finally.
@@ -6685,7 +6732,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const [admission, reservation] = await Promise.allSettled([
         (async () => {
           if (!skipSpawnLock) return null;
-          const pool = effectiveOrgPool(auth.orgId, await regionSupply());
+          const pool = effectiveOrgPool(auth.orgId, await createSupply());
           settledAt('supply')();
           return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
