@@ -355,6 +355,55 @@ listStep('lean', LEAN_ENV, `[ "$${LEAN_ENV}" = 1 ]`, `s/--disable-features=[^ ]*
 export const CHROMIUM_START_URL = 'about:blank';
 
 /**
+ * The unlocked browser (flags.browser_unlocked, off by default; an org's browserUnlocked, browsers/unlocked.ts
+ * browserUnlockedFor). Each browser is a single-tenant Cloud Hypervisor VM, so some of Chromium's own
+ * isolation inside it duplicates the VM's and costs CPU and memory on a 2 vCPU guest. A browser whose create
+ * has it gets UNLOCKED_ENV=1 in its env, and its list step (listStep 'unlocked') writes the switch list the
+ * supervisor picked, changed by UNLOCKED_SWITCHES, beside it for Chromium to start from. Never for a
+ * restricted browser: the step also refuses it when the env names CDP_ACCESS_ENV, and the create
+ * never asks for it for a restricted, sealed, credentialed, profiled or CAPTCHA-solving browser, nor a warm
+ * pool's fill (browsers/unlocked.ts): there the in-VM layers keep secrets from the pages a client drives.
+ * Without it, Chromium gets the switches it had before, byte for byte. The create records it on the row
+ * (browsers.unlocked_at), and a load-profile into such a browser is refused (409 browser_unlocked): a full
+ * profile's load restarts Chromium under the same env, so the profile's sessions would run unlocked.
+ *
+ * What a page could tell, and the grant accepts: with site isolation off, a page that embeds a frame of
+ * another site it controls shares a renderer's main thread with it, so that frame's busy loop stalls the
+ * page's own timers, which desktop Chrome (a renderer per site) would not show.
+ *
+ * Kept: site isolation off (--disable-site-isolation-trials, and IsolateOrigins and site-per-process in
+ * --disable-features): the frames of different sites share renderer processes again, as on Chrome's
+ * low-memory Android devices. Measured on Dev (2026-12-09, 2 vCPU, Xeon E5-2640 v3; the switches put on a
+ * running browser and Chromium restarted): a page with six cross-site iframes loads in 878 ms against
+ * 1238 (p50, n 9 and 10), Chromium spends 1690 ms of CPU on it against 2350, with 2 renderers against 9
+ * and 423 MB of PSS against 494. The third-party throughput loop (Wikipedia, no cross-site frame) does
+ * not move (paired task ratio 1.015, 95% CI 0.965-1.074, 20 pairs). A page reads nothing of it: the
+ * camouflage checks' own reads (waves 3 and 4: toString frames, lies, scrollbar, autoplay, WebGL limits,
+ * cores, the gzip OS byte, a client's stack frames) and navigator, screen, canvas and permission reads are
+ * a browser's own without it, its drawn GPU being each browser's own.
+ *
+ * Measured and left out, on the same loop and host (20 pairs each; Chromium's CPU in a start's first 10 s,
+ * n 8): --no-zygote (loop ratio 1.042, start CPU 1440 -> 1585 ms: each child initializes from scratch);
+ * Safe Browsing and the other network-side checks off by policy (loop 1.029, start 1440 -> 1415); the guest
+ * CDP proxy bypassed (loop 22% slower without its screenshot and context handling, and the fingerprint is
+ * the proxy's: a page read the guest's real GPU, cores and platform and the client's own stack frames);
+ * the ICMP keepalive stopped (loop 1.020; 1.9% of a vCPU, but it holds off a virtio-net RX stall).
+ */
+export const UNLOCKED_ENV = 'PT_BROWSER_UNLOCKED';
+export const UNLOCKED_SWITCHES = { add: ['--disable-site-isolation-trials'], disableFeatures: ['IsolateOrigins', 'site-per-process'] } as const;
+const unlocked = (flags: readonly string[]) => {
+  if (!flags.some((f) => f.startsWith('--disable-features='))) throw new Error('unlocked: no --disable-features= switch to add to');
+  return [...flags.map((f) => (f.startsWith('--disable-features=') ? `${f},${UNLOCKED_SWITCHES.disableFeatures.join(',')}` : f)), ...UNLOCKED_SWITCHES.add];
+};
+export const CHROMIUM_FLAGS_UNLOCKED = unlocked(CHROMIUM_FLAGS);
+export const CHROMIUM_FLAGS_CAMO3_UNLOCKED = unlocked(CHROMIUM_FLAGS_CAMO3);
+export const HEADFUL_FLAGS_UNLOCKED = unlocked(HEADFUL_FLAGS);
+export const HEADFUL_FLAGS_CAMO3_UNLOCKED = unlocked(HEADFUL_FLAGS_CAMO3);
+for (const f of [...CHROMIUM_FLAGS_UNLOCKED, ...HEADFUL_FLAGS_CAMO3_UNLOCKED]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+listStep('unlocked', UNLOCKED_ENV, `[ "$${UNLOCKED_ENV}" = 1 ] && [ -z "$${CDP_ACCESS_ENV}" ]`,
+  `s/--disable-features=[^ ]*/&,${UNLOCKED_SWITCHES.disableFeatures.join(',')}/; s/$/ ${UNLOCKED_SWITCHES.add.join(' ')}/`);
+
+/**
  * The fingerprint's switches, from the sandbox env a create passes (fingerprint.ts
  * fingerprintEnv), each expanded by the guest's sh inside double quotes, so a value is one
  * argument and is never evaluated. Without them (a create of an older API), Chromium gets the

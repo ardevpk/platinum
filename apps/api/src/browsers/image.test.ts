@@ -23,6 +23,7 @@ import {
   DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, CAPTCHA_AGENT_READY, captchaAgentInstallCmd,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
+import { UNLOCKED_ENV, UNLOCKED_SWITCHES, CHROMIUM_FLAGS_UNLOCKED, CHROMIUM_FLAGS_CAMO3_UNLOCKED, HEADFUL_FLAGS_UNLOCKED, HEADFUL_FLAGS_CAMO3_UNLOCKED, CDP_ACCESS_ENV } from './image';
 import { claimPorts } from '../test/ports';
 import { FONT_SETS, windowsFontConfig } from './fontPersona';
 import { LEAN_ENV, LEAN_DISABLED_FEATURES, CHROMIUM_FLAGS_LEAN, CHROMIUM_FLAGS_CAMO3_LEAN, HEADFUL_FLAGS_LEAN, HEADFUL_FLAGS_CAMO3_LEAN } from './image';
@@ -35,6 +36,9 @@ const expanded = (sup: string, names: string[]) => {
   for (const n of names) expect(sup).toContain(`. $R/${n}\n`);
   return names.reduce((t, n) => t.replace(`. $R/${n}\n`, f[n]), sup);
 };
+/** A supervisor's own text, without the guest bundle's base64 (guestFiles reads that): its bytes are any letters, and
+ *  a bundle once spelled Xvfb by chance, so a check that a word is absent reads the script, not the payload. */
+const scriptOf = (sup: string) => sup.replace(/[A-Za-z0-9+/]{200,}={0,2}/g, '');
 const HEADFUL_EXPANDED = expanded(HEADFUL_SUPERVISOR, ['display.sh', 'hold.sh', 'workarea.sh']);
 const BROWSER_EXPANDED = expanded(BROWSER_SUPERVISOR, ['hold.sh']);
 
@@ -125,7 +129,8 @@ test('the guest starts Chromium as the unprivileged user and nothing of the imag
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/$cf) ');
   expect(guestFiles(BROWSER_SUPERVISOR)['chromium.flags']).toStartWith('--headless=new --remote-debugging-port=9222 ');
   expect(BROWSER_SUPERVISOR).not.toContain('--remote-allow-origins');
-  expect(BROWSER_SUPERVISOR).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
+  expect(scriptOf(BROWSER_SUPERVISOR)).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
+  expect(scriptOf(BROWSER_SUPERVISOR).length).toBeLessThan(BROWSER_SUPERVISOR.length / 2);
 });
 
 test('the headless template is the pinned image with the headful image\'s fonts installed by its build, not at boot', () => {
@@ -671,7 +676,7 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(HEADFUL_EXPANDED.slice(HEADFUL_EXPANDED.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  cat \/proc\/sys\/kernel\/random\/boot_id >\/dev\/null\n  : >\/run\/pt-browser\/warm\n/);
   expect(BROWSER_EXPANDED).not.toContain('kill -0 $c');
   // The headless supervisor has no display.
-  expect(BROWSER_EXPANDED).not.toContain('Xvfb');
+  expect(scriptOf(BROWSER_EXPANDED)).not.toContain('Xvfb');
   // Both still fit a global template's entrypoint cap (both templates are global), as a
   // from-image build takes it and as a from-spec build's Dockerfile line.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) {
@@ -1177,6 +1182,38 @@ test('the boot policy edit: permissions at their defaults, new tabs blank, no fi
 // ── camouflage wave 3 (browsers.camo_wave3) ─────────────────────────────────
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
+
+test('unlocked off: Chromium gets the switches it had before, byte for byte; on: the same with site isolation off', () => {
+  // The lists every browser gets without the grant are main's, as the wave-3 test below pins them.
+  expect([sha(CHROMIUM_FLAGS.join(' ')), sha(HEADFUL_FLAGS.join(' '))]).toEqual(['57fdde4a310beafe', '79c2d24861c4ac9c']);
+  expect(UNLOCKED_SWITCHES).toEqual({ add: ['--disable-site-isolation-trials'], disableFeatures: ['IsolateOrigins', 'site-per-process'] });
+  const list = (flags: readonly string[], k: string) => flags.find((f) => f.startsWith(k))!.slice(k.length).split(',');
+  for (const [a, b] of [[CHROMIUM_FLAGS, CHROMIUM_FLAGS_UNLOCKED], [CHROMIUM_FLAGS_CAMO3, CHROMIUM_FLAGS_CAMO3_UNLOCKED],
+    [HEADFUL_FLAGS, HEADFUL_FLAGS_UNLOCKED], [HEADFUL_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3_UNLOCKED]] as const) {
+    // Every other switch as it was, in order, then the one added; the disabled features gain the two, at the end.
+    expect(b.filter((f) => !f.startsWith('--disable-features='))).toEqual([...a.filter((f) => !f.startsWith('--disable-features=')), '--disable-site-isolation-trials']);
+    expect(list(b, '--disable-features=')).toEqual([...list(a, '--disable-features='), 'IsolateOrigins', 'site-per-process']);
+    // Nothing a page reads moves: the Media Router stays on, the enabled features are the same, the sandbox switch as it was.
+    expect(list(b, '--disable-features=')).not.toContain('MediaRouter');
+    expect(list(b, '--enable-features=')).toEqual(list(a, '--enable-features='));
+    expect(b.includes('--no-zygote')).toBe(false);
+  }
+});
+
+test('the supervisor starts Chromium from the unlocked list only when the create asked for it, never for a restricted browser', () => {
+  expect(LIST_STEP_ENVS.has(UNLOCKED_ENV)).toBe(true);
+  for (const [sup, off, offCamo, on, onCamo] of [
+    [BROWSER_SUPERVISOR, CHROMIUM_FLAGS, CHROMIUM_FLAGS_CAMO3, CHROMIUM_FLAGS_UNLOCKED, CHROMIUM_FLAGS_CAMO3_UNLOCKED],
+    [HEADFUL_SUPERVISOR, HEADFUL_FLAGS, HEADFUL_FLAGS_CAMO3, HEADFUL_FLAGS_UNLOCKED, HEADFUL_FLAGS_CAMO3_UNLOCKED]] as const) {
+    for (const [camo, u, cdp, want] of [['', '', '', off], ['', '1', '', on], ['3', '1', '', onCamo], ['4', '1', '', onCamo], ['3', '', '', offCamo],
+      ['', '1', 'restricted', off], ['3', '1', 'restricted', offCamo], ['', '0', '', off], ['', 'yes', '', off]] as const) {
+      const got = listChosen(sup, { ...(camo ? { [CAMO_ENV]: camo } : {}), ...(u ? { [UNLOCKED_ENV]: u } : {}), ...(cdp ? { [CDP_ACCESS_ENV]: cdp } : {}) });
+      expect([camo, u, cdp, got]).toEqual([camo, u, cdp, [...want]]);
+    }
+  }
+  // The capture builder's warm-up keeps the regular list.
+  expect(BROWSER_EXPANDED).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile');
+});
 
 test('wave 3 off: Chromium gets the switches it had before, byte for byte; on: the same less six', () => {
   // The browser fold's CHROMIUM_FLAGS and HEADFUL_FLAGS without wave 3 (its merge base in #3923, 9db4aa737^1,

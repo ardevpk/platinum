@@ -70,6 +70,8 @@ import { describeTarget, hasTargeting, targetFields, targetZone, type Residentia
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
 import { platformAutoConfig, type PlatformAutoConfig } from './platformAuto';
+import { UNLOCKED_ENV } from './image';
+import { browserUnlockedFor, unlockInputOf } from './unlocked';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
@@ -1174,6 +1176,9 @@ export async function createBrowser(
   // is, on the guest's own OS.
   let machine = input.fingerprint === false || !current
     ? null : machineFor(input, id, browserDefaultPlatform());
+  // The unlocked browser (unlocked.ts), decided once here: the row records it (unlocked_at, which load-profile refuses),
+  // and the same answer is the guest's env (and so the live-image exclusion, LIST_STEP_ENVS) in initializeSteps.
+  const unlocked = browserUnlockedFor(auth.orgId, unlockInputOf(input));
   const insert = (q: Pick<typeof db, 'insert'>) => q.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
@@ -1188,6 +1193,7 @@ export async function createBrowser(
     ...(input.credentialIds?.length ? { credentialIds: input.credentialIds } : {}),
     cdpAccess: input.cdp_access ?? 'full',
     sealedAt: input.sealed ? new Date() : null, pristineAt: new Date(),
+    ...(unlocked ? { unlockedAt: new Date() } : {}),
     ...(input.pool && poolKey ? { poolKey } : {}),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
@@ -1242,7 +1248,7 @@ export async function createBrowser(
       throw e;
     }
   }
-  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal, cap?.token ?? null) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal, cap?.token ?? null, unlocked) };
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
@@ -1537,6 +1543,7 @@ export function drawFingerprint(seed: string, kind: BrowserKind, fin: Fingerprin
 async function initialize(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null, machine: Required<Machine> | null = null, gone?: AbortSignal, captchaToken: string | null = null,
+  unlocked = false,
 ) {
   // Its client left (createBrowser): the browser is deleted at once, and the waits below stop.
   let abandoning: Promise<void> | null = null;
@@ -1544,7 +1551,7 @@ async function initialize(
   gone?.addEventListener('abort', onGone, { once: true });
   if (gone?.aborted) onGone();
   try {
-    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, machine, gone, captchaToken);
+    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, machine, gone, captchaToken, unlocked);
   } catch (e) {
     if (!abandoning) throw e;
     await abandoning;
@@ -1557,6 +1564,7 @@ async function initialize(
 async function initializeSteps(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null, wbaToken: string | null, machine: Required<Machine> | null, gone: AbortSignal | undefined, captchaToken: string | null,
+  unlocked: boolean,
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
@@ -1719,6 +1727,8 @@ async function initializeSteps(
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
+      // The unlocked browser (browsers/unlocked.ts), as createBrowser decided and recorded it (browsers.unlocked_at).
+      ...(unlocked ? { [UNLOCKED_ENV]: '1' } : {}),
       // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
       // the guest focuses the start page, presses like a mouse and starts headful Chromium sooner.
       ...(human ? { [HUMAN_ENV]: '1' } : {}),
