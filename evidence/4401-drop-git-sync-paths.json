@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "drop-git-sync-paths",
   "pr": 4401,
-  "commit": "033720aaa088c74ed79622009e8d1095c8c30ffb",
+  "commit": "eeb90a56c37143f668d9403aeb49a571943654e1",
   "claim": "A block volume row still marked sync_mode \"git\" mounts with the drive payload and gets 1 volume.sync per head move, up from 0: no code path reads the column any more.",
   "metrics": [
     {
@@ -42,7 +42,7 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "033720aaa088c74ed79622009e8d1095c8c30ffb",
+      "commit": "eeb90a56c37143f668d9403aeb49a571943654e1",
       "result": "pass",
       "detail": "Local run on a developer machine of 245 API test files, one per process: 1858 pass, 30 fail before the fixture updates; the 10 tied to this change now pass and the other 20 fail the same way on an origin/main copy here or stop at the local disk floor",
       "source": "apps/api on this branch, scratch Postgres 16 with bun run db:migrate, each file in its own bun process"
