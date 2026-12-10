@@ -53,8 +53,8 @@ export type ConvertRun = {
  * answers, or null. The rules the engine enforces (to shared, driveCheck:
  * drive mode, root disk, its own retention, shared volumes served here,
  * exclusive mounts, guests and hosts that cannot mount a share; to block,
- * rollbackCheck: the volume started as a block drive, shared volumes served
- * here) plus the ones only a user's run has: a temporary volume is never
+ * rollbackCheck: its block history, if it has one, is still there, shared
+ * volumes are served here, and its content fits a block volume) plus the ones only a user's run has: a temporary volume is never
  * converted, and a block volume with no head commit yet (still being made)
  * is asked to retry.
  */
@@ -96,8 +96,8 @@ export async function convertRefusal(vol: VolumeRecord, to: ConvertTarget): Prom
 function blockRefusal(vol: VolumeRecord, c: DriveCheck | null): VolConflict | null {
   if (!c) return null;
   switch (c.code) {
-    case 'born_shared':
-      return new VolConflict(409, 'born_shared', `volume ${vol.name} was created as a shared volume; only a volume that was converted from block can be converted back to block for now`);
+    case 'too_large':
+      return new VolConflict(409, 'too_large', `volume ${vol.name} is too large for a block volume: ${c.detail}`);
     case 'block_head_gone':
       return new VolConflict(409, 'block_head_gone', `volume ${vol.name} no longer has the block version it was converted from, so it cannot be converted back to block`);
     case 'sharedfs_unavailable':

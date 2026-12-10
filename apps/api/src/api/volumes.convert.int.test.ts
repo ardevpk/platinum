@@ -220,8 +220,6 @@ dbTest('to block: each refusal answers its own code (dry run too) and starts not
   const cases: Array<[Parameters<typeof volume>[0], number, string]> = [
     [{}, 409, 'already_block'],
     [{ fsType: 'sharedfs', temporary: true }, 409, 'temporary_volume'],
-    // Created as a shared volume: no block head to write back to.
-    [{ fsType: 'sharedfs', head: null }, 409, 'born_shared'],
     // Converted from block, but its block head commit row is gone.
     [{ fsType: 'sharedfs' }, 409, 'block_head_gone'],
   ];
@@ -235,9 +233,26 @@ dbTest('to block: each refusal answers its own code (dry run too) and starts not
     expect(await runs(v.id)).toBe(0);
     expect((await pg`SELECT fs_type FROM volumes WHERE id = ${v.id}`)[0]!.fs_type).toBe(opts?.fsType ?? 'block');
   }
-  const born = await volume({ fsType: 'sharedfs', head: null });
-  expect((await (await convert(born.name, { to: 'block' })).json() as any).error).toContain('created as a shared volume');
 });
+
+dbTest('to block: a volume created shared is eligible (dry run 200); its run gets as far as the size and stays shared', async () => {
+  await serveShared();
+  const v = await volume({ fsType: 'sharedfs', head: null });
+  const dry = await convert(v.name, { to: 'block', dry_run: true });
+  const db = await dry.json() as any;
+  expect(dry.status, JSON.stringify(db)).toBe(200);
+  expect(db).toMatchObject({ dry_run: true, eligible: true, to: 'block' });
+  const r = await convert(v.name, { to: 'block' });
+  const b = await r.json() as any;
+  expect(r.status, JSON.stringify(b)).toBe(202);
+  const until = Date.now() + 60_000;
+  let s = await state(v.name);
+  while (s.body.state === 'running' && Date.now() < until) { await Bun.sleep(100); s = await state(v.name); }
+  // No metadata service here: the run cannot size the block side, so it
+  // makes no block history and the volume stays shared.
+  expect(s.body).toMatchObject({ to: 'block', state: 'done', result: 'failed', step: 'size', type: 'sharedfs' });
+  expect((await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`)[0]!.head_commit_id).toBeNull();
+}, 90_000);
 
 /** A shared volume converted from block: its block head commit is still there. */
 async function converted(): Promise<{ id: string; name: string }> {
@@ -279,12 +294,12 @@ dbTest('to block: 202 running, the outcome recorded; a stale run reads interrupt
   const b = await r.json() as any;
   expect(r.status, JSON.stringify(b)).toBe(202);
   expect(b).toMatchObject({ volume_id: v.id, to: 'block', state: 'running', result: null });
-  // No gateway or file API here: the write-back cannot go through, so the
-  // volume stays shared and the outcome says where it stopped.
+  // No metadata service or gateway here: the run cannot size or copy the
+  // block side, so the volume stays shared and the outcome says where it stopped.
   const until = Date.now() + 60_000;
   let s = await state(v.name);
   while (s.body.state === 'running' && Date.now() < until) { await Bun.sleep(100); s = await state(v.name); }
-  expect(s.body).toMatchObject({ id: b.id, to: 'block', state: 'done', result: 'failed', step: 'write_back', type: 'sharedfs' });
+  expect(s.body).toMatchObject({ id: b.id, to: 'block', state: 'done', result: 'failed', step: 'size', type: 'sharedfs' });
   expect(s.body.detail).toBeTruthy();
 
   // A run of the other direction alive elsewhere refuses this one.
