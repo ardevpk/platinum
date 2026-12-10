@@ -97,6 +97,12 @@ func (m *Mount) durability() string {
 	if m.st.ReadOnly || m.st.LocalWrites {
 		return DurabilityCommit
 	}
+	switch m.st.Policy.Durability {
+	case DurabilityCommit, DurabilityNode, DurabilityPeer:
+		return m.st.Policy.Durability
+	case "":
+		return hostDurability
+	}
 	if d, ok := validDurability(m.st.Policy.Durability); ok {
 		return d
 	}

@@ -93,6 +93,11 @@ type epochBitmap struct {
 	addr, size uintptr
 }
 
+type paddedSeq struct {
+	v atomic.Uint64
+	_ [56]byte // isolate each block's sequence counter to its own cache line
+}
+
 // leafDir is the in-memory directory of dirFanout leaves. touched and seq
 // are memory only: touched is rebuilt from the bits at open (a journal
 // replay's touch is redone by the commit that replays it), and a restart
@@ -102,7 +107,7 @@ type leafDir struct {
 	// page is allocated.
 	bits    [dirFanout]atomic.Pointer[uint64]
 	touched [dirFanout]atomic.Uint64 // one bit per block with any unit set
-	seq     [dirFanout]atomic.Pointer[[leafBlocks]atomic.Uint64]
+	seq     [dirFanout]atomic.Pointer[[leafBlocks]paddedSeq]
 }
 
 // createLeaves: new epoch bitmaps get the leaf layout. A daemon that opens
@@ -482,10 +487,10 @@ func (b *epochBitmap) bump(b0, b1 int64) {
 		sp := &b.dirOf(li).seq[li%dirFanout]
 		s := sp.Load()
 		if s == nil {
-			sp.CompareAndSwap(nil, new([leafBlocks]atomic.Uint64))
+			sp.CompareAndSwap(nil, new([leafBlocks]paddedSeq))
 			s = sp.Load()
 		}
-		s[blk%leafBlocks].Add(1)
+		s[blk%leafBlocks].v.Add(1)
 	}
 }
 
@@ -503,7 +508,7 @@ func (b *epochBitmap) wseqOf(blk int64) uint64 {
 	if s == nil {
 		return 0
 	}
-	return s[blk%leafBlocks].Load()
+	return s[blk%leafBlocks].v.Load()
 }
 
 func popcount(x uint64) int { return bits.OnesCount64(x) }

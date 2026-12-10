@@ -267,22 +267,35 @@ func (l *L1) scan() {
 
 // lookup returns the entry, touching it, or nil.
 func (l *L1) lookup(key string) *l1Entry {
+	e, _ := l.lookupFile(key)
+	return e
+}
+
+// lookupFile returns the entry and its open fd (if already open) under a
+// single lock acquisition, touching both LRUs when not already at the front.
+func (l *L1) lookupFile(key string) (*l1Entry, *os.File) {
 	l.mu.Lock()
 	e := l.entries[key]
 	if e != nil {
-		l.lru.MoveToFront(e.elem)
+		if e.elem != l.lru.Front() {
+			l.lru.MoveToFront(e.elem)
+		}
+		f := e.f
+		if f != nil && e.fdEl != nil && e.fdEl != l.fdLRU.Front() {
+			l.fdLRU.MoveToFront(e.fdEl)
+		}
 		l.mu.Unlock()
-		return e
+		return e, f
 	}
 	l.mu.Unlock()
 	if l.scanned.Load() {
-		return nil
+		return nil, nil
 	}
 	info, err := os.Stat(l.path(key))
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	return l.adopt(key, info.Size())
+	return l.adopt(key, info.Size()), nil
 }
 
 func (l *L1) adopt(key string, size int64) *l1Entry {
@@ -307,7 +320,9 @@ func (l *L1) adoptLocked(key string, size int64) *l1Entry {
 func (l *L1) file(e *l1Entry) (*os.File, error) {
 	l.mu.Lock()
 	if e.f != nil {
-		l.fdLRU.MoveToFront(e.fdEl)
+		if e.fdEl != l.fdLRU.Front() {
+			l.fdLRU.MoveToFront(e.fdEl)
+		}
 		f := e.f
 		l.mu.Unlock()
 		return f, nil
@@ -317,28 +332,47 @@ func (l *L1) file(e *l1Entry) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	var toClose []*os.File
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if e.f != nil {
+		if e.fdEl != l.fdLRU.Front() {
+			l.fdLRU.MoveToFront(e.fdEl)
+		}
+		existing := e.f
+		l.mu.Unlock()
 		f.Close()
-		l.fdLRU.MoveToFront(e.fdEl)
-		return e.f, nil
+		return existing, nil
 	}
 	if l.entries[e.key] != e { // evicted meanwhile; the fd still reads
+		l.mu.Unlock()
 		return f, nil
 	}
 	e.f = f
 	e.fdEl = l.fdLRU.PushFront(e)
 	for l.fdLRU.Len() > l.maxFDs {
 		old := l.fdLRU.Remove(l.fdLRU.Back()).(*l1Entry)
-		old.f.Close()
+		if old.f != nil {
+			toClose = append(toClose, old.f)
+		}
 		old.f, old.fdEl = nil, nil
+	}
+	l.mu.Unlock()
+	for _, cf := range toClose {
+		cf.Close()
 	}
 	return f, nil
 }
 
-// readEntry reads p at off within a present block.
-func (l *L1) readEntry(e *l1Entry, p []byte, off int64) error {
+// readEntry reads p at off within a present block, using hintF if non-nil to
+// avoid a second lock acquisition on the hot path.
+func (l *L1) readEntry(e *l1Entry, hintF *os.File, p []byte, off int64) error {
+	if hintF != nil {
+		if _, err := hintF.ReadAt(p, off); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrClosed) {
+			return err
+		}
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		f, err := l.file(e)
 		if err != nil {
@@ -361,12 +395,27 @@ func (l *L1) admits() bool { return l.admit == nil || l.admit() }
 // Has reports presence without fetching.
 func (l *L1) Has(org, sha string) bool { return l.lookup(l1Key(org, sha)) != nil }
 
+// TryReadAt serves p at off from L1 if present, without fetching on a miss.
+func (l *L1) TryReadAt(org, sha string, p []byte, off int64) (hit bool, err error) {
+	key := l1Key(org, sha)
+	if e, f := l.lookupFile(key); e != nil {
+		if err := l.readEntry(e, f, p, off); err == nil {
+			l.Hits.Add(1)
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return true, err
+		}
+		l.drop(key)
+	}
+	return false, nil
+}
+
 // ReadAt reads p at off within block sha, fetching it with fetch on a miss
 // (single-flight per block). miss reports whether a fetch was needed.
 func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, fetch func(context.Context) ([]byte, error)) (miss bool, err error) {
 	key := l1Key(org, sha)
-	if e := l.lookup(key); e != nil {
-		if err := l.readEntry(e, p, off); err == nil {
+	if e, f := l.lookupFile(key); e != nil {
+		if err := l.readEntry(e, f, p, off); err == nil {
 			l.Hits.Add(1)
 			return false, nil
 		} else if !os.IsNotExist(err) {
@@ -383,11 +432,11 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 		copy(p, raw[off:])
 		return true, nil
 	}
-	e := l.lookup(key)
+	e, f := l.lookupFile(key)
 	if e == nil {
 		return true, fmt.Errorf("l1 %s: missing after fetch", key)
 	}
-	return true, l.readEntry(e, p, off)
+	return true, l.readEntry(e, f, p, off)
 }
 
 // ensureWaiting is Ensure counted in Waiting while it runs, a panic in the
@@ -667,24 +716,36 @@ func (l *L1) filledBy(org, sha string) (held, fromL2 bool) {
 
 func (l *L1) drop(key string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.removeLocked(key)
+	_, cf := l.removeLockedDetach(key)
+	l.mu.Unlock()
+	if cf != nil {
+		cf.Close()
+	}
 }
 
 func (l *L1) removeLocked(key string) *l1Entry {
+	e, cf := l.removeLockedDetach(key)
+	if cf != nil {
+		cf.Close()
+	}
+	return e
+}
+
+func (l *L1) removeLockedDetach(key string) (*l1Entry, *os.File) {
 	e := l.entries[key]
 	if e == nil {
-		return nil
+		return nil, nil
 	}
 	delete(l.entries, key)
 	l.lru.Remove(e.elem)
+	var cf *os.File
 	if e.fdEl != nil {
 		l.fdLRU.Remove(e.fdEl)
-		e.f.Close()
+		cf = e.f
 		e.f, e.fdEl = nil, nil
 	}
 	l.bytes -= e.size
-	return e
+	return e, cf
 }
 
 // Evict removes one block unless it is pinned, and reports whether it did.
@@ -695,8 +756,11 @@ func (l *L1) Evict(org, sha string) bool {
 		l.mu.Unlock()
 		return false
 	}
-	e := l.removeLocked(key)
+	e, cf := l.removeLockedDetach(key)
 	l.mu.Unlock()
+	if cf != nil {
+		cf.Close()
+	}
 	if e == nil {
 		return false
 	}
@@ -800,6 +864,7 @@ func (l *L1) maybeEvict() {
 // target bytes. It returns the bytes freed. Disk-pressure reclaim calls it too.
 func (l *L1) EvictTo(target int64) int64 {
 	var victims []*l1Entry
+	var toClose []*os.File
 	l.mu.Lock()
 	var freed int64
 	for el := l.lru.Back(); l.bytes > target && el != nil; {
@@ -808,11 +873,17 @@ func (l *L1) EvictTo(target int64) int64 {
 		if l.pinned[e.key] > 0 {
 			continue
 		}
-		l.removeLocked(e.key)
+		_, cf := l.removeLockedDetach(e.key)
+		if cf != nil {
+			toClose = append(toClose, cf)
+		}
 		victims = append(victims, e)
 		freed += e.size
 	}
 	l.mu.Unlock()
+	for _, cf := range toClose {
+		cf.Close()
+	}
 	l.Evictions.Add(l.unlinkVictims(victims))
 	return freed
 }

@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -823,9 +822,11 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		// waits for the fetch, as it always did.
 		rctx := ctx
 		if !m.isRoot() {
-			var cancel context.CancelFunc
-			rctx, cancel = context.WithTimeout(WithGiveUp(ctx), guestReadTimeout)
-			defer cancel()
+			if ls := m.ls.Load(); ls != nil && !ls.base.Complete() {
+				var cancel context.CancelFunc
+				rctx, cancel = context.WithTimeout(WithGiveUp(ctx), guestReadTimeout)
+				defer cancel()
+			}
 		}
 		if err := m.readAt(rctx, r.Buf, r.Off); err != nil {
 			m.ioErr("read", r.Off, r.Len, err)
@@ -905,11 +906,27 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 // readBaseOf is readBase; traced says the read is the guest's, which the
 // boot trace records (a commit's own reads of its image are not).
 func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, off int64, traced bool) error {
+	org := m.org()
+	if hit, err := m.d.l1.TryReadAt(org, sha.String(), p, off); hit {
+		if traced {
+			m.noteTrace(blk)
+		}
+		m.noteBaseRead(blk)
+		return err
+	}
 	var t0 time.Time
 	if traced {
 		t0 = m.coldStart()
 	}
-	miss, err := m.d.readImageBlock(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, sha, p, off, m.st.Policy.L2, m.policy().Format)
+	rctx := ctx
+	if traced && !m.isRoot() {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			rctx, cancel = context.WithTimeout(WithGiveUp(ctx), guestReadTimeout)
+			defer cancel()
+		}
+	}
+	miss, err := m.d.readImageBlock(m.readCtx(m.d.lane(rctx, "r/"+m.key())), org, m.ls.Load().base, sha, p, off, m.st.Policy.L2, m.policy().Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
@@ -931,26 +948,56 @@ func (r commitReader) readBase(ctx context.Context, sha Sha, blk int64, p []byte
 	return r.m.readBaseOf(ctx, sha, blk, p, off, false)
 }
 
-// lockBlocks locks the stripes of blocks [b0, b1] in ascending stripe order.
-func (m *Mount) lockBlocks(b0, b1 int64) func() {
-	idx := make([]int, 0, 2)
-	seen := map[int]bool{}
-	for b := b0; b <= b1; b++ {
-		i := int(b % int64(len(m.stripes)))
-		if !seen[i] {
-			seen[i] = true
-			idx = append(idx, i)
+// stripeGuard holds the locked stripe range(s) for blocks [b0, b1] without
+// heap allocations. Stripes are always locked in ascending order and unlocked
+// in descending order.
+type stripeGuard struct {
+	m      *Mount
+	r1s, r1e int // first ascending range [r1s, r1e] (inclusive)
+	r2s, r2e int // optional second ascending range [r2s, r2e] when wrapped (r2s >= 0)
+}
+
+func (g *stripeGuard) unlock() {
+	if g.r2s >= 0 {
+		for i := g.r2e; i >= g.r2s; i-- {
+			g.m.stripes[i].Unlock()
 		}
 	}
-	sort.Ints(idx)
-	for _, i := range idx {
+	for i := g.r1e; i >= g.r1s; i-- {
+		g.m.stripes[i].Unlock()
+	}
+}
+
+// lockBlocks locks the stripes of blocks [b0, b1] in ascending stripe order.
+func (m *Mount) lockBlocks(b0, b1 int64) stripeGuard {
+	n := int64(len(m.stripes))
+	if b0 == b1 {
+		i := int(b0 % n)
+		m.stripes[i].Lock()
+		return stripeGuard{m: m, r1s: i, r1e: i, r2s: -1}
+	}
+	if b1-b0+1 >= n {
+		for i := 0; i < int(n); i++ {
+			m.stripes[i].Lock()
+		}
+		return stripeGuard{m: m, r1s: 0, r1e: int(n) - 1, r2s: -1}
+	}
+	s0 := int(b0 % n)
+	s1 := int(b1 % n)
+	if s0 <= s1 {
+		for i := s0; i <= s1; i++ {
+			m.stripes[i].Lock()
+		}
+		return stripeGuard{m: m, r1s: s0, r1e: s1, r2s: -1}
+	}
+	// Wrapped around n: lock [0, s1] then [s0, n-1] in ascending order.
+	for i := 0; i <= s1; i++ {
 		m.stripes[i].Lock()
 	}
-	return func() {
-		for j := len(idx) - 1; j >= 0; j-- {
-			m.stripes[idx[j]].Unlock()
-		}
+	for i := s0; i < int(n); i++ {
+		m.stripes[i].Lock()
 	}
+	return stripeGuard{m: m, r1s: 0, r1e: s1, r2s: s0, r2e: int(n) - 1}
 }
 
 // writeAt writes p at off into the active epoch. A unit written for the first
@@ -1110,8 +1157,8 @@ func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeR
 		m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
 		return false, err
 	}
-	unlock := m.lockBlocks(off/BlockSize, (end-1)/BlockSize)
-	defer unlock()
+	sg := m.lockBlocks(off/BlockSize, (end-1)/BlockSize)
+	defer sg.unlock()
 	partial := func(u int64) bool { return u*UnitSize < off || (u+1)*UnitSize > end }
 	// needsBelow: u is completed from the layers below in this write.
 	needsBelow := func(u int64) bool {
@@ -1135,16 +1182,21 @@ func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeR
 	// rmw completes a unit this write covers only in part, the first time
 	// the unit is written in this epoch, from the layers below.
 	rmw := func(u int64) error {
-		buf := make([]byte, UnitSize)
+		var buf []byte
 		if a.bm.state(u) != unitZero {
 			if r := pre.get(ls, u); r != nil {
 				if r.err != nil {
 					return r.err
 				}
-				copy(buf, r.buf)
-			} else if err := ls.readAt(ctx, m, buf, u*UnitSize, true); err != nil {
-				return err
+				buf = r.buf
+			} else {
+				buf = make([]byte, UnitSize)
+				if err := ls.readAt(ctx, m, buf, u*UnitSize, true); err != nil {
+					return err
+				}
 			}
+		} else {
+			buf = make([]byte, UnitSize)
 		}
 		s, e := max(off, u*UnitSize), min(end, (u+1)*UnitSize)
 		copy(buf[s-u*UnitSize:], p[s-off:e-off])
@@ -1206,6 +1258,17 @@ func (m *Mount) zeroRange(ctx context.Context, off, n int64) error {
 }
 
 func (m *Mount) punch(u0, u1 int64) error {
+	b0, b1 := u0/unitsPerBlock, (u1-1)/unitsPerBlock
+	// Load any missing base map segments before taking wmu.RLock and the
+	// block stripes so an S3 map fetch never stalls guest writes or epoch
+	// switches.
+	preLS := m.acquire()
+	preBase := preLS.base
+	err := preBase.Ready(m.d.ctx, b0, b1+1)
+	m.release(preLS)
+	if err != nil {
+		return err
+	}
 	m.wmu.RLock()
 	defer m.wmu.RUnlock()
 	ls := m.acquire()
@@ -1214,12 +1277,14 @@ func (m *Mount) punch(u0, u1 int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
-	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
-	defer unlock()
-	// What reads as zeros below is asked of the base map: its segments
-	// must be loaded (one that cannot be fetched fails the discard).
-	if err := ls.base.Ready(m.d.ctx, u0/unitsPerBlock, (u1-1)/unitsPerBlock+1); err != nil {
-		return err
+	sg := m.lockBlocks(b0, b1)
+	defer sg.unlock()
+	// What reads as zeros below is asked of the base map: if a commit
+	// replaced base while we were unlocked, ensure its segments are ready.
+	if ls.base != preBase {
+		if err := ls.base.Ready(m.d.ctx, b0, b1+1); err != nil {
+			return err
+		}
 	}
 	// Units that already read as zeros are left alone: zeroing them changes
 	// nothing, and marking them would make the next commit compose, hash

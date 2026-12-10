@@ -368,7 +368,11 @@ func (ls *layerSet) replayPending() bool {
 // blockTouched reports whether any epoch holds a unit of block blk (a
 // replayed unit marks its epoch's block too).
 func (ls *layerSet) blockTouched(blk int64) bool {
-	if ls.active != nil && ls.active.bm.blockTouched(blk) {
+	return ls.blockTouchedWith(blk, false)
+}
+
+func (ls *layerSet) blockTouchedWith(blk int64, skipActive bool) bool {
+	if !skipActive && ls.active != nil && ls.active.bm.blockTouched(blk) {
 		return true
 	}
 	for _, e := range ls.frozen {
@@ -407,14 +411,19 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 		end := (u + 1) * UnitSize
 		limit := off + int64(len(p))
 		blkEnd := (off/BlockSize + 1) * BlockSize
-		for end < limit {
-			if src.ep == nil && !src.zero && end >= blkEnd {
-				break
+		if src.ep == nil && !src.zero && !ls.blockTouchedWith(off/BlockSize, skipActive) {
+			// Entire 1 MiB block comes from base; skip per-unit bitmap scan.
+			end = min(limit, blkEnd)
+		} else {
+			for end < limit {
+				if src.ep == nil && !src.zero && end >= blkEnd {
+					break
+				}
+				if ls.unitSource(end/UnitSize, skipActive) != src {
+					break
+				}
+				end += UnitSize
 			}
-			if ls.unitSource(end/UnitSize, skipActive) != src {
-				break
-			}
-			end += UnitSize
 		}
 		if end > limit {
 			end = limit
