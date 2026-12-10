@@ -348,13 +348,24 @@ export const DESTROY_SITES = {
     file: 'scratchDisk.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'marks sandbox_scratch_disks rows of sandboxes already deleted as deleted (billing bookkeeping); touches no sandbox row, and a scratch disk is never saved or backed up (ptxp-v2: rebuildable data).',
   },
+  'sandbox-pool-retire': {
+    file: 'sandboxPool.ts', sites: 1, safety: 'never-handed-out',
+    why: 'routeDeps().retire, from the region leader\'s sandbox warm-pool keeper (keepSandboxPoolsOnce): deletes a sandbox its '
+       + 'org\'s pool made ahead and no create claimed (it waited past POOL_TTL_MS, its bucket or org is no longer wanted, or it '
+       + 'failed or never came up). First retirePooled, one UPDATE that marks it pool_retiring only while metadata.pool is still '
+       + 'true, under its row lock: the claim takes the mark off in the transaction that hands it to a caller and skips a '
+       + 'retiring row, so a sandbox a create claimed is never deleted here and a retired one was never anyone\'s.',
+  },
   'browser-pool-retire': {
     file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
     why: 'retirePoolBrowser, from the region leader\'s warm-pool keeper (browsers/warmPool.ts): deletes a browser its org\'s warm pool '
        + 'made ahead and no create claimed (it waited past browsers.warm_pool_ttl_minutes, its org lost the grant or changed the '
-       + 'settings its pool is keyed on, its sandbox stopped running, or its fill did not finish), and its sandbox. The mark is one '
+       + 'settings its pool is keyed on, its bucket is above its size or had no claim in browsers.warm_pool_idle_minutes, its '
+       + 'sandbox stopped running, or its fill did not finish), and its sandbox. The mark is one '
        + 'UPDATE that requires pool_key still set: the claim clears it in the transaction that hands the browser to a caller, and '
-       + 'mints its first CDP URL only after, so a retired browser was never anyone\'s and holds nothing a caller made.',
+       + 'mints its first CDP URL only after, so a retired browser was never anyone\'s and holds nothing a caller made. A create '
+       + 'that finds no host with room retires the fewest pooled browsers on one host for it the same way (api/sandboxes.ts, '
+       + 'service.ts evictPooledFor).',
   },
   'browser-stranded-start': {
     file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
