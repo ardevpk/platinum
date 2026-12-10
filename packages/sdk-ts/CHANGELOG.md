@@ -41,6 +41,19 @@ source syncs (#4325), and the API types of the releases since 0.13.0. The 0.10 l
   exposures, for an organization with direct routing (#4313); the ptfs symlink and chmod/mtime routes and versions in
   shared-volume file listings (#4318); request and response schemas for the public endpoints that lacked them (#4359).
 
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`
+  times, each making another one: `sandboxes.create({ expose })` answered `tcp_ports_exhausted` (created without its
+  exposures), any create answered `unavailable` after a lost database commit acknowledgement, a browser create
+  answered `browser_not_ready`. A create POST (sandboxes, browsers, volumes, templates, forks, clones, snapshots,
+  backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
+  sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
+  anything (`REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…). The API now marks
+  a database failure that came before a sandbox or browser create's COMMIT as retryable (`retryable: true`,
+  `Should-Retry: true`), so those creates are still sent again and succeed; an unmarked `unavailable` on them (a
+  COMMIT whose acknowledgement was lost) is not. Other create routes keep re-sending `unavailable` until the API marks
+  theirs. Every other request keeps the old rule.
+
 ## 0.13.0
 
 Regional routing (#4266): a call about a us-east sandbox or browser goes straight to `https://us-east.api.platinum.dev`
