@@ -1,15 +1,16 @@
-// An org moves its own block drive onto a shared volume, live and in place
-// (POST /v1/volumes/{v}/convert {"to": "shared"}). The move is the admin's
-// drive-to-shared engine (vol/driveToShared.ts convertDrive): this module
-// only decides whether the org may ask for it, starts one run, and keeps the
-// run's state where every control plane can read it.
+// An org converts its own volume between block and shared, live and in
+// place (POST /v1/volumes/{v}/convert {"to": "shared" | "block"}). The move
+// is the admin's drive-to-shared engine (vol/driveToShared.ts): convertDrive
+// to shared, rollbackDrive back to block. This module only decides whether
+// the org may ask for it, starts one run, and keeps the run's state where
+// every control plane can read it.
 //
 // State: volume_convert_runs, one row per volume (the latest run). A run's
 // process bumps heartbeat_at while it works; a 'running' row whose heartbeat
 // is older than STALE_S lost its process (a restart, a crash) and reads as
 // interrupted. Nothing is lost by that: the move is a reconcile, so the volume
-// is still block (or, when the flip had committed, shared) and a new POST
-// resumes the copy where it stopped. One run per volume: the row is claimed
+// is still what it was (or, when the flip had committed, what it was asked to
+// become) and a new POST resumes where it stopped. One run per volume: the row is claimed
 // with an upsert that only replaces a finished or stale run, and the engine's
 // move lease (leader_lease, drive-to-shared:<id>) still keeps an admin batch
 // and a user run of the same volume apart.
@@ -20,7 +21,7 @@ import { db } from '../db/client';
 import { oneSyncMode } from '../config';
 import { auditRaw } from '../audit';
 import type { VolumeRecord } from './commits';
-import { convertDrive, driveCheck, type D2sOutcome } from './driveToShared';
+import { convertDrive, driveCheck, rollbackCheck, rollbackDrive, type DriveCheck, type D2sOutcome } from './driveToShared';
 import { fsTypeOf } from './sharedfs';
 import { VolConflict } from './volConflict';
 
@@ -28,11 +29,19 @@ import { VolConflict } from './volConflict';
 const STALE_S = 90;
 const HEARTBEAT_MS = 20_000;
 
+import { CONVERT_FS_TYPE as FS_OF, type ConvertTarget } from './convertTargets';
+
+export type { ConvertTarget };
+
 export type ConvertRun = {
-  id: string; volume_id: string; to: 'shared';
+  id: string; volume_id: string; to: ConvertTarget;
   /** running: a process is moving it. done: see result. interrupted: its process stopped; POST again to resume. */
   state: 'running' | 'done' | 'interrupted';
-  /** converted | already | blocked | busy | failed (vol/driveToShared.ts D2sOutcome); null while running. */
+  /**
+   * converted | already | blocked | busy | failed, and for a run to shared
+   * rolled_back (the shared attach failed and the volume went back to block);
+   * vol/driveToShared.ts D2sOutcome. null while running.
+   */
   result: string | null;
   step: string | null; detail: string | null;
   live_mounts: number | null; pause_ms: number | null;
@@ -40,16 +49,21 @@ export type ConvertRun = {
 };
 
 /**
- * Why the org may not move this volume, as the error the API answers, or null.
- * The rules the engine enforces (driveCheck: drive mode, root disk, its own
- * retention, shared volumes served here, exclusive mounts, guests and hosts
- * that cannot mount a share) plus the ones only a user's run has: a
- * temporary volume is never moved, and a volume with no head commit yet
- * (still being made) is asked to retry.
+ * Why the org may not convert this volume to `to`, as the error the API
+ * answers, or null. The rules the engine enforces (to shared, driveCheck:
+ * drive mode, root disk, its own retention, shared volumes served here,
+ * exclusive mounts, guests and hosts that cannot mount a share; to block,
+ * rollbackCheck: the volume started as a block drive, shared volumes served
+ * here) plus the ones only a user's run has: a temporary volume is never
+ * converted, and a block volume with no head commit yet (still being made)
+ * is asked to retry.
  */
-export async function convertRefusal(vol: VolumeRecord): Promise<VolConflict | null> {
-  if (fsTypeOf(vol) === 'sharedfs') return new VolConflict(409, 'already_shared', `volume ${vol.name} is already a shared volume`);
-  if (vol.temporary) return new VolConflict(409, 'temporary_volume', 'a temporary volume cannot become a shared volume');
+export async function convertRefusal(vol: VolumeRecord, to: ConvertTarget): Promise<VolConflict | null> {
+  if (fsTypeOf(vol) === FS_OF[to]) {
+    return new VolConflict(409, to === 'shared' ? 'already_shared' : 'already_block', `volume ${vol.name} is already a ${to} volume`);
+  }
+  if (vol.temporary) return new VolConflict(409, 'temporary_volume', `a temporary volume cannot become a ${to} volume`);
+  if (to === 'block') return blockRefusal(vol, await rollbackCheck(vol));
   // The copy starts from the head commit (source/volumeSide.ts head()): a volume still being made has none.
   if (fsTypeOf(vol) === 'block' && !vol.headCommitId && vol.mountPath !== '/' && vol.syncMode === 'drive' && vol.retention == null) {
     return new VolConflict(503, 'volume_not_ready', `volume ${vol.name} has no commit yet; retry once it is created`, { retryable: true, retry_after: 5 });
@@ -78,6 +92,21 @@ export async function convertRefusal(vol: VolumeRecord): Promise<VolConflict | n
   }
 }
 
+/** The API's error for a move back to block that its check stops. */
+function blockRefusal(vol: VolumeRecord, c: DriveCheck | null): VolConflict | null {
+  if (!c) return null;
+  switch (c.code) {
+    case 'born_shared':
+      return new VolConflict(409, 'born_shared', `volume ${vol.name} was created as a shared volume; only a volume that was converted from block can be converted back to block for now`);
+    case 'block_head_gone':
+      return new VolConflict(409, 'block_head_gone', `volume ${vol.name} no longer has the block version it was converted from, so it cannot be converted back to block`);
+    case 'sharedfs_unavailable':
+      return new VolConflict(503, 'sharedfs_unavailable', 'shared volumes are not served in this region right now; retry later', { retryable: true, retry_after: 30 });
+    default:
+      return new VolConflict(409, 'not_convertible', `volume ${vol.name} cannot become a block volume (${c.detail})`);
+  }
+}
+
 type Row = {
   id: string; volume_id: string; org_id: string; target: string; state: string; result: string | null; step: string | null;
   detail: string | null; live_mounts: number | null; pause_ms: number | null; started_at: string | Date; finished_at: string | Date | null; stale: boolean;
@@ -86,15 +115,17 @@ type Row = {
 const iso = (t: string | Date | null) => (t == null ? null : new Date(t).toISOString());
 
 function view(r: Row, fsType: string): ConvertRun {
+  const to = r.target as ConvertTarget;
+  const from = to === 'shared' ? 'block' : 'shared';
   let state = r.state as ConvertRun['state'];
   let { result, step, detail } = r;
   if (state === 'running' && r.stale) {
-    // The process died after the flip committed: the volume is shared.
-    if (fsType === 'sharedfs') { state = 'done'; result = 'converted'; step = null; detail = 'the volume is shared; the run that moved it stopped before it reported'; }
-    else { state = 'interrupted'; detail = 'the control plane running the move stopped; the volume is still block. POST again to resume: the copy keeps what it already moved'; }
+    // The process died after the flip committed: the volume is what it was asked to become.
+    if (fsType === FS_OF[to]) { state = 'done'; result = 'converted'; step = null; detail = `the volume is ${to}; the run that moved it stopped before it reported`; }
+    else { state = 'interrupted'; detail = `the control plane running the move stopped; the volume is still ${from}. POST again to resume`; }
   }
   return {
-    id: r.id, volume_id: r.volume_id, to: 'shared', state, result, step, detail,
+    id: r.id, volume_id: r.volume_id, to, state, result, step, detail,
     live_mounts: r.live_mounts, pause_ms: r.pause_ms, started_at: iso(r.started_at)!, finished_at: iso(r.finished_at),
   };
 }
@@ -114,7 +145,7 @@ export async function readConvertRun(vol: VolumeRecord): Promise<ConvertRun | nu
   return view(r, await volumeTypeNow(vol.id));
 }
 
-/** Another move (an admin batch) holds the volume's move lease now. */
+/** Another move (an admin batch, either way) holds the volume's move lease now. */
 async function moveLeaseHeld(volumeId: string): Promise<boolean> {
   const rows = await db.execute(sql`SELECT 1 AS held FROM leader_lease WHERE scope = ${`drive-to-shared:${volumeId}`} AND expires_at > now()`) as unknown[];
   return rows.length > 0;
@@ -129,18 +160,19 @@ export type StartOpts = {
 };
 
 /**
- * Start a move of the volume in this process and answer its run. Refuses
- * (VolConflict 409 convert_in_progress) while another run of it is alive, on
- * any control plane. The caller has checked convertRefusal.
+ * Start a conversion of the volume to `to` in this process and answer its
+ * run. Refuses (VolConflict 409 convert_in_progress) while another run of it
+ * is alive, either way, on any control plane. The caller has checked
+ * convertRefusal.
  */
-export async function startConvertRun(vol: VolumeRecord, opts: StartOpts): Promise<ConvertRun> {
-  const busy = () => new VolConflict(409, 'convert_in_progress', `volume ${vol.name} is being moved onto a shared volume; read its state with GET /v1/volumes/${vol.name}/convert`);
+export async function startConvertRun(vol: VolumeRecord, to: ConvertTarget, opts: StartOpts): Promise<ConvertRun> {
+  const busy = () => new VolConflict(409, 'convert_in_progress', `volume ${vol.name} is being converted; read its state with GET /v1/volumes/${vol.name}/convert`);
   if (await moveLeaseHeld(vol.id)) throw busy();
   const id = `vcr_${ulid()}`;
   // Claim: a new row, or replace one that finished or lost its process.
   const claimed = await db.execute(sql`
     INSERT INTO volume_convert_runs AS r (volume_id, id, org_id, target, state, created_by, started_at, heartbeat_at)
-    VALUES (${vol.id}, ${id}, ${vol.orgId}, 'shared', 'running', ${opts.createdBy}, now(), now())
+    VALUES (${vol.id}, ${id}, ${vol.orgId}, ${to}, 'running', ${opts.createdBy}, now(), now())
     ON CONFLICT (volume_id) DO UPDATE SET
       id = EXCLUDED.id, org_id = EXCLUDED.org_id, target = EXCLUDED.target, state = 'running', result = NULL, step = NULL,
       detail = NULL, live_mounts = NULL, pause_ms = NULL, created_by = EXCLUDED.created_by, started_at = now(),
@@ -156,10 +188,12 @@ export async function startConvertRun(vol: VolumeRecord, opts: StartOpts): Promi
   void (async () => {
     let o: D2sOutcome;
     try {
-      o = await convertDrive(vol.id, opts.hooks ?? {});
+      o = to === 'shared' ? await convertDrive(vol.id, opts.hooks ?? {}) : await rollbackDrive(vol.id, opts.hooks ?? {});
     } catch (e: any) {
       o = { volumeId: vol.id, result: 'failed', step: 'unexpected', detail: e?.message ?? String(e) };
     }
+    // The engine names a finished move back to block rolled_back; to the user it is converted.
+    if (to === 'block' && o.result === 'rolled_back') o = { ...o, result: 'converted' };
     clearInterval(beat);
     await db.execute(sql`
       UPDATE volume_convert_runs SET state = 'done', result = ${o.result}, step = ${o.step ?? null}, detail = ${o.detail ?? null},
@@ -168,7 +202,7 @@ export async function startConvertRun(vol: VolumeRecord, opts: StartOpts): Promi
     await auditRaw({
       orgId: vol.orgId, apiKeyId: null, action: 'volume.convert.done', resourceType: 'volume', resourceId: vol.id,
       actorUserId: null, actorType: 'system', status: o.result === 'converted' || o.result === 'already' ? 'ok' : 'error',
-      metadata: { run_id: id, to: 'shared', result: o.result, step: o.step ?? null, detail: o.detail?.slice(0, 500) ?? null, live_mounts: o.liveMounts ?? null, pause_ms: o.pauseMs ?? null },
+      metadata: { run_id: id, to, result: o.result, step: o.step ?? null, detail: o.detail?.slice(0, 500) ?? null, live_mounts: o.liveMounts ?? null, pause_ms: o.pauseMs ?? null },
     }).catch(() => {});
     opts.onDone?.(o);
   })();

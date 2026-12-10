@@ -1632,11 +1632,12 @@ class OnBehalfOf(BaseModel):
 
 class To(Enum):
     shared = 'shared'
+    block = 'block'
 
 
 class State3(Enum):
     """
-    none: never asked. running: being moved. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says sharedfs, and a new POST resumes the copy.
+    none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.
     """
     none = 'none'
     running = 'running'
@@ -1646,13 +1647,14 @@ class State3(Enum):
 
 class Result(Enum):
     """
-    converted: shared now. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed block and moves on a later POST, once that sandbox is stopped. blocked or failed: stayed block, detail says why. null while running.
+    converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running.
     """
     converted = 'converted'
     already = 'already'
     blocked = 'blocked'
     busy = 'busy'
     failed = 'failed'
+    rolled_back = 'rolled_back'
     NoneType_None = None
 
 
@@ -1666,16 +1668,16 @@ class Type9(Enum):
 
 class VolumeConvertRun(BaseModel):
     """
-    A volume's latest move onto a shared volume (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.
+    A volume's latest conversion between block and shared (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.
     """
     id: str | None = Field(None, description='vcr_…; absent when state is none.')
     volume_id: str
     to: To | None = None
-    state: State3 = Field(..., description='none: never asked. running: being moved. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says sharedfs, and a new POST resumes the copy.')
-    result: Result | None = Field(None, description='converted: shared now. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed block and moves on a later POST, once that sandbox is stopped. blocked or failed: stayed block, detail says why. null while running.')
-    step: str | None = Field(None, description='Where it stopped: check, copy, seal, fence, settle, final, flip, attach.')
-    detail: str | None = None
-    live_mounts: int | None = Field(None, description='Running sandboxes switched to the shared volume without a restart.')
+    state: State3 = Field(..., description='none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.')
+    result: Result | None = Field(None, description='converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running.')
+    step: str | None = Field(None, description='Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block).')
+    detail: str | None = Field(None, description='Why it stopped; for a finished run to block, what the block volume could not carry (links changed on the shared side).')
+    live_mounts: int | None = Field(None, description='Running sandboxes switched without a restart.')
     pause_ms: int | None = Field(None, description='How long writes under the mount path were refused (EPERM) while the mounts were switched.')
     started_at: AwareDatetime | None = None
     finished_at: AwareDatetime | None = None
@@ -2542,7 +2544,7 @@ class SandboxState(BaseModel):
     diskGb: int
     runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
     worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
-    pool: str | None = Field(None, description='Host pool the create asked for (`pool`); null = none, the general fleet only.')
+    pool: str | None = Field(None, description="Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only.")
     poolFallback: str | None = Field(None, description="The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox.")
     placedPool: str | None = Field(None, description="Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed.")
     vsockCid: int | None = None

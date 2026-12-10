@@ -16,6 +16,7 @@
 //
 // File calls need no sandbox: they are served by the volume's gateway host.
 
+import type { components } from './generated/schema.js';
 import {
   PlatinumError, ValidationError, NotFoundError, CommitFailedError, RateLimitError, PlatinumTimeoutError,
   PlatinumConnectionError, ConflictError, errorFromResponse,
@@ -36,16 +37,29 @@ export type SyncMode = 'drive' | 'git';
  */
 export type VolumeType = 'sharedfs' | 'block';
 
-/** A volume's latest move onto a shared volume (`Volume.convert`, `Volume.conversion`). */
+/** What `Volume.convert` makes the volume. The names come from the API's spec (generated types). */
+export type VolumeConvertTarget = NonNullable<components['schemas']['VolumeConvertRun']['to']>;
+/**
+ * The targets at runtime (the CLI's argument, the MCP tool's enum). Checked against the generated type both
+ * ways, so a rename in the API fails the build here until this list follows it.
+ */
+export const VOLUME_CONVERT_TARGETS = ['shared', 'block'] as const satisfies readonly VolumeConvertTarget[];
+type _AllTargets = Exclude<VolumeConvertTarget, typeof VOLUME_CONVERT_TARGETS[number]> extends never ? true : never;
+const _allTargets: _AllTargets = true; void _allTargets;
+
+/** A volume's latest conversion between block and shared (`Volume.convert`, `Volume.conversion`). */
 export type VolumeConvertRun = {
   /** vcr_…; absent when state is `none`. */
   id?: string;
   volume_id: string;
-  to?: 'shared';
+  to?: VolumeConvertTarget;
   /** none: never asked. running. done: see result. interrupted: the control plane running it stopped; convert again to resume. */
   state: 'none' | 'running' | 'done' | 'interrupted';
-  /** converted | already | blocked | busy | failed; null while running. busy: a sandbox held the mount; convert again once it is stopped. */
-  result?: 'converted' | 'already' | 'blocked' | 'busy' | 'failed' | null;
+  /**
+   * converted | already | blocked | busy | failed; null while running. busy: a sandbox held the mount; convert again
+   * once it is stopped. rolled_back (to shared only): the shared mounts could not be attached; the volume is block again.
+   */
+  result?: 'converted' | 'already' | 'blocked' | 'busy' | 'failed' | 'rolled_back' | null;
   step?: string | null;
   detail?: string | null;
   /** Running sandboxes switched without a restart. */
@@ -58,8 +72,8 @@ export type VolumeConvertRun = {
   type?: VolumeType;
 };
 
-/** `convert('shared', { dryRun: true })`: the checks passed; nothing started. */
-export type VolumeConvertCheck = { dry_run: true; volume_id: string; to: 'shared'; eligible: true; logical_bytes: number; file_count: number };
+/** `convert(to, { dryRun: true })`: the checks passed; nothing started. */
+export type VolumeConvertCheck = { dry_run: true; volume_id: string; to: VolumeConvertTarget; eligible: true; logical_bytes: number; file_count: number };
 
 /**
  * A block volume's own history retention, in place of the default policy (the
@@ -1233,20 +1247,22 @@ export class Volume {
   }
 
   /**
-   * Move this block drive onto a shared volume, live and in place: the same id, name, size and mount paths;
-   * running sandboxes are switched without a restart. Returns the run (`state: 'running'`): read it with
-   * `conversion()`. `dryRun: true` runs the checks and starts nothing. Refusals throw with their code:
-   * 409 `already_shared`, `not_drive_mode` (switch with `update({ sync_mode: 'drive' })` first), `temporary_volume`,
-   * `own_retention` (set `retention: null` first), `root_disk`, `exclusive_mount`, `guest_cannot_share`,
-   * `host_cannot_share`, `convert_in_progress`; 503 `sharedfs_unavailable`, `volume_not_ready`.
+   * Convert this volume between block and shared, live and in place: the same id, name, size and mount paths;
+   * running sandboxes are switched without a restart. `'shared'` takes a block volume in drive sync mode;
+   * `'block'` takes a shared volume that was converted from block. Returns the run (`state: 'running'`): read it
+   * with `conversion()`. `dryRun: true` runs the checks and starts nothing. Refusals throw with their code:
+   * 409 `already_shared`, `already_block`, `not_drive_mode` (switch with `update({ sync_mode: 'drive' })` first),
+   * `temporary_volume`, `own_retention` (set `retention: null` first), `root_disk`, `exclusive_mount`,
+   * `guest_cannot_share`, `host_cannot_share`, `born_shared`, `block_head_gone`, `convert_in_progress`;
+   * 503 `sharedfs_unavailable`, `volume_not_ready`.
    */
-  async convert(to: 'shared', opts: { dryRun: true }): Promise<VolumeConvertCheck>;
-  async convert(to: 'shared', opts?: { dryRun?: false }): Promise<VolumeConvertRun>;
-  async convert(to: 'shared', opts?: { dryRun?: boolean }): Promise<VolumeConvertRun | VolumeConvertCheck> {
+  async convert(to: VolumeConvertTarget, opts: { dryRun: true }): Promise<VolumeConvertCheck>;
+  async convert(to: VolumeConvertTarget, opts?: { dryRun?: false }): Promise<VolumeConvertRun>;
+  async convert(to: VolumeConvertTarget, opts?: { dryRun?: boolean }): Promise<VolumeConvertRun | VolumeConvertCheck> {
     return this.client.request('POST', `${this.base}/convert`, { to, ...(opts?.dryRun ? { dry_run: true } : {}) });
   }
 
-  /** The latest move of this volume onto a shared volume (`state: 'none'` when never asked), with the volume's `type` now. */
+  /** The latest conversion of this volume (`state: 'none'` when never asked), with the volume's `type` now. */
   async conversion(): Promise<VolumeConvertRun> {
     const r = await this.client.request<VolumeConvertRun>('GET', `${this.base}/convert`);
     if (r.type) this._data = { ...this._data, type: r.type };

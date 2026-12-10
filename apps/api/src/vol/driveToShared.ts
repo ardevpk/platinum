@@ -809,6 +809,22 @@ export async function driveCheck(vol: VolumeRecord): Promise<DriveCheck | null> 
 }
 
 /**
+ * The move back's check, before any write (rollbackDrive): the volume
+ * started as a block drive (its block head, which a shared life keeps
+ * naming, is still there) and this control plane reads shared volumes.
+ * null: a move back goes on to the fence. A dry run asks it too
+ * (api/volumes.ts POST /:v/convert {"to": "block"}).
+ */
+export async function rollbackCheck(vol: VolumeRecord): Promise<DriveCheck | null> {
+  if (vol.deletedAt) return { code: 'deleted', detail: 'deleted' };
+  if (vol.driver !== 'vold') return { code: 'not_a_vold_volume', detail: 'not_a_vold_volume' };
+  if (!vol.headCommitId) return { code: 'born_shared', detail: 'not a converted drive (no block head): it was created as a shared volume' };
+  if (!(await commitById(vol.headCommitId))) return { code: 'block_head_gone', detail: 'the block head is gone' };
+  if (!sharedfsFilesConfigured()) return { code: 'sharedfs_unavailable', detail: 'this control plane has no shared volume file API (PT_SHAREDFS_FILES_URL)' };
+  return null;
+}
+
+/**
  * Move one drive to a shared volume. Idempotent; a rerun resumes at the copy
  * (which skips what matches). One move of a volume at a time, across control
  * planes (the move lease): a second one stops at the check, busy.
@@ -1086,9 +1102,9 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   };
   if (!vol) return stop('blocked', 'check', 'no such volume');
   if (vol.fsType !== 'sharedfs') return { ...out, result: 'already', totalMs: Date.now() - t0 };
-  if (!vol.headCommitId) return stop('blocked', 'check', 'not a converted drive (no block head)');
-  const head = await commitById(vol.headCommitId);
-  if (!head) return stop('blocked', 'check', 'the block head is gone');
+  const blocked = await rollbackCheck(vol);
+  if (blocked) return stop('blocked', 'check', blocked.detail);
+  const head = (await commitById(vol.headCommitId!))!;
 
   // Fence the shared writers first, so what is written back is final.
   const lostAtFence = lease.lost();
@@ -1132,7 +1148,7 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   try {
     guard();
     const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
-    const [blk, shr] = await Promise.all([drive.list(vol.headCommitId, MAX_ENTRIES), sharedTree(volumeId)]);
+    const [blk, shr] = await Promise.all([drive.list(head.id, MAX_ENTRIES), sharedTree(volumeId)]);
     const changedOnShared = new Set(shr.filter((e) => e.type === 'file' && e.mtime > sinceMs).map((e) => e.path));
     const plan = planTree(shr, blk.map(fromVol), changedOnShared);
     links = plan.links.length;

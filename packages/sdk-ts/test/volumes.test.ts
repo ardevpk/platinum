@@ -666,7 +666,7 @@ describe('volume redaction', () => {
 });
 
 describe('volume convert', () => {
-  test('convert sends to and dry_run only when asked; conversion reads the run and the type now; a refusal is a typed error with its code', async () => {
+  test('convert sends to (shared or block) and dry_run only when asked; conversion reads the run and the type now; a refusal is a typed error with its code', async () => {
     const seen: Array<{ method: string; path: string; body: any }> = [];
     const RUN = { id: 'vcr_1', volume_id: VOL.id, to: 'shared', state: 'running', result: null };
     const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
@@ -677,8 +677,8 @@ describe('volume convert', () => {
       if (path === '/v1/volumes/data') return json(200, VOL);
       if (method === 'GET') return json(200, { ...RUN, state: 'done', result: 'converted', type: 'sharedfs' });
       if (body?.dry_run) return json(200, { dry_run: true, volume_id: VOL.id, to: 'shared', eligible: true, logical_bytes: 1, file_count: 1 });
-      if (seen.filter((s) => s.method === 'POST').length > 2) return json(409, { code: 'convert_in_progress', error: 'busy' });
-      return json(202, RUN);
+      if (body?.to === 'shared' && seen.filter((s) => s.method === 'POST').length > 2) return json(409, { code: 'convert_in_progress', error: 'busy' });
+      return json(202, { ...RUN, to: body?.to });
     }) as typeof fetch });
     const vol = await pt.volumes.get('data');
     expect((await vol.convert('shared', { dryRun: true })).eligible).toBe(true);
@@ -689,11 +689,13 @@ describe('volume convert', () => {
     const e: ConflictError = await vol.convert('shared').catch((x) => x);
     expect(e).toBeInstanceOf(ConflictError);
     expect(e.code).toBe('convert_in_progress');
+    expect((await vol.convert('block')).to).toBe('block');
     expect(seen.slice(1)).toEqual([
       { method: 'POST', path: `/v1/volumes/${VOL.id}/convert`, body: { to: 'shared', dry_run: true } },
       { method: 'POST', path: `/v1/volumes/${VOL.id}/convert`, body: { to: 'shared' } },
       { method: 'GET', path: `/v1/volumes/${VOL.id}/convert`, body: undefined },
       { method: 'POST', path: `/v1/volumes/${VOL.id}/convert`, body: { to: 'shared' } },
+      { method: 'POST', path: `/v1/volumes/${VOL.id}/convert`, body: { to: 'block' } },
     ]);
   });
 });

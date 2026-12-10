@@ -17,6 +17,7 @@
 
 import { API_SANDBOX_STATES } from '../sandboxState';
 import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
+import { CONVERT_TARGETS } from '../vol/convertTargets';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
@@ -1600,16 +1601,16 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeConvertRun: {
     type: 'object',
-    description: 'A volume\'s latest move onto a shared volume (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.',
+    description: 'A volume\'s latest conversion between block and shared (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.',
     properties: {
       id: { type: 'string', description: 'vcr_…; absent when state is none.' },
       volume_id: { type: 'string' },
-      to: { type: 'string', enum: ['shared'] },
-      state: { type: 'string', enum: ['none', 'running', 'done', 'interrupted'], description: 'none: never asked. running: being moved. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says sharedfs, and a new POST resumes the copy.' },
-      result: { type: ['string', 'null'], enum: ['converted', 'already', 'blocked', 'busy', 'failed', null], description: 'converted: shared now. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed block and moves on a later POST, once that sandbox is stopped. blocked or failed: stayed block, detail says why. null while running.' },
-      step: { type: ['string', 'null'], description: 'Where it stopped: check, copy, seal, fence, settle, final, flip, attach.' },
-      detail: { type: ['string', 'null'] },
-      live_mounts: { type: ['integer', 'null'], description: 'Running sandboxes switched to the shared volume without a restart.' },
+      to: { type: 'string', enum: [...CONVERT_TARGETS] },
+      state: { type: 'string', enum: ['none', 'running', 'done', 'interrupted'], description: 'none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.' },
+      result: { type: ['string', 'null'], enum: ['converted', 'already', 'blocked', 'busy', 'failed', 'rolled_back', null], description: 'converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running.' },
+      step: { type: ['string', 'null'], description: 'Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block).' },
+      detail: { type: ['string', 'null'], description: 'Why it stopped; for a finished run to block, what the block volume could not carry (links changed on the shared side).' },
+      live_mounts: { type: ['integer', 'null'], description: 'Running sandboxes switched without a restart.' },
       pause_ms: { type: ['integer', 'null'], description: 'How long writes under the mount path were refused (EPERM) while the mounts were switched.' },
       started_at: { type: 'string', format: 'date-time' },
       finished_at: { type: ['string', 'null'], format: 'date-time' },
@@ -2633,9 +2634,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
   'POST /v1/volumes/{v}/convert': {
     type: 'object',
-    description: `${SMALL_BODY} Moves a block volume in drive sync mode onto a shared volume, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. Refused, starting nothing: 409 already_shared, not_drive_mode (switch it with PATCH sync_mode "drive" first), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
+    description: `${SMALL_BODY} Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to "shared" takes a block volume in drive sync mode; to "block" takes a shared volume that was converted from block. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (switch it with PATCH sync_mode "drive" first), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, born_shared, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
     properties: {
-      to: { type: 'string', enum: ['shared'] },
+      to: { type: 'string', enum: [...CONVERT_TARGETS] },
       dry_run: { type: 'boolean', description: 'Run the checks and start nothing: 200 eligible, or the refusal.' },
     },
     required: ['to'],
@@ -3855,7 +3856,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'PUT /v1/volumes/{v}/tags/{tag}': { '200': ref('VolumeTag') },
   'DELETE /v1/volumes/{v}/tags/{tag}': { '204': { type: 'null' } },
   'POST /v1/volumes/{v}/convert': {
-    '200': { type: 'object', description: 'dry_run: the volume can be moved.', properties: { dry_run: { type: 'boolean' }, volume_id: { type: 'string' }, to: { type: 'string' }, eligible: { type: 'boolean' }, logical_bytes: { type: 'integer' }, file_count: { type: 'integer' } }, required: ['dry_run', 'volume_id', 'eligible'] },
+    '200': { type: 'object', description: 'dry_run: the volume can be converted.', properties: { dry_run: { type: 'boolean' }, volume_id: { type: 'string' }, to: { type: 'string' }, eligible: { type: 'boolean' }, logical_bytes: { type: 'integer' }, file_count: { type: 'integer' } }, required: ['dry_run', 'volume_id', 'eligible'] },
     '202': ref('VolumeConvertRun'),
     '409': ref('ApiError'),
     '503': ref('ApiError'),

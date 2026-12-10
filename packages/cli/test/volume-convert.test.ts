@@ -1,5 +1,5 @@
 // Offline tests for `pt vol convert`: the requests it makes against a throwaway
-// server, and its exit code. A target other than "shared" never reaches the wire.
+// server, and its exit code. A target the API does not name never reaches the wire.
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { join } from 'node:path';
 
@@ -26,7 +26,7 @@ beforeAll(() => {
         if (req.method === 'GET') return Response.json(states.length > 1 ? states.shift() : states[0]);
         if (refuse) return Response.json({ code: refuse.code, error: 'refused' }, { status: refuse.status });
         if (body?.dry_run) return Response.json({ dry_run: true, volume_id: VOL.id, to: 'shared', eligible: true, logical_bytes: 3, file_count: 1 });
-        return Response.json({ id: 'vcr_1', volume_id: VOL.id, to: 'shared', state: 'running', result: null }, { status: 202 });
+        return Response.json({ id: 'vcr_1', volume_id: VOL.id, to: body?.to, state: 'running', result: null }, { status: 202 });
       }
       return Response.json({ code: 'not_found', error: 'no' }, { status: 404 });
     },
@@ -76,13 +76,20 @@ describe('pt vol convert', () => {
     expect(JSON.parse(r.out).result).toBe('busy');
   }, 30_000);
 
-  test('a refusal exits non-zero with its code; a target other than shared never reaches the wire', async () => {
+  test('block starts a run the other way', async () => {
+    const r = await pt(['vol', 'convert', 'data', 'block']);
+    expect(r.code, r.err).toBe(0);
+    expect(JSON.parse(r.out)).toMatchObject({ to: 'block', state: 'running' });
+    expect(calls()).toEqual([['POST', { to: 'block' }]]);
+  });
+
+  test('a refusal exits non-zero with its code; an unknown target never reaches the wire', async () => {
     refuse = { status: 409, code: 'not_drive_mode' };
     const r = await pt(['vol', 'convert', 'data', 'shared']);
     expect(r.code).not.toBe(0);
     expect(r.out + r.err).toContain('not_drive_mode');
     seen = [];
-    const b = await pt(['vol', 'convert', 'data', 'block']);
+    const b = await pt(['vol', 'convert', 'data', 'ext4']);
     expect(b.code).not.toBe(0);
     expect(calls()).toEqual([]);
   });

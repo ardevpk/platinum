@@ -3852,7 +3852,7 @@ export interface components {
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
             worker?: string | null;
-            /** @description Host pool the create asked for (`pool`); null = none, the general fleet only. */
+            /** @description Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only. */
             pool?: string | null;
             /** @description The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox. */
             poolFallback?: string | null;
@@ -4210,27 +4210,28 @@ export interface components {
             /** @description A display name. */
             label: string;
         };
-        /** @description A volume's latest move onto a shared volume (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too. */
+        /** @description A volume's latest conversion between block and shared (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too. */
         VolumeConvertRun: {
             /** @description vcr_…; absent when state is none. */
             id?: string;
             volume_id: string;
             /** @enum {string} */
-            to?: "shared";
+            to?: "shared" | "block";
             /**
-             * @description none: never asked. running: being moved. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says sharedfs, and a new POST resumes the copy.
+             * @description none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.
              * @enum {string}
              */
             state: "none" | "running" | "done" | "interrupted";
             /**
-             * @description converted: shared now. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed block and moves on a later POST, once that sandbox is stopped. blocked or failed: stayed block, detail says why. null while running.
+             * @description converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running.
              * @enum {string|null}
              */
-            result?: "converted" | "already" | "blocked" | "busy" | "failed" | null;
-            /** @description Where it stopped: check, copy, seal, fence, settle, final, flip, attach. */
+            result?: "converted" | "already" | "blocked" | "busy" | "failed" | "rolled_back" | null;
+            /** @description Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block). */
             step?: string | null;
+            /** @description Why it stopped; for a finished run to block, what the block volume could not carry (links changed on the shared side). */
             detail?: string | null;
-            /** @description Running sandboxes switched to the shared volume without a restart. */
+            /** @description Running sandboxes switched without a restart. */
             live_mounts?: number | null;
             /** @description How long writes under the mount path were refused (EPERM) while the mounts were switched. */
             pause_ms?: number | null;
@@ -8407,7 +8408,7 @@ export interface operations {
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
                     allow_internet_access?: boolean;
                     region?: string;
-                    /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
+                    /** @description Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
                     pool?: string;
                     /**
                      * @description When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`.
@@ -9568,7 +9569,7 @@ export interface operations {
             content: {
                 "application/json": {
                     /** @enum {string} */
-                    to: "shared";
+                    to: "shared" | "block";
                     /** @description Run the checks and start nothing: 200 eligible, or the refusal. */
                     dry_run?: boolean;
                 };

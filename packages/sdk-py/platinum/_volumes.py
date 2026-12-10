@@ -750,8 +750,7 @@ def _redact_body(commits: List[str], reason: str, dry_run: bool, confirm_data_lo
 
 
 def _convert_body(to: str, dry_run: bool) -> Dict[str, Any]:
-    if to != "shared":
-        raise ValueError('to must be "shared": a volume moves onto a shared volume, not back')
+    # `to` is not checked here: the API owns its names and answers 400 naming them.
     body: Dict[str, Any] = {"to": to}
     if dry_run:
         body["dry_run"] = True
@@ -832,21 +831,24 @@ class Volume(_VolumeBase):
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
 
-    def convert(self, to: str = "shared", *, dry_run: bool = False) -> Dict[str, Any]:
-        """Move this block drive onto a shared volume, live and in place: the same
-        id, name, size and mount paths; running sandboxes are switched without a
-        restart. Returns the run (``state == "running"``): read it with
-        ``conversion()``. ``dry_run=True`` runs the checks and starts nothing.
-        Refusals raise with their code: 409 ``already_shared``, ``not_drive_mode``
+    def convert(self, to: str, *, dry_run: bool = False) -> Dict[str, Any]:
+        """Convert this volume between block and shared, live and in place: the
+        same id, name, size and mount paths; running sandboxes are switched
+        without a restart. ``"shared"`` takes a block volume in drive sync mode;
+        ``"block"`` takes a shared volume that was converted from block. Returns
+        the run (``state == "running"``): read it with ``conversion()``.
+        ``dry_run=True`` runs the checks and starts nothing. Refusals raise with
+        their code: 409 ``already_shared``, ``already_block``, ``not_drive_mode``
         (switch with ``update(sync_mode="drive")`` first), ``temporary_volume``,
         ``own_retention`` (set ``retention=None`` first), ``root_disk``,
         ``exclusive_mount``, ``guest_cannot_share``, ``host_cannot_share``,
-        ``convert_in_progress``; 503 ``sharedfs_unavailable``, ``volume_not_ready``."""
+        ``born_shared``, ``block_head_gone``, ``convert_in_progress``; 503
+        ``sharedfs_unavailable``, ``volume_not_ready``."""
         return dict(self._c.request("POST", f"{self._base}/convert", json=_convert_body(to, dry_run)))
 
     def conversion(self) -> Dict[str, Any]:
-        """The latest move of this volume onto a shared volume (``state == "none"``
-        when never asked), with the volume's ``type`` now."""
+        """The latest conversion of this volume (``state == "none"`` when never
+        asked), with the volume's ``type`` now."""
         r = dict(self._c.request("GET", f"{self._base}/convert"))
         if r.get("type"):
             self._data["type"] = r["type"]
@@ -1692,7 +1694,7 @@ class AsyncVolume(_VolumeBase):
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
 
-    async def convert(self, to: str = "shared", *, dry_run: bool = False) -> Dict[str, Any]:
+    async def convert(self, to: str, *, dry_run: bool = False) -> Dict[str, Any]:
         return dict(await self._c.request("POST", f"{self._base}/convert", json=_convert_body(to, dry_run)))
 
     async def conversion(self) -> Dict[str, Any]:

@@ -220,7 +220,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
 
 When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
 
-## Move a block volume onto a shared volume
+## Convert a volume between block and shared
 
 A block volume in `drive` sync mode can become a shared volume in place. It keeps its id, name, size and mount paths, and running sandboxes switch to the shared volume without a restart. Its history stays: earlier commits still read, restore and fork.
 
@@ -241,7 +241,7 @@ run = vol.conversion()  # {"state": "running" | "done" | "interrupted", "result"
 ```bash
 pt vol convert data shared --dry-run
 pt vol convert data shared --wait
-pt vol convert data            # the latest move
+pt vol convert data            # the latest conversion
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes/data/convert" \
@@ -259,7 +259,9 @@ When `state` is `done`, `result` says how it ended:
 
 `interrupted` means the control plane running the move stopped. The volume is unchanged; start the move again and it carries on from what it already copied.
 
-A shared volume cannot be moved back to block. After the move:
+A shared volume that was converted from block converts back the same way, with `"block"` as the target (`vol.convert("block")`, `pt vol convert data block`). Changes made while it was shared are written back to its block history, and running sandboxes get the block mount back at the same path. Links changed while it was shared are not carried back; `detail` counts them. A volume created as a shared volume cannot convert to block yet (`born_shared`).
+
+After a move to shared:
 
 - The volume follows the shared volume rules above, such as the writer limit.
 - It bills at the same rate on what the shared volume stores. The history kept from its block days is not billed.
@@ -323,7 +325,10 @@ A full volume behaves like a full disk inside the sandbox. The limits of the fil
 | `root_disk` | 409 | Move to shared: a sandbox's root disk cannot move. |
 | `exclusive_mount` | 409 | Move to shared: an exclusive mount holds the volume. Detach it first. |
 | `guest_cannot_share`, `host_cannot_share` | 409 | Move to shared: a sandbox mounting the volume runs a template or host that cannot mount a shared volume. `error` names it. |
-| `convert_in_progress` | 409 | Move to shared: a move of this volume is running. Read it with `GET …/convert`. |
+| `already_block` | 409 | Convert to block: the volume is already block. |
+| `born_shared` | 409 | Convert to block: the volume was created as a shared volume. Only a volume converted from block converts back for now. |
+| `block_head_gone` | 409 | Convert to block: the block version the volume was converted from is gone. |
+| `convert_in_progress` | 409 | A conversion of this volume is running, either way. Read it with `GET …/convert`. |
 | `volume_not_ready` | 503 | Move to shared: the volume is still being created. Retry. |
 
 The SDKs raise a matching error class, such as `VolumeBusyError` and `QuotaExceededError`.

@@ -778,7 +778,7 @@ def test_open_type():
 
 
 def test_convert():
-    """convert sends to and dry_run only when asked; conversion reads the run and the type now; a refusal raises with its code."""
+    """convert sends to (shared or block) and dry_run only when asked; conversion reads the run and the type now; a refusal raises with its code."""
     seen = []
     run = {"id": "vcr_1", "volume_id": VOL["id"], "to": "shared", "state": "running", "result": None}
 
@@ -793,19 +793,18 @@ def test_convert():
             return httpx.Response(200, json={"dry_run": True, "volume_id": VOL["id"], "to": "shared", "eligible": True})
         if body and body.get("to") == "shared" and len([s for s in seen if s[0] == "POST"]) > 2:
             return httpx.Response(409, json={"code": "not_drive_mode", "error": "git"})
-        return httpx.Response(202, json=run)
+        return httpx.Response(202, json={**run, "to": body["to"]})
 
     dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
     vol = dn.volumes.get("data")
-    assert vol.convert(dry_run=True)["eligible"] is True
+    assert vol.convert("shared", dry_run=True)["eligible"] is True
     assert vol.convert("shared")["state"] == "running"
     done = vol.conversion()
     assert (done["state"], done["result"], done["type"]) == ("done", "converted", "sharedfs")
     with pytest.raises(ConflictError) as e:
-        vol.convert()
+        vol.convert("shared")
     assert e.value.code == "not_drive_mode"
-    with pytest.raises(ValueError):
-        vol.convert("block")
+    assert vol.convert("block")["to"] == "block"
 
     async def arun():
         async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as an:
@@ -819,5 +818,6 @@ def test_convert():
         ("POST", base, {"to": "shared"}),
         ("GET", base, None),
         ("POST", base, {"to": "shared"}),
+        ("POST", base, {"to": "block"}),
         ("GET", base, None),
     ]

@@ -1,5 +1,6 @@
-// POST/GET /v1/volumes/{v}/convert: an org moves its own block drive onto a
-// shared volume (vol/convertVolume.ts over vol/driveToShared.ts). Every
+// POST/GET /v1/volumes/{v}/convert: an org converts its own volume between
+// block and shared, both ways (vol/convertVolume.ts over vol/driveToShared.ts
+// convertDrive and rollbackDrive). Every
 // refusal answers its own code and starts nothing; a dry run checks and
 // starts nothing; a run's state lives in volume_convert_runs, so another
 // process reads it and a run whose process died reads as interrupted; another
@@ -81,14 +82,14 @@ dbTest('shared volumes not served here: 503 sharedfs_unavailable, nothing starte
   expect(await runs(v.id)).toBe(0);
 });
 
-dbTest('the body: to must be "shared"; "block" says it is not offered', async () => {
+dbTest('the body: to must name a target the API offers', async () => {
   await serveShared();
   const v = await volume();
-  const none = await convert(v.name, {});
-  expect(none.status).toBe(400);
-  const back = await convert(v.name, { to: 'block' });
-  expect(back.status).toBe(400);
-  expect((await back.json() as any).error).toContain('cannot be moved back to block');
+  for (const body of [{}, { to: 'ext4' }, { to: 'sharedfs' }]) {
+    const r = await convert(v.name, body);
+    expect(r.status).toBe(400);
+    expect((await r.json() as any).error).toContain('"shared" or "block"');
+  }
   expect(await runs(v.id)).toBe(0);
 });
 
@@ -211,3 +212,89 @@ dbTest('another org cannot start, dry-run or read a run of the volume', async ()
   expect(s.status).toBe(404);
   expect((await state(v.id)).body).toMatchObject({ id: 'vcr_mine', result: 'busy' });
 });
+
+// ── to block ──────────────────────────────────────────────────────────────
+
+dbTest('to block: each refusal answers its own code (dry run too) and starts nothing', async () => {
+  await serveShared();
+  const cases: Array<[Parameters<typeof volume>[0], number, string]> = [
+    [{}, 409, 'already_block'],
+    [{ fsType: 'sharedfs', temporary: true }, 409, 'temporary_volume'],
+    // Created as a shared volume: no block head to write back to.
+    [{ fsType: 'sharedfs', head: null }, 409, 'born_shared'],
+    // Converted from block, but its block head commit row is gone.
+    [{ fsType: 'sharedfs' }, 409, 'block_head_gone'],
+  ];
+  for (const [opts, status, code] of cases) {
+    const v = await volume(opts);
+    for (const dry_run of [false, true]) {
+      const r = await convert(v.name, { to: 'block', dry_run });
+      const b = await r.json() as any;
+      expect([r.status, b.code], JSON.stringify({ opts, b })).toEqual([status, code]);
+    }
+    expect(await runs(v.id)).toBe(0);
+    expect((await pg`SELECT fs_type FROM volumes WHERE id = ${v.id}`)[0]!.fs_type).toBe(opts?.fsType ?? 'block');
+  }
+  const born = await volume({ fsType: 'sharedfs', head: null });
+  expect((await (await convert(born.name, { to: 'block' })).json() as any).error).toContain('created as a shared volume');
+});
+
+/** A shared volume converted from block: its block head commit is still there. */
+async function converted(): Promise<{ id: string; name: string }> {
+  const v = await volume({ fsType: 'sharedfs', head: null });
+  const c = `vc_${v.id.slice(4)}`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, kind, image_sha, index_sha, size_bytes, logical_bytes, file_count, author_kind)
+           VALUES (${c}, ${v.id}, ${org}, 1, 'init', ${'a'.repeat(64)}, ${'b'.repeat(64)}, ${GIB}, 0, 0, 'system')`;
+  await pg`UPDATE volumes SET head_commit_id = ${c} WHERE id = ${v.id}`;
+  return v;
+}
+
+dbTest('to block: shared volumes not served here answer 503 sharedfs_unavailable', async () => {
+  const v = await converted();
+  __setSharedfsFilesForTests(null);
+  try {
+    const r = await convert(v.name, { to: 'block' });
+    expect([r.status, (await r.json() as any).code]).toEqual([503, 'sharedfs_unavailable']);
+    expect(await runs(v.id)).toBe(0);
+  } finally {
+    __setSharedfsFilesForTests({ url: 'http://127.0.0.1:9', token: 'test-token' });
+  }
+});
+
+dbTest('to block: dry run on a converted volume answers eligible and starts nothing', async () => {
+  await serveShared();
+  const v = await converted();
+  const r = await convert(v.name, { to: 'block', dry_run: true });
+  const b = await r.json() as any;
+  expect(r.status, JSON.stringify(b)).toBe(200);
+  expect(b).toMatchObject({ dry_run: true, eligible: true, volume_id: v.id, to: 'block' });
+  expect(await runs(v.id)).toBe(0);
+  expect((await state(v.name)).body).toMatchObject({ state: 'none', type: 'sharedfs' });
+});
+
+dbTest('to block: 202 running, the outcome recorded; a stale run reads interrupted, or done once the flip committed', async () => {
+  await serveShared();
+  const v = await converted();
+  const r = await convert(v.name, { to: 'block' });
+  const b = await r.json() as any;
+  expect(r.status, JSON.stringify(b)).toBe(202);
+  expect(b).toMatchObject({ volume_id: v.id, to: 'block', state: 'running', result: null });
+  // No gateway or file API here: the write-back cannot go through, so the
+  // volume stays shared and the outcome says where it stopped.
+  const until = Date.now() + 60_000;
+  let s = await state(v.name);
+  while (s.body.state === 'running' && Date.now() < until) { await Bun.sleep(100); s = await state(v.name); }
+  expect(s.body).toMatchObject({ id: b.id, to: 'block', state: 'done', result: 'failed', step: 'write_back', type: 'sharedfs' });
+  expect(s.body.detail).toBeTruthy();
+
+  // A run of the other direction alive elsewhere refuses this one.
+  await pg`UPDATE volume_convert_runs SET id = 'vcr_other', target = 'shared', state = 'running', heartbeat_at = now() WHERE volume_id = ${v.id}`;
+  const busy = await convert(v.name, { to: 'block' });
+  expect([busy.status, (await busy.json() as any).code]).toEqual([409, 'convert_in_progress']);
+
+  await pg`UPDATE volume_convert_runs SET target = 'block', heartbeat_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
+  expect((await state(v.name)).body).toMatchObject({ to: 'block', state: 'interrupted', type: 'sharedfs' });
+  expect((await state(v.name)).body.detail).toContain('still shared');
+  await pg`UPDATE volumes SET fs_type = 'block' WHERE id = ${v.id}`;
+  expect((await state(v.name)).body).toMatchObject({ to: 'block', state: 'done', result: 'converted', type: 'block' });
+}, 90_000);
