@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Deprecated
+- `syncMode` on `volumes.open/create` and `volumes.setSyncMode()`: the API accepts and ignores them. Every new
+  volume of that type takes in other mounts' commits on its own.
+
 ## 0.13.1
 
 Learned creates (#4371): a US caller's `browsers.create()` or `sandboxes.create()` that names no region goes straight

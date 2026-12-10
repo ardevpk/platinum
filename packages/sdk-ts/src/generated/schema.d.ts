@@ -3836,7 +3836,7 @@ export interface components {
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
             worker?: string | null;
-            /** @description Host pool the create asked for (`pool`); null = none, the general fleet only. */
+            /** @description Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only. */
             pool?: string | null;
             /** @description The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox. */
             poolFallback?: string | null;
@@ -6238,10 +6238,10 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
                     /** @description For a create: the volume's own history retention. */
                     retention?: components["schemas"]["VolumeRetention"] | null;
                 };
@@ -6356,10 +6356,10 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
                     /**
                      * @description "fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start.
                      * @enum {string}
@@ -8357,7 +8357,7 @@ export interface operations {
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
                     allow_internet_access?: boolean;
                     region?: string;
-                    /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
+                    /** @description Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
                     pool?: string;
                     /**
                      * @description When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`.
@@ -9273,10 +9273,10 @@ export interface operations {
                     name?: string;
                     temporary?: boolean;
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
                     /**
                      * @description The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit "sharedfs" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.
                      * @enum {string}

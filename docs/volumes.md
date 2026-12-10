@@ -194,7 +194,7 @@ What every mount of a shared volume can count on:
 
 Each mount of a block volume is a private copy. A commit publishes the mount's changes, and a pull brings in other mounts' commits.
 
-A block mount commits on its own in the background. Force a commit when the next step needs your changes in the volume now:
+A block mount commits on its own in the background. It also takes in other mounts' commits on its own, file by file. Force a commit when the next step needs your changes in the volume now:
 
 ```ts
 const mount = sbx.volumes.get("/data");
@@ -219,6 +219,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
 ```
 
 When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
+
+The `sync_mode` field is deprecated: the API accepts it and ignores it. A volume made before keeps its old behaviour until Platinum converts it.
 
 ## Delete a volume
 

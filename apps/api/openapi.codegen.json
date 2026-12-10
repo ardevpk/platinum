@@ -4089,7 +4089,7 @@
               "string",
               "null"
             ],
-            "description": "Host pool the create asked for (`pool`); null = none, the general fleet only."
+            "description": "Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only."
           },
           "poolFallback": {
             "type": [
@@ -9555,7 +9555,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.",
+                "description": "Any of name, durability and retention, in one update (vol/service.ts updateVolume). sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.",
                 "minProperties": 1,
                 "properties": {
                   "name": {
@@ -9564,11 +9564,8 @@
                   },
                   "sync_mode": {
                     "type": "string",
-                    "enum": [
-                      "drive",
-                      "git"
-                    ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
+                    "deprecated": true,
+                    "description": "Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block."
                   },
                   "durability": {
                     "type": "string",
@@ -9652,15 +9649,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window's days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.",
+                "description": "Open the volume named in the path, or create it. sync_mode is accepted and ignored: an existing volume opens as it is. An open never changes retention: it compares the mode, a window's days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.",
                 "properties": {
                   "sync_mode": {
                     "type": "string",
-                    "enum": [
-                      "drive",
-                      "git"
-                    ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
+                    "deprecated": true,
+                    "description": "Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block."
                   },
                   "retention": {
                     "oneOf": [
@@ -12991,7 +12985,7 @@
                   "pool": {
                     "type": "string",
                     "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-                    "description": "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool."
+                    "description": "Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool."
                   },
                   "pool_fallback": {
                     "type": "string",
@@ -14556,11 +14550,8 @@
                   },
                   "sync_mode": {
                     "type": "string",
-                    "enum": [
-                      "drive",
-                      "git"
-                    ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
+                    "deprecated": true,
+                    "description": "Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block."
                   },
                   "type": {
                     "type": "string",

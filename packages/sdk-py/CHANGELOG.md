@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Deprecated
+- `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()`: the API accepts and ignores them. Every new
+  volume of that type takes in other mounts' commits on its own.
+
 ## 0.11.0
 
 Regional routing (#4266), in `platinum` and `platinum.aio`: a call about a us-east sandbox or browser goes straight to
