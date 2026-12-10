@@ -308,7 +308,10 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
     const [v] = await tx.insert(volumes).values({
       id, orgId, name: `root-${id.slice(-20).toLowerCase()}`, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
       sizeGb: Math.ceil(seed.sizeBytes / GIB), maxBytes: seed.sizeBytes, backingType: 'local_nvme', mountPath: ROOT_MOUNT_PATH,
-      // A root filesystem is never synced into from head: one writer, explicit pulls only.
+      // A root filesystem is never synced into from head: one writer, explicit
+      // pulls only, for its mount path (mounts.ts singleWriterMount). The
+      // column says 'git' still so a control plane from before that rule (a
+      // blue-green peer, a rollback) treats it the same.
       syncMode: 'git',
       storageConfigFingerprint: fp, region: gw?.region ?? null, gatewayHostId: gw?.id ?? null,
       temporary: false, volFormat: format, createdBy: author.userId ?? null, updatedAt: now,

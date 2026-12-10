@@ -220,7 +220,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
 
 When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
 
-The `sync_mode` field is deprecated: the API accepts it and ignores it. A volume made before keeps its old behaviour until Platinum converts it.
+The `sync_mode` field is deprecated: the API accepts it and ignores it.
 
 ## Delete a volume
 

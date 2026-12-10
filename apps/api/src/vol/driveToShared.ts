@@ -1,5 +1,5 @@
-// Drive to shared: moves a block volume in drive mode (sync_mode 'drive',
-// fs_type 'block') onto a shared volume (fs_type 'sharedfs'), in place: the
+// Drive to shared: moves a block volume (fs_type 'block', not a root disk)
+// onto a shared volume (fs_type 'sharedfs'), in place: the
 // same row, id, name, size and mount paths, so a caller of /v1/volumes or a
 // mount spec naming the volume sees no change but the type. Admin-driven
 // (api/admin.ts /vol/drive-to-shared), one volume at a time or in batches;
@@ -62,7 +62,6 @@ import { wakeHost } from '../commandWake';
 import { waitForCommand } from '../api/_helpers';
 import { execInvm } from '../invmAgent';
 import { commitById, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { factsSql } from './convertSyncMode';
 import { diffCommits, mutateFiles, readFile, statFile, writeFile } from './files';
 import { GatewayError } from './gateway';
 import { hostVolV } from './fastack';
@@ -661,7 +660,7 @@ async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 
   const [row] = await tx.insert(volumeMounts).values({ ...base, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId }).returning() as MountRow[];
   const cmd = await enqueue(s.hostId, s.sandboxId, 'volume.mount', {
     sandboxId: s.sandboxId,
-    mount: volMountPayload(row, prepared.commit, await hostVolV(s.hostId, tx), prepared.vol.syncMode, volumeFormat(prepared.vol), undefined, prepared.vol.forkedFromVolumeId != null),
+    mount: volMountPayload(row, prepared.commit, await hostVolV(s.hostId, tx), volumeFormat(prepared.vol)),
   }, tx);
   await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
   return cmd;
@@ -689,6 +688,25 @@ async function reattachBlock(volumeId: string, slots: Slot[]): Promise<string[]>
     }
   }
   return failed;
+}
+
+// What can still move a volume's head or hold a device, as one SQL row.
+/** Rows whose mount still holds a device, or may: every live state but parked and failed. */
+const LIVE_SQL = sql.raw(`m.unmounted_at IS NULL AND m.state NOT IN ('parked', 'failed')`);
+/** An ended mount its host may still commit through (gc.ts keeps it for the same window). */
+const ENDED_UNSAVED_SQL = sql.raw(`m.unmounted_at IS NOT NULL AND m.unmounted_at > now() - interval '14 days'
+  AND (m.dirty_bytes > 0 OR (m.last_commit_at IS NOT NULL AND m.last_commit_at > m.unmounted_at))`);
+/** A merge job that can still land (gc.ts UNRESOLVED_JOB). */
+const UNRESOLVED_SQL = sql.raw(`(j.state IN ('pending', 'running') OR (j.state = 'failed' AND j.superseded_at IS NULL))`);
+
+/** Per-volume facts the decision reads, as one SQL row: the counts behind each blocker. */
+export function factsSql(volumeId: ReturnType<typeof sql>) {
+  return sql`
+    (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${LIVE_SQL}) AS live_mounts,
+    (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${LIVE_SQL} AND NOT m.read_only AND m.pinned_commit_id IS NULL) AS live_writers,
+    (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${ENDED_UNSAVED_SQL}) AS ended_unsaved,
+    (SELECT count(*)::int FROM volume_merge_jobs j WHERE j.volume_id = ${volumeId} AND ${UNRESOLVED_SQL}) AS unmerged,
+    (SELECT count(*)::int FROM volume_commit_intents i WHERE i.volume_id = ${volumeId} AND i.state = 'active') AS intents`;
 }
 
 /** Wait until nothing can still move the drive's head: no merge to land, no commit in flight. */
@@ -772,11 +790,10 @@ async function oldGuests(volumeId: string): Promise<{ moves: boolean; old: strin
  * history is kept on the default policy (vol/sharedfsHistory.ts), so a move
  * would drop the setting while every read still answered it.
  */
-export function driveBlocker(v: Pick<VolumeRecord, 'syncMode' | 'mountPath' | 'driver' | 'deletedAt' | 'retention'>): string | null {
+export function driveBlocker(v: Pick<VolumeRecord, 'mountPath' | 'driver' | 'deletedAt' | 'retention'>): string | null {
   if (v.deletedAt) return 'deleted';
   if (v.driver !== 'vold') return 'not_a_vold_volume';
   if (v.mountPath === '/') return 'root_disk';
-  if (v.syncMode !== 'drive') return 'not_drive_mode';
   if (v.retention != null) return 'own_retention';
   return null;
 }
@@ -1186,7 +1203,7 @@ export async function listDriveCandidates(opts: { orgs?: string[]; only?: string
            (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state = 'mounted') AS live,
            CASE WHEN v.retention IS NOT NULL THEN 'own_retention' END AS blocked
       FROM volumes v
-     WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.sync_mode = 'drive' AND v.mount_path IS DISTINCT FROM '/'
+     WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.mount_path IS DISTINCT FROM '/'
        -- a volume cache entry stays the block volume it was saved as (volcache/service.ts)
        AND v.kind IS DISTINCT FROM 'cache'
        -- a volume with its own retention stays block (driveBlocker own_retention); named, it is listed as blocked

@@ -685,8 +685,8 @@ class _VolumeBase:
 
     @property
     def sync_mode(self) -> str:
-        """``"drive"``: syncs on its own, keeps both versions on a conflict (every new volume).
-        ``"git"``: a volume made before that changes only on commit and pull, until it is converted."""
+        """Deprecated, data only: ``"drive"`` on every new volume. ``"git"`` on rows written before;
+        it no longer changes how a volume syncs."""
         return self._data.get("sync_mode") or "git"
 
     @property

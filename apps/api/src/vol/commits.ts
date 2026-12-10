@@ -1370,10 +1370,11 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     if (!jobs.length) return null;
     if (!head) throw new Error(`volume ${volumeId} head ${vol.headCommitId} has no commit row`);
     const sideIds = jobs.map((j: any) => j.sideCommitId);
-    // The side commits, their bases and (drive mode) the head each writing
-    // mount last synced to, in one round trip: the later sets are reached
-    // through the earlier ones in SQL rather than in a second query.
-    const drive = vol.syncMode === 'drive';
+    // The side commits, their bases and (every volume but a root disk, which
+    // syncs as no drive) the head each writing mount last synced to, in one
+    // round trip: the later sets are reached through the earlier ones in SQL
+    // rather than in a second query.
+    const drive = vol.mountPath !== '/';
     const sideMounts = tx.select({ id: volumeCommits.mountId }).from(volumeCommits).where(inArray(volumeCommits.id, sideIds));
     const [sides, bases, mounts] = await Promise.all([
       tx.select().from(volumeCommits).where(inArray(volumeCommits.id, sideIds)),
@@ -1448,9 +1449,9 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // second and later commits): its image is the derived subtree, not the
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
-      const removed = vol.syncMode === 'drive' && !j.subPath ? removedCopiesOf(side.stats) : [];
+      const removed = drive && !j.subPath ? removedCopiesOf(side.stats) : [];
       const ownCommits = mine?.ids ?? [];
-      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
+      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: drive,
         ...(given && given.id !== base.id ? { given: refOf(given) } : {}), ...(removed.length ? { removed } : {}),
         ...(ownCommits.length ? { ownCommits } : {}), ...(mine?.resubmitOf ? { resubmitOf: mine.resubmitOf } : {}) });
     }
@@ -1491,7 +1492,7 @@ export function mergeInputsLive(j: SQL): SQL {
       LEFT JOIN volume_mounts m ON m.id = s.mount_id
       LEFT JOIN volume_commits g ON g.id = m.mounted_commit_id
      WHERE s.id = ${j}.side_commit_id AND s.purged_at IS NULL
-       AND (v.sync_mode IS DISTINCT FROM 'drive' OR s.mount_id IS NULL OR left(s.mount_id, 4) = 'vnr_'
+       AND (v.mount_path = '/' OR s.mount_id IS NULL OR left(s.mount_id, 4) = 'vnr_'
             OR (m.id IS NOT NULL AND (m.mounted_commit_id IS NULL OR (g.id IS NOT NULL AND g.purged_at IS NULL)))))`;
 }
 
@@ -1820,7 +1821,7 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     // take as written (a conflict copy, an overwrite, a skip) left head
     // different from what its own mount holds.
     const results = new Map(body.jobs.map((j) => [j.jobId, j]));
-    const changed = vol.syncMode === 'drive'
+    const changed = vol.mountPath !== '/'
       ? (await tx.select({ id: volumeMergeJobs.id, subPath: volumeMergeJobs.subPath, mountId: volumeCommits.mountId }).from(volumeMergeJobs)
         .leftJoin(volumeCommits, eq(volumeCommits.id, volumeMergeJobs.sideCommitId))
         .where(eq(volumeMergeJobs.commandId, body.commandId))).map((j: { id: string; subPath: string; mountId: string | null }) => {

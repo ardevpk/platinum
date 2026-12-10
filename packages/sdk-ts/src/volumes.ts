@@ -65,7 +65,7 @@ export interface VolumeData {
   file_count: number;
   region: string | null;
   forked_from: { volume_id: string; commit_id: string } | null;
-  /** `drive`: syncs on its own and keeps both versions on a conflict (every new volume). `git`: a volume made before that changes only on commit and pull, until it is converted. */
+  /** Deprecated, data only: `drive` on every new volume. `git` on rows written before; it no longer changes how a volume syncs. */
   sync_mode: SyncMode;
   /**
    * What an acknowledged fsync survives: 'async' (a host loss loses at most

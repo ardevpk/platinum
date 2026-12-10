@@ -178,7 +178,7 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
     // failed on 'base index not found'.
     ex.execute(sql`
       SELECT j.side_commit_id AS c, s.base_id AS b, s.stats->>'resubmit_of' AS o,
-             CASE WHEN v.sync_mode = 'drive' THEN m.mounted_commit_id END AS g
+             CASE WHEN v.mount_path IS DISTINCT FROM '/' THEN m.mounted_commit_id END AS g
         FROM volume_merge_jobs j
         JOIN volumes v ON v.id = j.volume_id
         LEFT JOIN LATERAL (SELECT s.base_id, s.stats, s.mount_id FROM volume_commits s

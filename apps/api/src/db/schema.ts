@@ -1647,11 +1647,9 @@ export const volumes = pgTable('volumes', {
   // (status.ts). NULL: made before the column, or by another path.
   createMs: integer('create_ms'),
   volFormat: integer('vol_format'),
-  // How mounts stay in step: 'drive' syncs both ways on its own and keeps
-  // both versions of a file two writers changed; every new block volume is
-  // drive (vol/service.ts SYNC_MODE). 'git' (explicit commit and pull,
-  // per-file last-writer-wins) marks volumes made before, until the converter
-  // moves them (vol/convertSyncMode.ts), and root disks (rootVolume.ts).
+  // Data only: no code branches on it (vol/service.ts SYNC_MODE). 'drive' on
+  // every volume but root disks, written 'git' (rootVolume.ts), and volume
+  // cache entries saved before; to be dropped by a later expand-only step.
   // Mount mechanism, fixed at create (0191): 'block' = the ext4 volume
   // (vold, every volume before shared volumes); 'sharedfs' = the shared
   // file system (hosts/sharedfs), served to guests over the node-share path.

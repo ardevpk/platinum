@@ -72,7 +72,6 @@ dbTest('a PATCH whose rename is refused changes nothing; sync_mode is not a sett
   expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'git' });
   const ok = await updateVolume(vol, { name: `${vol.name}-2`, durability: 'fsync' });
   expect(ok).toMatchObject({ renamed: true, durabilityChanged: true });
-  // Only the converter (vol/convertSyncMode.ts) moves a git volume.
   expect(await row()).toMatchObject({ name: `${vol.name}-2`, durability: 'fsync', sync_mode: 'git' });
 });
 

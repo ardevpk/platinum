@@ -119,8 +119,7 @@ const text = (t: string): TextContent => ({ type: 'text', text: t });
 const VOLUME_SYNC_NOTE =
   "A mount of a type block volume syncs on its own, "
   + "committing every few seconds and taking in other sandboxes' commits within seconds, even under a running program; "
-  + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name). '
-  + 'A volume made before with sync_mode "git" changes only when you pull (sandbox_volume_pull) until it is converted.';
+  + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name).';
 
 /** No volume is mounted at the path a sandbox_volume_* call named. */
 class MountMissing extends Error {
