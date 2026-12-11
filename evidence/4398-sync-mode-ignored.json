@@ -50,9 +50,10 @@
     {
       "id": "verify/giga/checks_volume_sync_mode.py::volume.sync_mode_ignored",
       "kind": "giga",
-      "command": "python3 ast.parse of the file, which registers volume.sync_mode_ignored. NOT RUN live: python3 giga.py run --only volume.sync_mode_ignored needs a live API and has not been run on this head",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target convrig4429 --match volume.sync_mode_ignored --parallel 1, CP built from 1b54c6e09 on dev rig em-trusting-jang: CP on :3790 (own Postgres 16, migrated with db:migrate and the hand-written migrations) and a real host agent: run 20261211T090840-8c4b55, PASS",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "same command with the CP built from origin/main ab9119a7b (run 20261211T090845-f0a2d0): FAIL, POST sync_mode='git' made type 'block' sync_mode 'git', wanted block/drive"
     }
   ],
   "eval": [
@@ -62,13 +63,16 @@
       "result": "pass",
       "detail": "Local run on a developer machine of the touched and neighbouring suites on this commit: 244 API test files one per process, 0 failures from this change; the failures seen (sweep*, scrub.int, platformSweep.int, sharedfsHistory.int) stop at the local disk floor or also fail on an origin/main copy here",
       "source": "apps/api on this commit, scratch Postgres 16 with bun run db:migrate, each file in its own bun process"
+    },
+    {
+      "kind": "giga",
+      "commit": "1b54c6e09fc1d6655e300211f19cc637a711e410",
+      "result": "pass",
+      "detail": "volume.sync_mode_ignored passed live against a CP built from this head: 1 pass, 0 fail; it also passed against a CP built from #4429's 1958e01b8 (run 20261211T090628-059424).",
+      "source": "giga run 20261211T090840-8c4b55 on dev rig em-trusting-jang: CP on :3790 (own Postgres 16, migrated with db:migrate and the hand-written migrations) and a real host agent"
     }
   ],
   "not_measured": [
-    {
-      "what": "live run of volume.sync_mode_ignored on the lane or Dev",
-      "why": "No live API with this head was available to this run; it runs at the pre-prod gate once merged"
-    },
     {
       "what": "pre-prod gate on this head",
       "why": "The change is control-plane request handling and one column default; the gate runs on staging's head after merge"
