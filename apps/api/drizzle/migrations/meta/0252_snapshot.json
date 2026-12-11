@@ -1,5 +1,5 @@
 {
-  "id": "9fc91177-2431-4bf8-a508-4ad131c74886",
+  "id": "eed68cec-39c7-4c7c-8dad-6205f7bf5dc4",
   "prevId": "70271aa5-fc3d-4adf-8b29-7712493580ba",
   "version": "7",
   "dialect": "postgresql",
@@ -5957,6 +5957,12 @@
         },
         "sealed_at": {
           "name": "sealed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "unlocked_at": {
+          "name": "unlocked_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -29963,7 +29969,7 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true,
-          "default": "'drive'"
+          "default": "'git'"
         },
         "durability": {
           "name": "durability",

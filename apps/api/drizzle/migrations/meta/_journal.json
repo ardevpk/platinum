@@ -1699,8 +1699,22 @@
     {
       "idx": 252,
       "version": "7",
-      "when": 1796870378149,
-      "tag": "0252_vol_sync_mode_default_drive",
+      "when": 1796855852351,
+      "tag": "0252_browser_unlocked",
+      "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "7",
+      "when": 1796937677811,
+      "tag": "0253_host_recent_reservations",
+      "breakpoints": true
+    },
+    {
+      "idx": 254,
+      "version": "7",
+      "when": 1796976930456,
+      "tag": "0254_vol_sync_mode_default_drive",
       "breakpoints": true
     }
   ]

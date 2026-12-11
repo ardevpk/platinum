@@ -702,6 +702,25 @@ export const hosts = pgTable('hosts', {
 //   aws      → {accessKeyId, secretAccessKey, region}
 //   scaleway → {accessKey, secretKey, projectId, orgId}
 //   hetzner  → {apiToken}            -- robot API uses Basic Auth: stored as token
+
+// Capacity a placement reserved on a host in the last few seconds (scheduler.ts
+// RESERVATION_GRACE_S): one row per reservation, written by the reservation
+// itself. The capacity recomputes add these to the live sum, so a reservation
+// whose create has not committed its sandbox yet is not dropped as a leak. No
+// foreign key: a reference to hosts would take a lock on the host row.
+export const hostRecentReservations = pgTable('host_recent_reservations', {
+  // A primary key for the regional publication's replica identity (db/ownership.ts).
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  hostId: text('host_id').notNull(),
+  cpu: integer('cpu').notNull(),
+  ramMb: integer('ram_mb').notNull(),
+  diskGb: integer('disk_gb').notNull(),
+  gpus: integer('gpus').notNull().default(0),
+  at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, (t) => ({
+  hostAtIdx: index('host_recent_reservations_host_at_idx').on(t.hostId, t.at),
+}));
+
 export const cloudProviders = pgTable('cloud_providers', {
   id:          text('id').primaryKey(),
   kind:        text('kind').notNull(),
@@ -1667,12 +1686,13 @@ export const volumes = pgTable('volumes', {
   // (vol/policy.ts historyPolicy), every volume before 0241.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The volume's S3 bucket configuration (vol/s3Config.ts parseS3Config): CORS
-  // rules, lifecycle rules, and upload limits, set by PUT /v1/volumes/:v/s3-config
+  // rules, lifecycle rules, upload limits and public_read, set by PUT /v1/volumes/:v/s3-config
   // or the S3 ?cors / ?lifecycle calls. NULL: none (every volume before 0250).
   s3Config: jsonb('s3_config').$type<{
     cors?: Array<{ id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number }>;
     lifecycle?: Array<{ id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number }>;
     upload?: { max_object_bytes?: number; content_types?: string[] };
+    public_read?: true;
   }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from

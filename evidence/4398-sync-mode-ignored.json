@@ -74,9 +74,9 @@
       "why": "The change is control-plane request handling and one column default; the gate runs on staging's head after merge"
     }
   ],
-  "rollback": "Revert the PR. Migration 0252 only changes the column default; the old code writes sync_mode explicitly on every insert, so the default need not be reverted.",
+  "rollback": "Revert the PR. Migration 0254 only changes the column default; the old code writes sync_mode explicitly on every insert, so the default need not be reverted.",
   "links": [
     "apps/api/src/vol/blockDriveOnly.int.test.ts",
-    "apps/api/drizzle/migrations/0252_vol_sync_mode_default_drive.sql"
+    "apps/api/drizzle/migrations/0254_vol_sync_mode_default_drive.sql"
   ]
 }
