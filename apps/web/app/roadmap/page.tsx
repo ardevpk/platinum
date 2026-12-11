@@ -42,13 +42,14 @@ export default function RoadmapPage() {
       <div className="pt-site-wrap">
         <h1 className="pt-hero-h1 pt-metal pt-rm-h1">One cloud for every AI workload.</h1>
         <p className="pt-rm-lead">
-          Platinum aims to be the entire infrastructure cloud for AI: sandboxes, storage, CI/CD, apps, workers, browsers
-          and inference. Run it on infrastructure you own, or use ours; either way, one control plane orchestrates all
+          Platinum aims to be the entire infrastructure cloud for AI: sandboxes, storage, CI/CD, apps, workers, browsers,
+          an AI Gateway and GPU compute. Run it on infrastructure you own, or use ours; either way, one control plane orchestrates all
           of it.
         </p>
         <p className="pt-rm-lead pt-rm-lead-2">
-          Inference shows the direction. Today it routes requests to on-demand API providers. Next, you add your own GPUs,
-          deploy models on them, and split each model’s traffic between your compute and the providers.
+          The AI Gateway shows the direction. Today it routes requests to on-demand API providers. Next come GPU compute
+          and inference: you add your own GPUs, deploy models on them, and split each model’s traffic between your compute
+          and the providers.
         </p>
         <div className="pt-rm-stages">
           {ROADMAP_STAGES.map(({ stage, line, items }) => (

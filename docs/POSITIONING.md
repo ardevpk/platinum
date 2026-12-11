@@ -1,8 +1,8 @@
 # Where Platinum sits
 
-Platinum is the self-hostable infrastructure cloud for AI workloads: sandboxes, volumes, CI/CD runners, apps, workers, browsers and inference on one platform. It runs on infrastructure you own, and one control plane orchestrates every host you enroll. The same platform runs hosted at platinum.dev.
+Platinum is the self-hostable infrastructure cloud for AI workloads: sandboxes, volumes, CI/CD runners, apps, workers, browsers and an AI Gateway on one platform. It runs on infrastructure you own, and one control plane orchestrates every host you enroll. The same platform runs hosted at platinum.dev.
 
-The goal is one stop for every AI workload. Sandboxes are where it started and where it is strongest today; the rest are in early access behind config switches, and GPU compute with your own inference is planned. The public roadmap is `apps/web/lib/roadmap.ts` (served at `/roadmap`), and the README's Roadmap section says the same in prose.
+The goal is one stop for every AI workload. Sandboxes are where it started and where it is strongest today; the rest are in early access behind config switches, and GPU compute and inference on your own GPUs are planned. The public roadmap is `apps/web/lib/roadmap.ts` (served at `/roadmap`), and the README's Roadmap section says the same in prose.
 
 ## Products and status
 
@@ -13,10 +13,10 @@ The goal is one stop for every AI workload. Sandboxes are where it started and w
 | Apps | Early access | `flags.apps_enabled` (default off) |
 | Workers | Early access | `flags.cell_runtime_enabled` (default off) |
 | Browsers | Early access | `flags.browsers_enabled` (default off) |
-| Inference | Early access: routing only | `flags.inference_enabled` (default on) |
-| GPU compute, deploy your own inference, hybrid inference | Planned | — |
+| AI Gateway | Early access: routing only | `flags.inference_enabled` (default on) |
+| GPU compute, inference on your own GPUs, hybrid inference | Planned | — |
 
-**Inference, precisely.** Today `/v1/inference` is a router: one OpenAI-compatible endpoint in front of on-demand API providers, with failover between them (`apps/api/src/inferenceModels.ts`). It does not run models. Planned: GPU hosts as a primitive the scheduler places work on, models deployed on your own GPUs, and a per-model percentage split of traffic between your GPU compute and the API providers. Never describe the planned parts as shipped.
+**AI Gateway, precisely.** The product is called the AI Gateway; its API stays at `/v1/inference`. Today it is a router: one OpenAI-compatible endpoint in front of on-demand API providers, with failover between them (`apps/api/src/inferenceModels.ts`). It does not run models. Planned: GPU hosts as a primitive the scheduler places work on, models deployed on your own GPUs, and a per-model percentage split of traffic between your GPU compute and the API providers. Never describe the planned parts as shipped.
 
 ## The sandbox landscape
 

@@ -74,10 +74,10 @@ export const ROADMAP_STAGES: readonly { stage: RoadmapStage; line: string; items
         link: { href: '/docs/browsers', label: 'Browsers docs' },
       },
       {
-        title: 'Inference routing',
+        title: 'AI Gateway',
         body: 'One OpenAI-compatible endpoint in front of on-demand API providers, with failover between them and one price per model. Today it routes; it does not run models itself.',
         flag: 'flags.inference_enabled',
-        link: { href: '/docs/inference', label: 'Inference docs' },
+        link: { href: '/docs/inference', label: 'AI Gateway docs' },
       },
     ],
   },
@@ -90,8 +90,8 @@ export const ROADMAP_STAGES: readonly { stage: RoadmapStage; line: string; items
         body: 'Enroll GPU machines the way you enroll KVM hosts. The control plane schedules GPU workloads on them next to everything else.',
       },
       {
-        title: 'Deploy your own inference',
-        body: 'Serve open models on your own GPUs from the same control plane, behind the same OpenAI-compatible endpoint.',
+        title: 'Inference',
+        body: 'Serve open models on your own GPUs from the same control plane, behind the AI Gateway’s OpenAI-compatible endpoint.',
       },
       {
         title: 'Hybrid inference',
