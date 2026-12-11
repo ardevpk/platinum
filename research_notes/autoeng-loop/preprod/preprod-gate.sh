@@ -137,9 +137,13 @@ if [ -z "${GIGA_DIR:-}" ]; then
   # ~35 MB; a tree staged before this (apps/web present, apps/api absent) is staged again.
   API=""
   git -C "$REPO" cat-file -e "$GIGA_TREE:apps/api/src" 2>/dev/null && API=" apps/api/src"
-  GIGA_PATHS="$GIGA_PATHS$WEB$API"
+  # Sources a light check runs (pr-dynamic.py CHECK_SOURCES: checks_ptxp_housekeeping.py runs ptxp's pace.sh,
+  # rebuildable.sh and cleanup.sh). 2026-12-11: without them the gate on 24b6b1ce7 failed ptxp.housekeeping.*.
+  PTXP=""
+  git -C "$REPO" cat-file -e "$GIGA_TREE:ptxp/crates/ptxp/src" 2>/dev/null && PTXP=" ptxp/crates/ptxp/src"
+  GIGA_PATHS="$GIGA_PATHS$WEB$API$PTXP"
   git -C "$REPO" archive --format=tar "$GIGA_TREE" $GIGA_PATHS | bench "set -e; T=$GIGA_ROOT; G=$GIGA_DIR
-    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
+    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; } || { [ -n '$PTXP' ] && [ ! -d \$T/ptxp/crates/ptxp/src ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
       rm -rf \$T && mkdir -p \$T/verify && mv \$T.stage/verify/giga \$G && mv \$T.stage/verify/compat \$G/compat
       [ ! -d \$T.stage/packages ] || mv \$T.stage/packages \$T/packages
       for d in apps docs skills ptxp reports; do [ ! -e \$T.stage/\$d ] || mv \$T.stage/\$d \$T/\$d; done

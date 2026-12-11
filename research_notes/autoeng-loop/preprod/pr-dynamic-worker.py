@@ -687,7 +687,7 @@ def stage(sha, base):
     # A web check (web.cm_qr_link, #3246) builds and serves the commit's own web app on the lane, which has no
     # public web: it needs apps/web and what `bun run build` reads from the repo root (prd.WEB_INPUTS, ~7 MB).
     # 2026-11-13: only pr-dynamic.py's stage_giga staged them, so every lane run of #3246 skipped the check.
-    paths += [w for w in prd.WEB_INPUTS if git("cat-file", "-e", f"{sha}:{w}").returncode == 0]
+    paths += [w for w in prd.WEB_INPUTS + prd.CHECK_SOURCES if git("cat-file", "-e", f"{sha}:{w}").returncode == 0]
     prefetch_blobs(sha, paths)
     st = f"{root}.stage"
     shutil.rmtree(st, ignore_errors=True)
@@ -702,7 +702,7 @@ def stage(sha, base):
         shutil.move(f"{st}/verify/compat", f"{root}/verify/giga/compat")
     if os.path.isdir(f"{st}/packages"):
         shutil.move(f"{st}/packages", f"{root}/packages")
-    for d in sorted({w.split("/")[0] for w in prd.WEB_INPUTS}):
+    for d in sorted({w.split("/")[0] for w in prd.WEB_INPUTS + prd.CHECK_SOURCES}):
         if os.path.exists(f"{st}/{d}"):
             shutil.move(f"{st}/{d}", f"{root}/{d}")
     shutil.rmtree(st, ignore_errors=True)
