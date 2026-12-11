@@ -1,5 +1,5 @@
 {
-  "id": "ad487c4f-24a4-4ac1-aa9b-c49ea903d772",
+  "id": "eed68cec-39c7-4c7c-8dad-6205f7bf5dc4",
   "prevId": "70271aa5-fc3d-4adf-8b29-7712493580ba",
   "version": "7",
   "dialect": "postgresql",
@@ -5957,6 +5957,12 @@
         },
         "sealed_at": {
           "name": "sealed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "unlocked_at": {
+          "name": "unlocked_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -26851,119 +26857,6 @@
           "value": "\"volume_commits\".\"kind\" in ('init','fast','side','merge','api','restore','fork','import','orphan')"
         }
       },
-      "isRLSEnabled": false
-    },
-    "public.volume_convert_runs": {
-      "name": "volume_convert_runs",
-      "schema": "",
-      "columns": {
-        "volume_id": {
-          "name": "volume_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "target": {
-          "name": "target",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "result": {
-          "name": "result",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "step": {
-          "name": "step",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "detail": {
-          "name": "detail",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "live_mounts": {
-          "name": "live_mounts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "pause_ms": {
-          "name": "pause_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_by": {
-          "name": "created_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "started_at": {
-          "name": "started_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "heartbeat_at": {
-          "name": "heartbeat_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "finished_at": {
-          "name": "finished_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "volume_convert_runs_volume_id_volumes_id_fk": {
-          "name": "volume_convert_runs_volume_id_volumes_id_fk",
-          "tableFrom": "volume_convert_runs",
-          "tableTo": "volumes",
-          "columnsFrom": [
-            "volume_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.volume_directory": {

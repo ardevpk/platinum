@@ -1,6 +1,7 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { configuredPublicAppOrigin, discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
+import { trackCreatesFromTheStart } from './createCommit';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -26,6 +27,7 @@ import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
+import { scopedVolumeIds, volumeOutOfScope } from './volumeScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installHostDbWake, startDbWake, stopDbWake } from './dbWake';
@@ -2006,6 +2008,10 @@ app.get(`${RECORDING_FILE_PATH}/:file`, async (c: any) => {
   return recordingResponse(m[1], token, c.req.header('range'), c.req.query('download') === '1');
 });
 
+// POST /v1/sandboxes and POST /v1/browsers track their point of no return from here, before
+// authentication: a database failure in auth or an admission gate, before the create made
+// anything, answers 503 retryable (createCommit.ts).
+app.use('/v1/*', trackCreatesFromTheStart);
 app.use('/v1/*', authMiddleware);
 
 // Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))
@@ -2251,6 +2257,14 @@ app.use('/v1/*', async (c: any, next: any) => {
           code: 'sandbox_out_of_scope',
         }, 403);
       }
+    }
+    // Object-level confinement for `volume:<id>` keys (volumeScope.ts): the
+    // same split, and the only check between such a key and another volume.
+    // S3 calls reach it too: they are /v1/volumes requests sent as the key.
+    const volIds = resource === 'volumes' ? scopedVolumeIds(auth.scopes) : [];
+    if (volIds.length) {
+      const why = await volumeOutOfScope(c.req.raw, auth.orgId, method, path, volIds);
+      if (why) return c.json({ error: why, code: 'volume_out_of_scope' }, 403);
     }
     return next();
   }
