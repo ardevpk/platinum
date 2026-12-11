@@ -45,6 +45,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -60,6 +61,11 @@ type Config struct {
 	// RequireCred (metad -allow "cred"): the bearer alone is refused.
 	Keys        *access.Keyring
 	RequireCred bool
+	// TLS: set when metad runs TLS (sfstls), pins of metad's own
+	// certificate: every session, writer and HTTP call to Metad / MetadHTTP
+	// is TLS, so a metad that requires it serves this API too. nil =
+	// plaintext.
+	TLS *sfstls.Pins
 }
 
 // CPHost is the host id of the control plane's file API credentials.
@@ -111,11 +117,14 @@ func New(cfg Config) (*API, error) {
 	if cfg.Idle <= 0 {
 		cfg.Idle = 2 * time.Minute
 	}
-	base := cfg.MetadHTTP
-	if !strings.HasPrefix(base, "http") {
-		base = "http://" + base
+	base := sfstls.HTTPBase(cfg.MetadHTTP, cfg.TLS != nil)
+	hc := &http.Client{Timeout: 120 * time.Second}
+	if cfg.TLS != nil {
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		hc.Transport = &http.Transport{DialContext: d.DialContext, DialTLSContext: cfg.TLS.DialTLS(d.DialContext, 0),
+			MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second}
 	}
-	a := &API{cfg: cfg, httpBase: strings.TrimRight(base, "/"), hc: &http.Client{Timeout: 120 * time.Second}, quit: make(chan struct{})}
+	a := &API{cfg: cfg, httpBase: strings.TrimRight(base, "/"), hc: hc, quit: make(chan struct{})}
 	go func() {
 		t := time.NewTicker(cfg.Idle / 4)
 		defer t.Stop()

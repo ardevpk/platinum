@@ -8,7 +8,11 @@
 //   PT_SHAREDFS_FILES_URL    http://<metad host>:7602 (private network), or a
 //                            comma list of every metad that serves -files
 //                            (http://a:7602,http://b:7602): a call goes to
-//                            the first address that answers (failover below)
+//                            the first address that answers (failover below).
+//                            An https:// address is TLS verified against
+//                            PT_SHAREDFS_TLS_PINS (sharedfsTls.ts), never sent
+//                            unverified or in clear; with those pins set an
+//                            http:// address is upgraded to https://
 //   PT_SHAREDFS_FILES_TOKEN  the secret metad was started with (its
 //                            SFS_FILES_TOKEN): sent as the bearer, and the
 //                            key of the per-volume credential each call
@@ -21,6 +25,7 @@ import { createConnection } from 'node:net';
 import { VolConflict } from './volConflict';
 import { activeSharedfsSecret, mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
 import { recordSfsCall } from './volApiStats';
+import { sfsUpgradeUrl, sharedfsTlsFor } from './sharedfsTls';
 
 /** One file, folder or link of a shared volume. `mtime` is unix ms. */
 export type SfsEntry = {
@@ -74,7 +79,8 @@ function conf(): Conf | null {
   const url = override ? override.url : process.env.PT_SHAREDFS_FILES_URL?.trim();
   // a comma list (key rotation) sends only its active entry: metad compares the bearer with each entry
   const token = activeSharedfsSecret(override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN);
-  const urls = (url ?? '').split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
+  // with pins configured, every address is reached over TLS (an http:// one is upgraded)
+  const urls = (url ?? '').split(',').map((u) => sfsUpgradeUrl(u.trim().replace(/\/+$/, ''))).filter(Boolean);
   return urls.length > 0 && token ? { urls, token } : null;
 }
 
@@ -196,7 +202,7 @@ export async function sharedfsFilesReachable(ms = 10_000): Promise<boolean> {
   const c = conf();
   if (!c) return false;
   try {
-    const res = await withFailover(c, true, () => true, (base) => fetch(`${base}/healthz`, { signal: AbortSignal.timeout(ms) }));
+    const res = await withFailover(c, true, () => true, (base) => fetch(`${base}/healthz`, { signal: AbortSignal.timeout(ms), ...sharedfsTlsFor(base) }));
     await res.body?.cancel().catch(() => {});
     return res.ok;
   } catch {
@@ -256,6 +262,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   let res: Response;
   try {
     res = await withFailover(c, method === 'GET', () => !stream?.started(), (base) => {
+      const tlsOpt = sharedfsTlsFor(base); // throws for an https:// address without pins, before anything starts
       const ctl = new AbortController();
       const attempt = progressDeadline(ctl, init.timeoutMs ?? 60_000);
       cur.d = attempt;
@@ -267,6 +274,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
         method, body,
         headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
         signal: ctl.signal,
+        ...tlsOpt,
         // A streamed upload rides a connection of its own. Reusing a pooled one is how an upload
         // lost its failover: a socket left from an earlier call to an address that has since gone
         // away takes the body, then resets, which reads as a write that address may have received
@@ -364,7 +372,7 @@ async function usageFetch(path: string, init: RequestInit, timeoutMs: number, ex
   let res: Response;
   try {
     // Both usage calls are idempotent (a read; quotas set to given values), so any failure moves on.
-    res = await withFailover(c, true, () => true, (base) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json', ...extra }, signal: AbortSignal.timeout(timeoutMs) }));
+    res = await withFailover(c, true, () => true, (base) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json', ...extra }, signal: AbortSignal.timeout(timeoutMs), ...sharedfsTlsFor(base) }));
   } catch {
     recordSfsCall('unreachable');
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
