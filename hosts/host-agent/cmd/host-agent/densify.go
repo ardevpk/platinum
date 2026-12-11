@@ -26,7 +26,8 @@ package main
 //     capture, capped at densifyMaxExtra, and skipped when the data root would
 //     fall under densifyMinFreeFrac free.
 //   - One sequential write of the apparent size, at idle I/O priority under the
-//     background heavy-op gate, one densify at a time per host.
+//     background heavy-op gate, one densify at a time per host, with O_DIRECT so
+//     it never fills the page cache (densifyCopy).
 //
 // The swap is the only step that touches the live path, and it takes the same
 // per-template lock a capture holds (snapTemplateLock "tplsnap:<name>"). It
@@ -52,12 +53,16 @@ import (
 
 const (
 	densifyTmpName = ".rootfs-template.densify.tmp"
+	// A private reflink of the rootfs the dense copy reads (densifySnapshot).
+	densifySrcName = ".rootfs-template.densify.src"
 	// The largest rootfs densified: a 25 GiB capture exists in the fleet
 	// (reaper.go), and writing that much on every host for one template is
 	// not a trade this makes blindly.
 	densifyMaxApparent = 16 << 30
-	// The most new disk one densify may take: the holes it fills.
-	densifyMaxExtra = 8 << 30
+	// The most new disk one densify may take: the holes it fills. A browser
+	// template's disk is 10 GiB with about 2.2 GiB written, 7.8 GiB of holes, so
+	// 8 GiB skipped any browser capture with less than 2 GiB written.
+	densifyMaxExtra = 12 << 30
 	// The data root keeps at least this fraction free after the dense copy.
 	densifyMinFreeFrac = 0.20
 )
@@ -68,8 +73,21 @@ var (
 	densifyMu sync.Mutex
 	// The copy, a seam for tests: a dense, non-reflinked byte copy at idle
 	// I/O priority (lowPrioBuildCommand: nice 10, ionice -c 3, pt-builds.slice).
+	// O_DIRECT both ways: ionice -c 3 does not reach page-cache writeback, so a
+	// buffered copy of a 10 GiB image would push GiBs of dirty pages at normal
+	// priority and evict the warmed memory images (warmSnapshotPageCache) the
+	// next forks fault from. GNU dd reads holes as zeros (the copy is dense) and
+	// drops O_DIRECT for a final block shorter than bs.
 	densifyCopy = func(src, dst string) ([]byte, error) {
-		return lowPrioBuildCommand("cp", "--sparse=never", "--reflink=never", "--", src, dst).CombinedOutput()
+		return lowPrioBuildCommand("dd", "if="+src, "of="+dst, "bs=16M", "iflag=direct", "oflag=direct", "conv=fsync", "status=none").CombinedOutput()
+	}
+	// densifySnapshot reflinks the rootfs to a private file for the copy to read,
+	// a seam for tests.
+	// Through runReflink, like every reflink on the host (reflinkGate), as a
+	// background one.
+	densifySnapshot = func(src, dst string) ([]byte, error) {
+		out, _, _, err := runReflink("densify-src "+filepath.Base(filepath.Dir(src)), true, "cp", "--reflink=always", "--", src, dst)
+		return out, err
 	}
 	// densifyStatfs reports the data root's free and total bytes, a seam for tests.
 	densifyStatfs = func(dir string) (free, total uint64, err error) {
@@ -128,9 +146,11 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("densify: statfs %s: %w", dir, err)
 	}
-	if float64(free)-float64(extra) < densifyMinFreeFrac*float64(total) {
+	// The whole copy counts against the floor, not just the holes: clones still
+	// share the old extents, so they are not freed by the swap.
+	if float64(free)-float64(apparent) < densifyMinFreeFrac*float64(total) {
 		log.Printf("[host-agent] densify %s skipped: %d MiB more would leave the data root under %.0f%% free (%d of %d MiB free)",
-			templateName, extra>>20, densifyMinFreeFrac*100, free>>20, total>>20)
+			templateName, apparent>>20, densifyMinFreeFrac*100, free>>20, total>>20)
 		return false, nil
 	}
 	// The original's times, read before the copy reads the file and may bump them.
@@ -140,10 +160,24 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 	tmp := filepath.Join(dir, densifyTmpName)
 	_ = os.Remove(tmp) // a copy a crash left behind
 	defer os.Remove(tmp)
+	snap := filepath.Join(dir, densifySrcName)
+	_ = os.Remove(snap)
+	defer os.Remove(snap)
 
 	start := time.Now()
 	if err := heavyOpBackground(func() error {
-		if out, err := densifyCopy(path, tmp); err != nil {
+		// The dense copy reads a private reflink, never the live rootfs: a fork's
+		// reflink of the rootfs takes its inode lock exclusively and would wait
+		// out every in-flight idle-priority read of it (kernel 6.8). One reflink
+		// here costs what one fork's clone does. Where the filesystem has no
+		// reflink, the copy reads the rootfs itself, as before.
+		from := path
+		if _, err := densifySnapshot(path, snap); err == nil {
+			from = snap
+		} else {
+			_ = os.Remove(snap)
+		}
+		if out, err := densifyCopy(from, tmp); err != nil {
 			return fmt.Errorf("densify: copy: %w: %s", err, out)
 		}
 		return nil
