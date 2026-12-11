@@ -34,8 +34,8 @@
     {
       "id": "verify/giga/checks_volume_git_to_drive.py::volume.git_converts_when_quiet",
       "kind": "giga",
-      "command": "python3 import of verify/giga/checks_volume_git_to_drive.py registers volume.git_converts_when_quiet in core.REGISTRY; verify/giga unittest modules test_benchmark_catalog, test_deep_volumes_serial, test_target_needs, test_giga_cli OK. The live run, python3 giga.py run --only volume.git_converts_when_quiet, needs a live API with a CP shell and was not run",
-      "result": "pass",
+      "command": "python3 import of verify/giga/checks_volume_git_to_drive.py registers volume.git_converts_when_quiet; verify/giga unittest modules test_benchmark_catalog, test_deep_volumes_serial, test_target_needs, test_giga_cli OK. NOT RUN live: python3 giga.py run --only volume.git_converts_when_quiet needs a live API with a CP shell and has not been run on this head",
+      "result": "not_run",
       "fails_without_change": false
     }
   ],
