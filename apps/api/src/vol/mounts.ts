@@ -3236,7 +3236,15 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
   if (state === 'running') await import('./driveSync').then((d) => d.scheduleSandboxSync(sandboxId));
   for (const r of changed) notifyVol(mountKey(r.id));
   // A mount waiting on this writer to leave (waitForDepartingWriters) looks again.
-  for (const v of new Set(changed.map((r) => r.volumeId))) notifyVol(headKey(v));
+  const left = [...new Set(changed.map((r) => r.volumeId))];
+  for (const v of left) notifyVol(headKey(v));
+  // A git volume this sandbox was the last to hold is quiet now: it moves to
+  // drive, so its next boot is the one mode (convertSyncMode.ts). Off the
+  // caller's path; the reaper's sweep retries whatever this misses.
+  if (left.length) {
+    void import('./convertSyncMode').then((c) => c.convertWhenQuiet(left))
+      .catch((e: any) => console.warn(`[vol] sync mode on ${sandboxId} ${state}: ${e?.message ?? e}`));
+  }
 }
 
 /** Sandbox states in which an archive has started or finished: its stop is long done, and no VM runs anywhere. */

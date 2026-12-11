@@ -302,3 +302,34 @@ dbTest('a git volume keeps git until converted; the converter waits for it to be
   expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'converted', from: 'drive', to: 'git' });
   await remove(name, id);
 }, 120_000);
+
+dbTest('a git volume moves to drive on its own once quiet: at its sandbox\'s stop, or at the sweep; a live mount keeps it git', async () => {
+  const { onSandboxState } = await import('./mounts');
+  const { convertQuietGitVolumes } = await import('./convertSyncMode');
+  const modeOf = async (id: string) => (await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode as string;
+  const a = await legacyGitVolume(), b = await legacyGitVolume(), c = await legacyGitVolume();
+  const ma = await mount(a.name), mb = await mount(b.name), mc1 = await mount(c.name), mc2 = await mount(c.name);
+  // Every one is mounted: the sweep moves none of them (only the org's other, unmounted, git volumes).
+  expect((await convertQuietGitVolumes({ orgs: [ORG] })).blocked).toBe(0);
+  for (const v of [a, b, c]) expect(await modeOf(v.id)).toBe('git');
+  // a's sandbox stops: its row parks and a is drive, without a sweep.
+  await onSandboxState(ma.sbx, 'stopped');
+  for (let i = 0; i < 100 && await modeOf(a.id) !== 'drive'; i++) await Bun.sleep(20);
+  expect(await modeOf(a.id)).toBe('drive');
+  // c's first sandbox stops while a second still mounts it: c stays git.
+  await onSandboxState(mc1.sbx, 'paused');
+  await Bun.sleep(300);
+  expect(await modeOf(c.id)).toBe('git');
+  expect(await modeOf(b.id)).toBe('git');
+  // b's mount goes quiet without a stop event (a row parked elsewhere): the sweep moves it; c is still held.
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE volume_id = ${b.id}`;
+  expect(await convertQuietGitVolumes({ orgs: [ORG] })).toEqual({ converted: 1, blocked: 0 });
+  expect(await modeOf(b.id)).toBe('drive');
+  expect(await modeOf(c.id)).toBe('git');
+  // c's last sandbox archives: drive.
+  await onSandboxState(mc2.sbx, 'archived');
+  for (let i = 0; i < 100 && await modeOf(c.id) !== 'drive'; i++) await Bun.sleep(20);
+  expect(await modeOf(c.id)).toBe('drive');
+  for (const v of [a, b, c]) await remove(v.name, v.id);
+  void mb;
+}, 120_000);

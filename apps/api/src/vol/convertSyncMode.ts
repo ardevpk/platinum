@@ -28,14 +28,19 @@
 // next boot. Nothing is lost either way: its commits merge like any other.
 //
 // Every new block volume is already drive (vol/service.ts SYNC_MODE), so
-// any org's git volumes may move.
+// any org's git volumes may move, and they move on their own: a sandbox's
+// stop, pause or archive tries the volumes whose mounts it just parked
+// (mounts.ts onSandboxState), and the reaper retries every quiet one every
+// ten minutes (gc.ts), for a volume whose last blocker clears later (a merge
+// lands, an ended mount's host reports its flush). The script is for reports
+// and hand-picked batches.
 //
 // Root disks and shared volumes are never converted (a root disk is its
 // volume's one writer; a shared volume has no sync mode). Rollback is the
 // same flip to 'git' under the same checks; the conflict copies a drive-mode
 // merge made while converted stay as ordinary files.
 
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { scheduleDriveSync } from './driveSync';
 
@@ -170,4 +175,60 @@ export async function convertSyncModeBatch(orgs: string[], opts: { to?: SyncMode
     if (opts.pauseMs) await Bun.sleep(opts.pauseMs);
   }
   return out;
+}
+
+/**
+ * Git block volumes that read quiet now (no blocker blockerOf would name), at
+ * most `limit`, by id. Each NOT EXISTS is a probe on the volume's own rows,
+ * so a blocked volume costs one index lookup and never fills the batch.
+ */
+async function quietGitVolumes(scope: SQL, limit: number): Promise<string[]> {
+  const rows = await db.execute(sql`
+    SELECT v.id FROM volumes v
+     WHERE v.sync_mode = 'git' AND v.deleted_at IS NULL AND v.driver = 'vold'
+       AND COALESCE(v.fs_type, 'block') = 'block' AND v.mount_path IS DISTINCT FROM '/'
+       AND v.kind IS DISTINCT FROM 'cache' AND ${scope}
+       AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND ((${LIVE_SQL}) OR (${ENDED_UNSAVED_SQL})))
+       AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.volume_id = v.id AND ${UNRESOLVED_SQL})
+       AND NOT EXISTS (SELECT 1 FROM volume_commit_intents i WHERE i.volume_id = v.id AND i.state = 'active')
+     ORDER BY v.id LIMIT ${limit}
+  `) as Array<{ id: string }>;
+  return rows.map((r) => r.id);
+}
+
+/** Flip each id to drive under convertVolumeSyncMode's own check; counts. */
+async function convertIds(ids: string[]): Promise<{ converted: number; blocked: number }> {
+  let converted = 0, blocked = 0;
+  for (const id of ids) {
+    const o = await convertVolumeSyncMode(id, 'drive');
+    if (o.outcome === 'converted') converted++;
+    else if (o.outcome === 'blocked') blocked++;
+  }
+  return { converted, blocked };
+}
+
+/**
+ * The volumes a sandbox's mounts just left (stop, pause, archive, delete):
+ * every one still git that is now quiet moves to drive. One that another
+ * sandbox still mounts is left for that sandbox's stop or the sweep.
+ */
+export async function convertWhenQuiet(volumeIds: string[]): Promise<number> {
+  if (!volumeIds.length) return 0;
+  const arr = sql`ARRAY[${sql.join(volumeIds.map((x) => sql`${x}`), sql`, `)}]::text[]`;
+  const { converted } = await convertIds(await quietGitVolumes(sql`v.id = ANY(${arr})`, volumeIds.length));
+  return converted;
+}
+
+/**
+ * One sweep: up to `max` quiet git volumes moved to drive (all orgs, or
+ * `orgs`). Logs the counts when it moved or missed any.
+ */
+export async function convertQuietGitVolumes(opts: { max?: number; orgs?: string[] } = {}): Promise<{ converted: number; blocked: number }> {
+  const scope = opts.orgs?.length
+    ? sql`v.org_id = ANY(ARRAY[${sql.join(opts.orgs.map((x) => sql`${x}`), sql`, `)}]::text[])`
+    : sql`true`;
+  const ids = await quietGitVolumes(scope, opts.max ?? 200);
+  const r = await convertIds(ids);
+  if (r.converted || r.blocked) console.log(`[vol] sync mode sweep: ${ids.length} quiet git volume(s), ${r.converted} converted to drive, ${r.blocked} blocked on recheck`);
+  return r;
 }
