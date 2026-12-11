@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "git-to-drive-when-quiet",
+  "pr": 4429,
+  "commit": "97fb2c6cc73fc70f939f0ecc80e88f615673b98b",
+  "claim": "A git block volume becomes drive on its own once quiet: 3 of 3 that went quiet were drive with no script run, up from 0; a still-mounted one stays git.",
+  "metrics": [
+    {
+      "name": "git block volumes that are drive after going quiet, without running scripts/vol-convert-sync-mode.ts, out of 3",
+      "unit": "volumes",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=<scratch Postgres 16, bun run db:migrate + apps/api/migrations/*.sql> bun test src/vol/blockDriveOnly.int.test.ts (bun, macOS, 2026-12-11). Before = convertSyncMode.ts, mounts.ts and gc.ts from the base 3ef921587 with this test (sweep call stubbed to a no-op, since the base has no sweep): the stopped sandbox's volume stays git (Expected \"drive\", Received \"git\"); after = this commit: all three are drive"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/blockDriveOnly.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/blockDriveOnly.int.test.ts against a scratch Postgres 16 with both migration lanes: 9 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "base 3ef921587 copies of convertSyncMode.ts, mounts.ts, gc.ts with this test file: 8 pass, 1 fail. With the real import, convertQuietGitVolumes is not a function; with the sweep stubbed to a no-op, a git volume whose only sandbox stopped stays git (Expected \"drive\", Received \"git\")"
+    },
+    {
+      "id": "apps/api int tests with git fixtures or onSandboxState/runReapers",
+      "kind": "integration",
+      "command": "cd apps/api && every *.int.test.ts that has a 'git' fixture or calls onSandboxState or runReapers (45 files), one bun process each, scratch Postgres 16: 454 pass, 0 fail; vol/gc.test.ts 30/0; gcCommitTrashOverlap.int 2/0; bunx tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_git_to_drive.py::volume.git_converts_when_quiet",
+      "kind": "giga",
+      "command": "python3 import of verify/giga/checks_volume_git_to_drive.py registers volume.git_converts_when_quiet in core.REGISTRY; verify/giga unittest modules test_benchmark_catalog, test_deep_volumes_serial, test_target_needs, test_giga_cli OK. The live run, python3 giga.py run --only volume.git_converts_when_quiet, needs a live API with a CP shell and was not run",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "97fb2c6cc73fc70f939f0ecc80e88f615673b98b",
+      "result": "pass",
+      "detail": "Local run on a developer machine of the new test and the 45 int files that touch git volumes, stops or the reaper on this commit: 0 failures",
+      "source": "apps/api on this commit, scratch Postgres 16 with bun run db:migrate and the hand-written migrations, each file in its own bun process"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live run of volume.git_converts_when_quiet on the lane or Dev",
+      "why": "No live API with this head was available to this run; it runs at the pre-prod gate once merged (it marks its own fresh giga- volume git through the CP shell, then stops its sandbox)"
+    },
+    {
+      "what": "the sweep's query time on a prod-sized volumes table",
+      "why": "No prod or staging run for this head; volumes has no index on sync_mode, so the sweep runs every ten minutes with a 200 limit. To read on staging after merge from the [vol] sync mode sweep log line and pg_stat_statements"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "Not run from this branch; the gate runs on staging's head after merge"
+    }
+  ],
+  "rollback": "Revert the PR. It adds no schema; the converted volumes stay drive, which #4398 already treats as the one mode (the batch script's --rollback moves a named volume back if needed).",
+  "links": [
+    "apps/api/src/vol/convertSyncMode.ts",
+    "apps/api/src/vol/blockDriveOnly.int.test.ts",
+    "verify/giga/checks_volume_git_to_drive.py"
+  ]
+}
