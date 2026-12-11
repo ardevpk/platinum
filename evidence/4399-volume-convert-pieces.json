@@ -34,6 +34,22 @@
       "n_after": 3,
       "where": "dev",
       "source": "PAT=1 python3 measure.py LABEL 64 on the rig (a 64 MiB file and 20 4 KiB files PUT into a block drive, POST convert to shared, metad GET /stats chunk counters read before and after, the file read back and its sha256 compared): GET /convert finished_at minus started_at, median of 3 (before 91/92/100 ms, after 104/280/439 ms)"
+    },
+    {
+      "name": "writers' pause moving a mounted drive to shared (1 live mount)",
+      "unit": "ms",
+      "after": 69,
+      "n_after": 4,
+      "where": "dev",
+      "source": "python3 live.py on dev rig em-trusting-jang (CP, host agent and metad from this tree's code; a debian:bookworm-slim template built there): a drive volume with 5 files mounted at /data by a running sandbox, POST convert to shared then to block; pause_ms and finished_at minus started_at from GET /convert. pause_ms 74, 66, 68, 70 (median 69); total 115, 114, 121, 129 ms; the guest read the files over the shared mount and wrote one"
+    },
+    {
+      "name": "writers' pause moving it back to block (1 live mount)",
+      "unit": "ms",
+      "after": 236,
+      "n_after": 4,
+      "where": "dev",
+      "source": "python3 live.py on dev rig em-trusting-jang (CP, host agent and metad from this tree's code; a debian:bookworm-slim template built there): a drive volume with 5 files mounted at /data by a running sandbox, POST convert to shared then to block; pause_ms and finished_at minus started_at from GET /convert. pause_ms 84, 495, 388, 74 (median 236); total 210, 803, 492, 167 ms; the guest's file was on the ext4 mount after"
     }
   ],
   "tests": [
