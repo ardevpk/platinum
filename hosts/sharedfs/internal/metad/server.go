@@ -120,6 +120,8 @@ type Server struct {
 
 	lbc lbCache // list blocks by name (chunklist.go)
 
+	claims bool // writes claim the chunk rows they name (blobgc.go): the store stamps in commit order
+
 	orgs  *orgStores // a chunk store per org, s.chunks the base one (orgstore.go)
 	drops dropRuns   // drops this metad is running (drop.go)
 
@@ -153,6 +155,7 @@ func New(cfg Config, kv KV) (*Server, error) {
 	if s.keys != nil {
 		cs.auth = s.peerCred // replica requests to the peer carry it (access.go)
 	}
+	_, s.claims = kv.(sweepStore)
 	s.trash.s, s.trash.kick = s, make(chan struct{}, 1)
 	s.stats.ops = map[string]*opStats{}
 	s.live.init()
@@ -622,8 +625,13 @@ func (s *Server) httpHandler() http.Handler {
 				cs.noteRaw(sha, fc.raw) // the base of the next delta streamed here
 			}
 		} else {
-			err = cs.putReplicatedS(sha, b, false, fc, arrived, ps)
-			w.Header().Set("X-Sfs-Durability", cs.Durability())
+			var solo bool
+			solo, err = cs.putReplicatedM(sha, b, false, fc, arrived, ps)
+			if solo {
+				w.Header().Set("X-Sfs-Durability", "s3") // its peer down (peerdown.go)
+			} else {
+				w.Header().Set("X-Sfs-Durability", cs.Durability())
+			}
 			if err == nil && fc != nil {
 				cs.noteRaw(sha, fc.raw) // the base of this file's next delta
 			}
