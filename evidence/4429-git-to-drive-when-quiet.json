@@ -34,8 +34,8 @@
     {
       "id": "verify/giga/checks_volume_git_to_drive.py::volume.git_converts_when_quiet",
       "kind": "giga",
-      "command": "python3 import of verify/giga/checks_volume_git_to_drive.py registers volume.git_converts_when_quiet; verify/giga unittest modules test_benchmark_catalog, test_deep_volumes_serial, test_target_needs, test_giga_cli OK. NOT RUN live: python3 giga.py run --only volume.git_converts_when_quiet needs a live API with a CP shell and has not been run on this head",
-      "result": "not_run",
+      "command": "cd verify/giga && python3 giga.py run --target convrig4429 --match volume.git_converts_when_quiet --parallel 1 (CP built from 1958e01b8 on dev rig em-trusting-jang, real host agent, a debian template built there): run 20261211T090749-e82630, PASS 4.7s, 1 sandbox, git_to_drive_after_stop_s 0.0",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
@@ -46,13 +46,16 @@
       "result": "pass",
       "detail": "Local run on a developer machine of the new test and the 45 int files that touch git volumes, stops or the reaper on this commit: 0 failures",
       "source": "apps/api on this commit, scratch Postgres 16 with bun run db:migrate and the hand-written migrations, each file in its own bun process"
+    },
+    {
+      "kind": "giga",
+      "commit": "1958e01b8724d5396dab6b355e14442367094230",
+      "result": "pass",
+      "detail": "volume.git_converts_when_quiet passed live: the git volume stayed git while its sandbox ran and read drive at the first poll after the stop (0.0 s); 1 pass, 0 fail.",
+      "source": "giga run 20261211T090749-e82630 on dev rig em-trusting-jang: CP built from 1958e01b8 on :3790 (own fresh Postgres 16 database, db:migrate and the hand-written migrations), the real host agent, a template built there from debian:bookworm-slim; the check's CP shell ran psql through a shim into that database"
     }
   ],
   "not_measured": [
-    {
-      "what": "live run of volume.git_converts_when_quiet on the lane or Dev",
-      "why": "No live API with this head was available to this run; it runs at the pre-prod gate once merged (it marks its own fresh giga- volume git through the CP shell, then stops its sandbox)"
-    },
     {
       "what": "the sweep's query time on a prod-sized volumes table",
       "why": "No prod or staging run for this head; volumes has no index on sync_mode, so the sweep runs every ten minutes with a 200 limit. To read on staging after merge from the [vol] sync mode sweep log line and pg_stat_statements"
