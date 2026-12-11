@@ -50,8 +50,8 @@
     {
       "id": "verify/giga/checks_volume_sync_mode.py::volume.sync_mode_ignored",
       "kind": "giga",
-      "command": "python3 ast.parse of the file, which registers volume.sync_mode_ignored; the live run, python3 giga.py run --only volume.sync_mode_ignored, needs a live API",
-      "result": "pass",
+      "command": "python3 ast.parse of the file, which registers volume.sync_mode_ignored. NOT RUN live: python3 giga.py run --only volume.sync_mode_ignored needs a live API and has not been run on this head",
+      "result": "not_run",
       "fails_without_change": false
     }
   ],
