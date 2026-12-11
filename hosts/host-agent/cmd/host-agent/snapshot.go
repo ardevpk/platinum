@@ -1262,6 +1262,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// them when that clone's uid is released), so no clone's grant can break
 	// another clone that is restoring from it at the same time.
 	chownTreeForCH(snapDir)
+	tJail := time.Now()
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
 	msClone, err := cloneForkRootfs(img.rootfs, cloneRootfs)
@@ -1269,6 +1270,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		cleanupJailIfOurs()
 		return "", err
 	}
+	tCloned := time.Now()
 
 	// Allocate fresh IP/TAP/MAC for this clone.
 	ipOct, newIP, newMac, err := allocIP()
@@ -1285,6 +1287,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		cleanupJailIfOurs()
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
+	tTap := time.Now()
 
 	patched, err := patchSnapshotConfig(cfgBytes, img.bakedMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), vmRateLimitsFor(sandboxID))
 	if err != nil {
@@ -1317,6 +1320,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// every restore samples the image's residency (a few ms) and, when under syncWarmHotFrac, reads
 	// it in within templateRestoreWarmBudget, the resume path's sync warm with its memory guard.
 	tWarm := time.Now()
+	msCfg := tWarm.Sub(tTap).Milliseconds()
 	warmRead, warmResident, warmSkip := warmStopSnapMemorySyncUntil(sandboxID, snapDir, templateRestoreWarmBudget(), nil)
 	msWarm := time.Since(tWarm).Milliseconds()
 	if warmRead > 0 {
@@ -1360,6 +1364,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
 	}
+	tLaunch := time.Now()
 	cmd, err := startCH(sandboxID, cpu, ramMb, args, openLogShared(jailDir, "ch.log"))
 	if err != nil {
 		clearUFFDSessionMarker(jailDir)
@@ -1599,12 +1604,22 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tapup=%dms cfg=%dms hot=%dms launch=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
 		msClone,
 		msWarm, warmSkipLabel(warmRead, warmSkip),
+		// The rest of ch= besides clone and warm, in order (each rounded down, so
+		// the seven come to ch= within a few ms): jail= the config read, egress
+		// policy, sandbox CA, jail and template chown; tapup= the IP and the
+		// detached TAP; cfg= the config patch; hot= the hot-page prepare and the
+		// uffd marker; launch= startCH (its systemd scope) and the vms[] entry.
+		tJail.Sub(tStart).Milliseconds(),
+		tTap.Sub(tCloned).Milliseconds(),
+		msCfg,
+		tLaunch.Sub(tWarm).Milliseconds()-msWarm,
+		tCh.Sub(tLaunch).Milliseconds(),
 		tResume.Sub(tCh).Milliseconds(),
 		tReady.Sub(tResume).Milliseconds(),
 		tHygiene.Sub(tReady).Milliseconds(),
