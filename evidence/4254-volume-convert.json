@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-convert",
   "pr": 4254,
-  "commit": "e2900f09a2d64c3a031ebd1ea59d04e768015e5f",
+  "commit": "8e9095970554f0ee799b95f05414494a358eb294",
   "claim": "Users convert a volume between block and shared both ways via POST /v1/volumes/{v}/convert: 202 for to block on a converted volume (400 before); 4 new refusal codes.",
   "metrics": [
     {
@@ -34,9 +34,41 @@
       "n_after": 1,
       "where": "local",
       "source": "same file, test 'an eligible drive: 202 running ...'; before: src/api/volumes.ts from origin/main 2b722c6b1 (first measured on 46cbd8186)"
+    },
+    {
+      "name": "server time of a move to shared (POST convert to done, 5 files, 3 MiB)",
+      "unit": "ms",
+      "after": 43,
+      "n_after": 2,
+      "where": "dev",
+      "source": "audit_events volume.convert to volume.convert.done created_at, giga run 20261211T085600-03341c on dev rig em-trusting-jang: CP built from this commit on :3790 (own Postgres 16), host-agent built from main + #4399, sharedfs metad (pg store, S3 chunk tier, -files) built from the same tree: 43 and 35 ms, pause_ms 0 (no live mounts)"
+    },
+    {
+      "name": "server time of a move back to block (2 files changed, 1 removed on the shared side)",
+      "unit": "ms",
+      "after": 275,
+      "n_after": 1,
+      "where": "dev",
+      "source": "audit_events volume.convert to volume.convert.done created_at for vol_01M9J523EBX4GG6JK9DBR3V7V6, giga run 20261211T085600-03341c; pause_ms 0 (no live mounts)"
     }
   ],
   "tests": [
+    {
+      "id": "verify/giga/checks_volume_convert.py::volume.convert.drive_to_shared",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target convrig --match volume.convert. --parallel 1 (target: the CP on em-trusting-jang :3790 built from 8e9095970): run 20261211T085600-03341c, PASS 2.6s",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "same command with the CP built from origin/main ab9119a7b (run 20261211T085709-396e71): FAIL, dry run -> 404 no such route"
+    },
+    {
+      "id": "verify/giga/checks_volume_convert.py::volume.convert.shared_to_block",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target convrig --match volume.convert. --parallel 1 (target: the CP on em-trusting-jang :3790 built from 8e9095970): run 20261211T085600-03341c, PASS 4.6s",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "same command with the CP built from origin/main ab9119a7b (run 20261211T085709-396e71): FAIL, convert of a block volume -> 404 no such route"
+    },
     {
       "id": "apps/api/src/api/volumes.convert.int.test.ts",
       "kind": "integration",
@@ -81,19 +113,23 @@
       "fails_without_change": false
     }
   ],
-  "eval": [],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8e9095970554f0ee799b95f05414494a358eb294",
+      "result": "pass",
+      "detail": "Both convert checks passed against a live CP, block volume gateway and shared-volume metad: 2 pass, 0 fail. Every file read back byte for byte after each move; no sandbox mounted the volumes.",
+      "source": "giga run 20261211T085600-03341c on dev rig em-trusting-jang: CP built from this commit on :3790 (own Postgres 16), host-agent built from main + #4399, sharedfs metad (pg store, S3 chunk tier, -files) built from the same tree"
+    }
+  ],
   "not_measured": [
     {
-      "what": "dynamic tests verify/giga/checks_volume_convert.py::volume.convert.drive_to_shared and ::volume.convert.shared_to_block against a live API",
-      "why": "written and registered (giga.py list shows both) but not run: no live environment serves this branch, and the PR lane no longer runs PR heads. They run at the pre-prod gate once merged."
+      "what": "the writers' pause (pause_ms) with live mounts",
+      "why": "the rig CP has no bootable template, so no sandbox mounted the volumes; every recorded run has 0 live mounts and pause_ms 0"
     },
     {
-      "what": "a real conversion either way through the user route (bytes copied, mounts switched, pause_ms)",
-      "why": "the local stack has no host gateway or metad, so a local run ends failed (at copy to shared, at write_back to block) with the volume unchanged"
-    },
-    {
-      "what": "a live-dev eval or a pre-prod gate run on this head",
-      "why": "not deployed anywhere; no live run of this head exists to record, so eval is left empty rather than filled with a local run"
+      "what": "a pre-prod gate run on this head",
+      "why": "not deployed to the lane or Dev; the gate runs verify/giga, including both checks, on the release after merge"
     }
   ],
   "rollback": "Revert the squash commit: the routes, clients and docs go; volume_convert_runs stays (additive, unread). Converted volumes keep their current type; the admin drive-to-shared route (rollback:true) still moves one back to block.",
