@@ -224,12 +224,18 @@ test.skipIf(!run)('policy: the guest\'s own DevTools endpoint, page work through
   expect((await c.call('Runtime.evaluate', { expression: "document.getElementById('b').textContent", returnByValue: true }, s)).result.result.value).toBe('clicked');
   expect((await c.call('Page.captureScreenshot', { format: 'png' }, s)).result.data.length).toBeGreaterThan(1000);
   expect((await c.call('Page.printToPDF', {}, s)).result.data.length).toBeGreaterThan(1000);
+  // The PDF's document, committed: Page.navigate answers before it is. A download started at once raced that commit,
+  // which swaps the frame the download comes from, and Chromium reports no download of a frame gone (no
+  // Browser.downloadWillBegin): the file landed under its GUID and the proxy never named it d.bin (11 in 40, this box).
+  await c.call('Page.enable', {}, s);
   const pdf = await c.call('Page.navigate', { url: `${SITE}doc.pdf` }, s);
   expect(pdf.result?.errorText).toBeUndefined();
+  const pdfDoc = () => c.events.find((e) => e.sessionId === s && e.method === 'Page.frameNavigated' && !e.params.frame.parentId && e.params.frame.loaderId === pdf.result?.loaderId);
+  for (let i = 0; i < 50 && !pdfDoc(); i++) await Bun.sleep(100);
+  expect(pdfDoc()?.params.frame.mimeType).toBe('application/pdf');
   await c.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/anywhere', eventsEnabled: true });
   await c.call('Page.navigate', { url: `${SITE}dl` }, s);
-  // Up to 20 s, not 5: on a loaded CI runner Chromium's first download can take longer than 5 s to
-  // land (12-11: two runners failed every try at 5 s, others passed). It ends early once Chromium
+  // Up to 20 s; a download Chromium reports lands in about 100 ms here. It ends early once Chromium
   // reports the download finished or cancelled. On failure, the message says what Chromium
   // reported and what is in the folder.
   const dl = () => c.events.filter((e) => /^(Browser|Page)\.download/.test(e.method ?? ''));
