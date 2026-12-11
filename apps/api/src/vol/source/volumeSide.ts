@@ -30,6 +30,8 @@ export type VolEntry = {
  */
 export type WriteItem = {
   path: string; size: number; mtime: number;
+  /** Permission bits for a block side (0o644 when absent: a bucket object has none). */
+  mode?: number;
   blocks?: string[];
   /** Block k's bytes (1 MiB blocks), fetched again when not held. */
   block?: (k: number) => Promise<Uint8Array>;
@@ -176,7 +178,7 @@ export function gatewayVolumeSide(volumeId: string, orgId: string, author: Autho
     async write(base, items, onCommitId) {
       const vol = await load();
       if (vol.headCommitId !== base) return 'head_moved';
-      const plan = { overwrite: true, dirs: [], removes: [], files: items.map((i) => ({ path: `/${i.path}`, size: i.size, mtime: i.mtime, mode: 0o644, blocks: i.blocks! })) };
+      const plan = { overwrite: true, dirs: [], removes: [], files: items.map((i) => ({ path: `/${i.path}`, size: i.size, mtime: i.mtime, mode: i.mode ?? 0o644, blocks: i.blocks! })) };
       const release = await assertPlanFits(vol, plan);
       try {
         let r: Awaited<ReturnType<typeof planUpload>>;

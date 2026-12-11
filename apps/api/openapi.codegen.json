@@ -4089,7 +4089,7 @@
               "string",
               "null"
             ],
-            "description": "Host pool the create asked for (`pool`); null = none, the general fleet only."
+            "description": "Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only."
           },
           "poolFallback": {
             "type": [
@@ -5365,6 +5365,103 @@
           "label"
         ],
         "additionalProperties": false
+      },
+      "VolumeConvertRun": {
+        "type": "object",
+        "description": "A volume's latest conversion between block and shared (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "vcr_…; absent when state is none."
+          },
+          "volume_id": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string",
+            "enum": [
+              "shared",
+              "block"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "none",
+              "running",
+              "done",
+              "interrupted"
+            ],
+            "description": "none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes."
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "converted",
+              "already",
+              "blocked",
+              "busy",
+              "failed",
+              "rolled_back",
+              null
+            ],
+            "description": "converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running."
+          },
+          "step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block)."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it stopped; for a finished run to block, what the block volume could not carry (links, hard links as separate files, skipped special entries)."
+          },
+          "live_mounts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Running sandboxes switched without a restart."
+          },
+          "pause_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "How long writes under the mount path were refused (EPERM) while the mounts were switched."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "block",
+              "sharedfs"
+            ],
+            "description": "The volume's type now (GET only)."
+          }
+        },
+        "required": [
+          "volume_id",
+          "state"
+        ]
       },
       "VolumeCommit": {
         "type": "object",
@@ -12991,7 +13088,7 @@
                   "pool": {
                     "type": "string",
                     "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-                    "description": "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool."
+                    "description": "Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool."
                   },
                   "pool_fallback": {
                     "type": "string",
@@ -14898,6 +14995,156 @@
             "description": "Unauthorized"
           },
           "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/convert": {
+      "get": {
+        "operationId": "getV1VolumesVConvert",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeConvertRun"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1VolumesVConvert",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to \"shared\" takes a block volume in drive sync mode; to \"block\" takes a shared volume, one converted from block or one created shared. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (switch it with PATCH sync_mode \"drive\" first), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.",
+                "properties": {
+                  "to": {
+                    "type": "string",
+                    "enum": [
+                      "shared",
+                      "block"
+                    ]
+                  },
+                  "dry_run": {
+                    "type": "boolean",
+                    "description": "Run the checks and start nothing: 200 eligible, or the refusal."
+                  }
+                },
+                "required": [
+                  "to"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "dry_run: the volume can be converted.",
+                  "properties": {
+                    "dry_run": {
+                      "type": "boolean"
+                    },
+                    "volume_id": {
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    },
+                    "eligible": {
+                      "type": "boolean"
+                    },
+                    "logical_bytes": {
+                      "type": "integer"
+                    },
+                    "file_count": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "dry_run",
+                    "volume_id",
+                    "eligible"
+                  ]
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeConvertRun"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "OK",
             "content": {
               "application/json": {

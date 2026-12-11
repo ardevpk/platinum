@@ -23,6 +23,7 @@ import { z } from 'zod';
 import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError, VolumeMountSpec,
   type CommitResult, type Volume,
+  VOLUME_CONVERT_TARGETS,
 } from '@platinum-dev/sdk';
 export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
@@ -2209,6 +2210,45 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     try {
       const f = await (await openVol(volume)).fork(name, { at });
       return { content: [text(`forked ${volume}${at ? `@${at}` : ''} → ${f.name} (${f.id})`)], structuredContent: { id: f.id, name: f.name, forked_from: volume } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_convert', {
+    title: 'Convert a volume',
+    description:
+      `Convert a volume, live and in place (to: ${VOLUME_CONVERT_TARGETS.join(' or ')}): the same id, name, size `
+      + 'and mount paths; running sandboxes are switched without a restart (writes under the mount path are '
+      + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
+      + 'dry_run=true only checks. Refused with a code: not_drive_mode (switch sync_mode to drive first), '
+      + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, already_block, '
+      + 'exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress, '
+      + 'sharedfs_unavailable. result "busy": a sandbox held the mount; run it again once that sandbox is stopped.',
+    inputSchema: {
+      volume: volumeRef,
+      to: z.enum(VOLUME_CONVERT_TARGETS).optional().describe('What to make the volume. Needed unless status=true.'),
+      dry_run: z.boolean().default(false).describe('Check only; start nothing.'),
+      status: z.boolean().default(false).describe('Read the latest conversion instead of starting one.'),
+    },
+    outputSchema: {
+      volume: z.string(), state: z.string(), result: z.string().nullable(), detail: z.string().nullable(),
+      eligible: z.boolean().optional(), type: z.string().optional(),
+    },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume, to, dry_run, status }) => {
+    try {
+      if (!status && !to) return errResult(new Error(`to is needed to start a conversion: ${VOLUME_CONVERT_TARGETS.join(' or ')}`));
+      const v = await openVol(volume);
+      if (status) {
+        const r = await v.conversion();
+        const line = r.state === 'done' ? `${r.result}${r.detail && r.result !== 'converted' ? `: ${r.detail}` : ''}` : r.state;
+        return { content: [text(`${volume}: ${line} (type ${r.type ?? '?'})`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null, ...(r.type ? { type: r.type } : {}) } };
+      }
+      if (dry_run) {
+        await v.convert(to!, { dryRun: true });
+        return { content: [text(`${volume} can be converted to ${to} (nothing started)`)], structuredContent: { volume, state: 'none', result: null, detail: null, eligible: true } };
+      }
+      const r = await v.convert(to!);
+      return { content: [text(`converting ${volume} to ${to} (${r.id}); read it with status=true`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null } };
     } catch (e) { return errResult(e); }
   });
 
