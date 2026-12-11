@@ -142,6 +142,56 @@ describe('DataDome\'s device check, as the rung reads it', () => {
   });
 });
 
+describe('a tab a client opens and navigates at once', () => {
+  // Its document can commit before the agent's Page.enable takes effect: no Page.frameNavigated for it, and the page
+  // stayed about:blank in the agent (every flaky run of captcha-agent-platform.e2e.test.ts, 2026-12-11).
+  /** An agent with no page yet, whose fake Chromium answers Page.getFrameTree with `committed` once `answer` runs. */
+  function attachAt(committed: string, o: { platform?: string; facts?: any } = {}) {
+    const r = make({ platform: o.platform ?? 'linux', facts: o.facts ?? cfBlock, frame: false });
+    r.a.targets.clear();
+    const fake = r.a.c.send;
+    let answer = () => {};
+    const tree = new Promise((done) => { answer = () => done({ frameTree: { frame: { id: 'P2', url: committed, loaderId: 'L1' } } }); });
+    r.a.c = { send: (m: string, ...rest: any[]) => (m === 'Page.getFrameTree' ? tree : fake(m, ...rest)), close: () => {} };
+    r.a.onEvent({ method: 'Target.attachedToTarget', params: { sessionId: 'S2', targetInfo: { targetId: 'P2', type: 'page', url: 'about:blank' } } });
+    return { ...r, answer, page: () => r.a.targets.get('S2') };
+  }
+  const settle = () => new Promise((done) => setTimeout(done, 20));
+
+  test('the committed document is read once after Page.enable: the rung switches for the site that refuses it', async () => {
+    const r = attachAt(cfBlock.url);
+    r.answer();
+    await settle();
+    expect([r.page().url, r.page().nav]).toEqual([cfBlock.url, 0]);
+    r.page().navAt -= 60_000;
+    for (let i = 0; i < 3; i++) await r.a.pass('S2');
+    r.a.stop();
+    expect(r.applied).toEqual([`windows:${ID.windows.userAgent}`]);
+    expect(r.navs.length).toBe(1);
+  });
+  test('a navigation seen meanwhile is newer and wins', async () => {
+    const r = attachAt(cfBlock.url);
+    r.a.onEvent({ method: 'Page.frameNavigated', sessionId: 'S2', params: { frame: { id: 'P2', url: 'https://www.realty.example/next', loaderId: 'L2' } } });
+    r.answer();
+    await settle();
+    r.a.stop();
+    expect([r.page().url, r.page().nav]).toEqual(['https://www.realty.example/next', 1]);
+  });
+  test('its frames attached before the read are its own: DataDome\'s device check, then its ban, and the rung switches to Linux', async () => {
+    const r = attachAt(ddBan().url, { platform: 'windows', facts: ddBan() });
+    r.a.onEvent({ method: 'Target.attachedToTarget', sessionId: 'S2', params: { sessionId: 'F2', targetInfo: { targetId: 'F2', type: 'iframe', url: '' } } });
+    for (const url of [`https://${DD}/interstitial/?cid=x`, `https://${DD}/captcha/?t=bv&cid=x`]) {
+      r.a.onEvent({ method: 'Page.frameNavigated', sessionId: 'F2', params: { frame: { id: 'F2', parentId: 'P2', url } } });
+    }
+    r.answer();
+    await settle();
+    for (let i = 0; i < 3; i++) await r.a.pass('S2');
+    r.a.stop();
+    expect(r.applied).toEqual([`linux:${ID.linux.userAgent}`]);
+    expect(r.recovers).toEqual([]);
+  });
+});
+
 describe('applyPlatformInGuest: the launch file, the nonce, the proxy\'s answer', () => {
   const files = (n: string) => ({ fp: join(dir, `${n}.fp`), persona: join(dir, `${n}.persona`), log: join(dir, `${n}.log`) });
   const b64 = (o: any) => Buffer.from(JSON.stringify(o)).toString('base64') + '\n';

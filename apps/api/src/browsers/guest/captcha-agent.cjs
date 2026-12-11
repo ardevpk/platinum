@@ -1318,6 +1318,20 @@ class Agent {
             const r = await this.c.send('Target.getTargetInfo', { targetId: t.targetId }).catch(() => null);
             if (s.frameUrl === undefined && r && r.targetInfo) { s.frameUrl = r.targetInfo.url || ''; this.ddCheckSeen(s); }
           }
+          // A page's document likewise: a client that opens a tab and navigates it at once (Playwright's newPage, then
+          // goto) can commit before Page.enable took effect, and the page stayed about:blank here for that document (the
+          // platform rung never looked at it: 1 tab in 80 fresh browsers, a loaded box). Its committed document is read
+          // once, unless a navigation was seen meanwhile. It is this record's document (nav, navAt and the frames
+          // attached since stay as they are); only what was read from the URL is read again.
+          if (t.type === 'page' && s.nav === 0) {
+            const r = await this.c.send('Page.getFrameTree', {}, p.sessionId).catch(() => null);
+            const f = r && r.frameTree && r.frameTree.frame;
+            if (f && f.url && f.url !== s.url && s.nav === 0 && this.targets.get(p.sessionId) === s) {
+              s.url = f.url; s.loaderId = f.loaderId || null;
+              if (s.platDone === 0) s.platDone = undefined;
+              for (const fr of this.targets.values()) if (fr.parent === p.sessionId) this.ddCheckSeen(fr);
+            }
+          }
           this.schedule(p.sessionId, 500);
         });
       return;
