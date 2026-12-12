@@ -71,8 +71,8 @@ import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNod
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
-import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedOrgs } from '../config';
-import { takeBoot } from '../bootOrgHint';
+import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
+import { takeBootHint } from '../bootOrgHint';
 import type { ExecRoutePrime } from './sandboxes';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
@@ -451,6 +451,9 @@ const HeartbeatBody = z.object({
     // Baked with the guest page cache kept (template.snapshot keepPageCache).
     // seedBaker.ts pageCacheRebakeStep re-bakes a browser snapshot without it.
     pageCacheKept: z.boolean().optional(),
+    // Captured from a guest booted with spec_rstack_overflow=microcode (host-agent guest_srso.go,
+    // hostCommandPolicy.ts withGuestSrso); every restore of it inherits that SRSO mode.
+    guestSrso: z.string().max(32).optional(),
   })).optional(),
   // Per-host storage breakdown for the dashboard's macOS-style storage
   // panel. Categories list is fixed by the host-agent (templates /
@@ -922,15 +925,15 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
 // answer the host and wake the sandbox's waiters: it reads the command, then
 // finalizes it beside the sandbox row's lock, then writes the sandbox's new
 // state, then COMMITs; a start reads its newest start in between, a fifth
-// (hosts.complete-one-trip.int.test.ts: 4 for a create or restore, 5 for a start;
-// ~14 ms each on prod). For the completion every boot ends
-// with (a create, a warm-snapshot restore or a start reporting its sandbox
-// running) every decision in between can be made by the statements themselves,
-// so they go out as ONE pipelined batch on one connection:
+// (hosts.complete-one-trip.int.test.ts: 4 for a create, restore or clone, 5 for a
+// start; ~14 ms each on prod). For the completion every boot ends with (a create,
+// a warm-snapshot restore, a start, or a clone or create from a disk snapshot
+// reporting its sandbox running) every decision in between can be made by the
+// statements themselves, so they go out as ONE pipelined batch on one connection:
 //
 //   BEGIN
 //   1. UPDATE host_commands  finalize: only this host's command, unfinished, one
-//                            of the three ops, issued for the reported sandbox,
+//                            of the four ops, issued for the reported sandbox,
 //                            and not a mounted create (its waiters' event carries
 //                            the mount projection; the ordinary path builds it)
 //   2. SELECT sandboxes ... FOR UPDATE   the row the ordinary path locks, in the
@@ -953,8 +956,9 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
 //
 // Who tries it at all: only the completion of the very command a boot this
 // control plane sent for an org with the setting (bootOrgHint.ts), once. Never
-// tried: any other command's report (a clone, a restore from backup, a resize
-// boot, a resume), a boot another control plane sent, a duplicate or late
+// tried: any other command's report (a memory fork's clone, which no route notes,
+// a restore from backup, a resize boot, a resume), a boot another control plane
+// sent, a duplicate or late
 // completion (the first one took the entry), a mounted create (not noted), and a
 // body the ordinary path treats specially (oneTripCompletionEligible). Those pay
 // nothing, as before.
@@ -974,12 +978,18 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
  * or late completion) is never tried, so it pays neither the batch's round trip nor its row lock.
  */
 function oneTripWanted(sandboxId: string, commandId: string): boolean {
-  const org = takeBoot(sandboxId, commandId);
-  return org !== undefined && completePipelinedEnabled(org);
+  const hint = takeBootHint(sandboxId, commandId);
+  if (!hint || !completePipelinedEnabled(hint.orgId)) return false;
+  // A clone's report also needs the clone setting now, not only when its boot was noted: switching it off
+  // stops the clones already in flight too (hosts.complete_pipelined_clone).
+  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId);
 }
 
-/** The ops whose running report may complete in one round trip. */
-export const ONE_TRIP_COMPLETE_OPS = ['sandbox.create', 'sandbox.restore_clone', 'sandbox.start'] as const;
+/** The ops whose running report may complete in one round trip. sandbox.clone: POST /:id/clone and
+ *  POST /from-snapshot (restoreSnapshotAsNewSandbox), whose new sandbox is born 'resuming' on the host that
+ *  holds the snapshot and is written running exactly as a create is (no op-specific column: the ordinary path's
+ *  start and stop records, resize marker and archive pointers are other ops'). */
+export const ONE_TRIP_COMPLETE_OPS = ['sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.clone'] as const;
 
 /** How often a completion committed in one round trip, and how often it was handed to the ordinary path
  *  after trying (an eligible body whose batch rolled back or found no command). For tests and logs. */
@@ -1828,6 +1838,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
     const body = RegisterBody.parse(await c.req.json());
+    // The certificate the CP pins for this host's previews is written only by POST /:id/edge-tls,
+    // which validates it and dials it (edgeTls.ts): no registration body (installing or final)
+    // sets or replaces it.
+    if (body.metadata && typeof body.metadata === 'object') delete (body.metadata as Record<string, unknown>).edgeTls;
     // The CP owns the observed-at timestamp. A heartbeat can refresh liveness
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
@@ -6850,6 +6864,38 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const { requestDirectCert } = await import('../directCert');
     const r = await requestDirectCert(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // THE HOST EDGE'S CONTROL-PLANE TLS CERTIFICATE (apps/edge/src/cpTls.ts, apps/api/src/edgeTls.ts):
+  // the edge publishes the self-signed certificate of its EDGE_CP_TLS_PORT listener, made with a
+  // key that never leaves the host; the CP dials it back on the host's public address and only then
+  // pins exactly it for this host's previews (flags.edge_tls). {withdraw: true} removes it (the
+  // listener is off or failed). Per-host key only: the shared admin token names no host, and a host
+  // can only ever set its own row.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/edge-tls', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // The edge publishes at start and every 6 h.
+    if (!rateAllow(`edge-tls:${hostId}`, envFloat('PT_EDGE_TLS_RATE_PER_S', 0.05), envInt('PT_EDGE_TLS_BURST', 5))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(60)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const { recordEdgeTls } = await import('../edgeTls');
+    const { edgeListenPort } = await import('../edgePort');
+    const r = await recordEdgeTls(hostId, await c.req.json().catch(() => null), edgeListenPort());
+    // A trust change for this host's previews, like a sealing key: recorded before the answer.
+    // The key's hash prefix only, never the certificate. A refused publish changes nothing (logged).
+    if (r.audit) {
+      await audit(c, r.audit.action, { resourceType: 'host', resourceId: hostId, sync: true, metadata: r.audit.metadata });
+    }
     return c.json(r.body, r.status as any);
   })
   .post('/:id/direct-sync', async (c) => {

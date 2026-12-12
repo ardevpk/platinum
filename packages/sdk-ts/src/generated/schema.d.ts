@@ -5678,6 +5678,7 @@ export interface operations {
             query: {
                 path: string;
                 mode?: string;
+                stream?: "true";
             };
             header?: never;
             path: {
