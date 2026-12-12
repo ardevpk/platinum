@@ -17,6 +17,7 @@
 
 import { API_SANDBOX_STATES } from '../sandboxState';
 import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
+import { CONVERT_TARGETS } from '../vol/convertTargets';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
@@ -1598,6 +1599,25 @@ export const COMPONENTS: Record<string, JSON> = {
     required: ['kind', 'id', 'label'],
     additionalProperties: false,
   },
+  VolumeConvertRun: {
+    type: 'object',
+    description: 'A volume\'s latest conversion between block and shared (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.',
+    properties: {
+      id: { type: 'string', description: 'vcr_…; absent when state is none.' },
+      volume_id: { type: 'string' },
+      to: { type: 'string', enum: [...CONVERT_TARGETS] },
+      state: { type: 'string', enum: ['none', 'running', 'done', 'interrupted'], description: 'none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.' },
+      result: { type: ['string', 'null'], enum: ['converted', 'already', 'blocked', 'busy', 'failed', 'rolled_back', null], description: 'converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running.' },
+      step: { type: ['string', 'null'], description: 'Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block).' },
+      detail: { type: ['string', 'null'], description: 'Why it stopped; for a finished run to block, what the block volume could not carry (links, hard links as separate files, skipped special entries).' },
+      live_mounts: { type: ['integer', 'null'], description: 'Running sandboxes switched without a restart.' },
+      pause_ms: { type: ['integer', 'null'], description: 'How long writes under the mount path were refused (EPERM) while the mounts were switched.' },
+      started_at: { type: 'string', format: 'date-time' },
+      finished_at: { type: ['string', 'null'], format: 'date-time' },
+      type: { type: 'string', enum: ['block', 'sharedfs'], description: 'The volume\'s type now (GET only).' },
+    },
+    required: ['volume_id', 'state'],
+  },
   VolumeCommit: {
     type: 'object',
     properties: {
@@ -2612,6 +2632,15 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
   },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
+  'POST /v1/volumes/{v}/convert': {
+    type: 'object',
+    description: `${SMALL_BODY} Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to "shared" takes a block volume in drive sync mode; to "block" takes a shared volume, one converted from block or one created shared. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (detach all mounts and wait for the platform to convert this legacy volume to drive), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
+    properties: {
+      to: { type: 'string', enum: [...CONVERT_TARGETS] },
+      dry_run: { type: 'boolean', description: 'Run the checks and start nothing: 200 eligible, or the refusal.' },
+    },
+    required: ['to'],
+  },
   'POST /v1/volumes/{v}/restore': {
     type: 'object',
     description: SMALL_BODY,
@@ -3826,6 +3855,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/{v}/tags': { '200': { type: 'object', properties: { tags: { type: 'array', items: ref('VolumeTag') } }, required: ['tags'] } },
   'PUT /v1/volumes/{v}/tags/{tag}': { '200': ref('VolumeTag') },
   'DELETE /v1/volumes/{v}/tags/{tag}': { '204': { type: 'null' } },
+  'POST /v1/volumes/{v}/convert': {
+    '200': { type: 'object', description: 'dry_run: the volume can be converted.', properties: { dry_run: { type: 'boolean' }, volume_id: { type: 'string' }, to: { type: 'string' }, eligible: { type: 'boolean' }, logical_bytes: { type: 'integer' }, file_count: { type: 'integer' } }, required: ['dry_run', 'volume_id', 'eligible'] },
+    '202': ref('VolumeConvertRun'),
+    '409': ref('ApiError'),
+    '503': ref('ApiError'),
+  },
+  'GET /v1/volumes/{v}/convert': { '200': ref('VolumeConvertRun') },
   'POST /v1/volumes/{v}/restore': { '200': ref('VolumeCommit') },
   'POST /v1/volumes/{v}/fork': { '201': ref('Volume') },
   'POST /v1/volumes/{v}/redactions': {
@@ -3974,6 +4010,15 @@ const putFileMode = q('mode', 'string', false, {
     + 'and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode.',
 });
 
+const putFileStream = q('stream', 'string', false, {
+  enum: ['true'],
+  description: 'For a scratch file you remove if the write fails: the guest writes the bytes as they arrive instead of after the '
+    + 'whole body, so a large write takes about the upload\'s time rather than the upload plus the copy into the sandbox. Needs '
+    + 'Content-Length. A failed upload can leave the file partly written (a plain write never touches the file before the body '
+    + 'is whole). The response carries `streamed: true` when it streamed; a control plane without it ignores the parameter. '
+    + 'The SDKs send it for the parts of a write over one request\'s limit.',
+});
+
 
 // PUT files/content and DELETE files carry on_behalf_of and message in the
 // query: the PUT's body is the file, a DELETE has none.
@@ -4034,7 +4079,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
-  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode],
+  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode, putFileStream],
   // Atomic whole-file replace: the guest writes a temp file and renames it over
   // the destination instead of truncating it in place — the difference a second
   // reader of a shared volume can see. Its OWN route, not a flag on the write

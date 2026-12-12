@@ -20,11 +20,19 @@ import (
 // the chunk's name. No piece is stored again: the packs are claimed and
 // named as they are.
 //
-// A chunk's name is the sha256 of its bytes, so each chunk is assembled
-// once (its pieces read from the store) to learn it: the conversion reads
-// the file, and writes only recipes. A chunk whose end no piece covers
-// (zeros at the end of a file's last chunk) is stored as bytes instead,
-// through the ordinary upload (its pieces dedupe against what is stored).
+// A chunk's name is the sha256 of its bytes, so a chunk is assembled once
+// (its pieces read from the store) to learn it, and only its recipe is
+// written. A chunk whose end no piece covers (zeros at the end of a file's
+// last chunk) is stored as bytes instead, through the ordinary upload (its
+// pieces dedupe against what is stored).
+//
+// Except a chunk the request names (Blocks): a full chunk that is exactly
+// an image block of the block volume (the gateway's pieces read,
+// hosts/host-agent/internal/volgw pieces.go) is named by that block's sha,
+// the sha256 of the same 1 MiB. Its recipe is already in the store under
+// that name, so it is claimed, not read: no piece of it is fetched. The
+// name is taken only when the stored recipe is the chunk's spans exactly
+// and covers the whole 1 MiB; anything else is assembled as above.
 
 // AdoptSpan: bytes [Off, Off+Len) of the file are bytes [RefOff, RefOff+Len)
 // of piece Refs[Ref]. Bytes no span covers are zero.
@@ -51,6 +59,9 @@ type AdoptReq struct {
 	Size  int64       `json:"size"`
 	Refs  []AdoptRef  `json:"refs"`
 	Spans []AdoptSpan `json:"spans"`
+	// Blocks, optional, one per chunk: the hex sha of the image block that
+	// chunk is ("" when none), a name to claim instead of assembling.
+	Blocks []string `json:"blocks,omitempty"`
 }
 
 // adoptMax bounds one adopted file (as a file is bounded elsewhere).
@@ -86,6 +97,16 @@ func (s *ChunkStore) Adopt(req AdoptReq) ([]string, error) {
 	}
 	cs := int64(wire2.ChunkSize)
 	n := int((req.Size + cs - 1) / cs)
+	if len(req.Blocks) > n {
+		return nil, fmt.Errorf("%d block names for %d chunks", len(req.Blocks), n)
+	}
+	names := make([]string, n)
+	for k, b := range req.Blocks {
+		if b != "" && !validSha(b) {
+			return nil, fmt.Errorf("block name %d is not a sha", k)
+		}
+		names[k] = b
+	}
 	per := make([][]AdoptSpan, n)
 	var prev uint64
 	for i, sp := range req.Spans {
@@ -119,7 +140,6 @@ func (s *ChunkStore) Adopt(req AdoptReq) ([]string, error) {
 	if len(bad) > 0 {
 		return nil, fmt.Errorf("%d packs are gone from the store", len(bad))
 	}
-	names := make([]string, n)
 	errs := make([]error, n)
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
@@ -130,7 +150,7 @@ func (s *ChunkStore) Adopt(req AdoptReq) ([]string, error) {
 		go func(k, ln int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			names[k], errs[k] = s.adoptChunk(refs, per[k], ln)
+			names[k], errs[k] = s.adoptChunk(refs, per[k], ln, names[k])
 		}(k, ln)
 	}
 	wg.Wait()
@@ -144,8 +164,9 @@ func (s *ChunkStore) Adopt(req AdoptReq) ([]string, error) {
 }
 
 // adoptChunk stores one chunk's recipe (or, when its end is not covered,
-// its bytes) and returns its name.
-func (s *ChunkStore) adoptChunk(refs []volfmt.ChunkRef, spans []AdoptSpan, ln int) (string, error) {
+// its bytes) and returns its name. block: the name of the image block the
+// chunk is, or "" (Adopt).
+func (s *ChunkStore) adoptChunk(refs []volfmt.ChunkRef, spans []AdoptSpan, ln int, block string) (string, error) {
 	rec := &volfmt.Recipe{}
 	idx := map[int]uint32{}
 	for _, sp := range spans {
@@ -156,6 +177,15 @@ func (s *ChunkStore) adoptChunk(refs []volfmt.ChunkRef, spans []AdoptSpan, ln in
 			rec.Chunks = append(rec.Chunks, refs[sp.Ref])
 		}
 		rec.Spans = append(rec.Spans, volfmt.RecipeSpan{Off: uint32(sp.Off), Len: sp.Len, Chunk: ci, ChunkOff: sp.RefOff})
+	}
+	if block != "" && ln == volfmt.BlockSize && len(rec.Spans) > 0 {
+		ok, err := s.adoptByName(mustSHA(block), rec)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return block, nil
+		}
 	}
 	buf := make([]byte, volfmt.BlockSize)
 	if len(rec.Spans) > 0 {
@@ -182,6 +212,45 @@ func (s *ChunkStore) adoptChunk(refs []volfmt.ChunkRef, spans []AdoptSpan, ln in
 		return "", err
 	}
 	return sha, nil
+}
+
+// adoptByName: whether full chunk rec (spans over the request's pieces) may
+// be named h, the image block it is, without assembling it: the store holds
+// a recipe under h that can be relied on now (claimChunk: read as stored,
+// its packs claimed) whose spans are rec's, over pieces of the same bytes,
+// and that covers the whole 1 MiB (a block recipe leaves trailing zeros
+// out; a chunk's length is its recipe's end, recipeLen). Then the bytes
+// named h are the chunk's bytes. false: assemble it instead.
+func (s *ChunkStore) adoptByName(h volfmt.SHA, rec *volfmt.Recipe) (bool, error) {
+	ok, err := s.claimChunk(h)
+	if err != nil || !ok {
+		return false, err
+	}
+	raw, err := s.recipeGet(h)
+	if err != nil || raw == nil {
+		return false, err
+	}
+	have, err := volfmt.DecodeRecipe(raw)
+	if err != nil || recipeLen(have) != volfmt.BlockSize || !sameSpans(have, rec) {
+		return false, nil
+	}
+	s.adoptedByName.Add(1)
+	return true, nil
+}
+
+// sameSpans: a and b put the same pieces (by content) at the same offsets.
+func sameSpans(a, b *volfmt.Recipe) bool {
+	if len(a.Spans) != len(b.Spans) {
+		return false
+	}
+	for i, x := range a.Spans {
+		y := b.Spans[i]
+		if x.Off != y.Off || x.Len != y.Len || x.ChunkOff != y.ChunkOff ||
+			int(x.Chunk) >= len(a.Chunks) || int(y.Chunk) >= len(b.Chunks) || a.Chunks[x.Chunk].Sha != b.Chunks[y.Chunk].Sha {
+			return false
+		}
+	}
+	return true
 }
 
 // adoptHTTP: POST /vol/{vol}/adopt (this host only): the chunk names of a

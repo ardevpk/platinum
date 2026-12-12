@@ -45,6 +45,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -60,6 +61,11 @@ type Config struct {
 	// RequireCred (metad -allow "cred"): the bearer alone is refused.
 	Keys        *access.Keyring
 	RequireCred bool
+	// TLS: set when metad runs TLS (sfstls), pins of metad's own
+	// certificate: every session, writer and HTTP call to Metad / MetadHTTP
+	// is TLS, so a metad that requires it serves this API too. nil =
+	// plaintext.
+	TLS *sfstls.Pins
 }
 
 // CPHost is the host id of the control plane's file API credentials.
@@ -111,11 +117,14 @@ func New(cfg Config) (*API, error) {
 	if cfg.Idle <= 0 {
 		cfg.Idle = 2 * time.Minute
 	}
-	base := cfg.MetadHTTP
-	if !strings.HasPrefix(base, "http") {
-		base = "http://" + base
+	base := sfstls.HTTPBase(cfg.MetadHTTP, cfg.TLS != nil)
+	hc := &http.Client{Timeout: 120 * time.Second}
+	if cfg.TLS != nil {
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		hc.Transport = &http.Transport{DialContext: d.DialContext, DialTLSContext: cfg.TLS.DialTLS(d.DialContext, 0),
+			MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second}
 	}
-	a := &API{cfg: cfg, httpBase: strings.TrimRight(base, "/"), hc: &http.Client{Timeout: 120 * time.Second}, quit: make(chan struct{})}
+	a := &API{cfg: cfg, httpBase: strings.TrimRight(base, "/"), hc: hc, quit: make(chan struct{})}
 	go func() {
 		t := time.NewTicker(cfg.Idle / 4)
 		defer t.Stop()
@@ -360,6 +369,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/volumes/{vol}/mkdir", a.auth(a.hMkdir, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/symlink", a.auth(a.hSymlink, true))
+	mux.HandleFunc("DELETE /v1/volumes/{vol}/file-if", a.auth(a.hRemove, true))
 	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/attr", a.auth(a.hSetattr, true))
 	mux.HandleFunc("GET /v1/volumes/{vol}/usage", a.auth(a.hUsage, false))
@@ -493,7 +503,7 @@ func (a *API) hList(w http.ResponseWriter, r *http.Request) {
 	if qBool(r, "recursive") {
 		// limit: one page of a resumable walk (walk.go); without it, the
 		// whole tree or 413 past max (the control plane's own walks).
-		wk := &walker{s: s}
+		wk := &walker{s: s, conversion: qBool(r, "conversion")}
 		var after []string
 		if r.URL.Query().Has("limit") {
 			wk.limit = int(qInt(r, "limit", 1000, 1, 10_000))
@@ -560,7 +570,21 @@ func (a *API) hStat(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"stamp": s.head, "entry": entryOf(joinPath(parts), in)})
+	out := map[string]any{"stamp": s.head, "entry": entryOf(joinPath(parts), in)}
+	// A conversion at a pinned stamp can plan a block upload by the
+	// existing raw SHA-256 names. Leave inline files, very large manifests
+	// and unpinned reads on the streaming path.
+	if r.URL.Query().Get("blocks") == "1" && r.URL.Query().Get("at") != "" &&
+		in.Type == "f" && in.NChunks > 0 && in.NChunks <= 128*1024 {
+		blocks, err := s.chunkList(in)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		out["blocks"] = blocks
+		out["block_size"] = wire2.ChunkSize
+	}
+	writeJSON(w, 200, out)
 }
 
 func (a *API) hRead(w http.ResponseWriter, r *http.Request) {
@@ -627,6 +651,7 @@ func (a *API) hPut(w http.ResponseWriter, r *http.Request) {
 		fail(w, aerr(400, "bad_request", `if must be "absent", "*" (exists) or a fingerprint`))
 		return
 	}
+	o.ModeSet = r.URL.Query().Get("mode") != ""
 	if o.MtimeMs, o.Mode, err = attrQuery(r); err != nil {
 		fail(w, err)
 		return
@@ -666,6 +691,7 @@ func (a *API) hMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var o dirAttrs
+	o.ModeSet = r.URL.Query().Get("mode") != ""
 	if o.MtimeMs, o.Mode, err = attrQuery(r); err != nil {
 		fail(w, err)
 		return
@@ -760,7 +786,12 @@ func (a *API) hRemove(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if err := a.remove(r.PathValue("vol"), parts, qBool(r, "recursive")); err != nil {
+	expected := r.URL.Query().Get("expected")
+	if r.URL.Path == "/v1/volumes/"+r.PathValue("vol")+"/file-if" && expected == "" {
+		fail(w, aerr(400, "bad_request", "missing file version"))
+		return
+	}
+	if err := a.remove(r.PathValue("vol"), parts, qBool(r, "recursive"), expected); err != nil {
 		fail(w, err)
 		return
 	}
