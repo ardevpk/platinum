@@ -78,7 +78,7 @@ const fileApi = Bun.serve({
     const op = u.pathname.split('/').pop()!;
     const p = (u.searchParams.get('path') ?? '/').replace(/^\//, '');
     calls.push(`sfs ${req.method} ${op} ${p}`);
-    if (op === 'list') return Response.json({ stamp: null, entries: [], next_cursor: null });
+    if (op === 'list') return Response.json({ stamp: null, entries: [entry('/a.bin', 3000).entry], next_cursor: null });
     if (op === 'mkdir' || op === 'symlink') return Response.json(entry(p), { status: 201 });
     if (op === 'adopt') {
       if (adoptMode === 'old') return new Response('404 page not found', { status: 404 });

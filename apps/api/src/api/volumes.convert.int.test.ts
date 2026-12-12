@@ -340,7 +340,7 @@ dbTest('a crash after detach restores the shared mount once the move lease expir
     }
     await recovery;
     await recoverVolumeMoves();
-    expect(await pg`SELECT mount_path, read_only, state FROM volume_mounts WHERE volume_id = ${v.id}`)
+    expect([...(await pg`SELECT mount_path, read_only, state FROM volume_mounts WHERE volume_id = ${v.id}`)])
       .toEqual([{ mount_path: '/recover', read_only: true, state: 'mounted' }]);
     expect(await pg`SELECT volume_id FROM volume_move_recovery WHERE volume_id = ${v.id}`).toHaveLength(0);
   } finally {
