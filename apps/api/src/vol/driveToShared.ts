@@ -14,7 +14,7 @@
 //             file index (the gateway's listing of index.bin); file bytes
 //             come from driveContent, the one seam for content (see there).
 //             A pass is a reconcile of the two listings, so it is resumable
-//             and idempotent: what already matches is skipped.
+//             and idempotent. Re-establish the content baseline on every retry.
 //   2. catch  passes again from each newer head, forcing the paths the
 //             drive's commit diff names, until a pass is small.
 //   3. fence  the running sandboxes' drive mounts are detached
@@ -1078,8 +1078,7 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   await (await import('./sharedfsMeter')).registerSharedfsOrg(volumeId, vol.orgId);
 
   // A stop from here on leaves the volume block and what was copied in its
-  // shared namespace, for the next run that moves it: a copy skips what
-  // matches. No run moves a volume that has its own retention (driveBlocker
+  // shared namespace, for the next run that moves it. No run moves a volume that has its own retention (driveBlocker
   // own_retention; a PATCH can set one at any moment of the move), so for
   // that volume the copy is removed before the stop, all of it, and only
   // while this run still holds the move lease: no other move of the volume
@@ -1570,10 +1569,9 @@ async function blockClass(vol: VolumeRecord): Promise<{ gib: number; bytes: numb
  *             private again; then each detached sandbox gets its block mount
  *             back at the same path.
  *
- * A block volume cannot hold links made on the shared side (the block file
- * API makes none), hard links (they become separate files), extended
- * attributes or owners (the file API carries neither), nor folders' modes
- * and times. The outcome's detail says what was left out.
+ * Restore symlinks and directory permissions and timestamps after uploads.
+ * Refuse hard-linked entries instead of flattening them. The file API does
+ * not carry ownership or extended attributes.
  *
  * Under the volume's move lease, as a move: a move back and a move (or two
  * moves back) of one volume never run at once; the second stops at the

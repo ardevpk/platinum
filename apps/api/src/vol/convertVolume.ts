@@ -8,9 +8,9 @@
 // State: volume_convert_runs, one row per volume (the latest run). A run's
 // process bumps heartbeat_at while it works; a 'running' row whose heartbeat
 // is older than STALE_S lost its process (a restart, a crash) and reads as
-// interrupted. Nothing is lost by that: the move is a reconcile, so the volume
-// is still what it was (or, when the flip had committed, what it was asked to
-// become) and a new POST resumes where it stopped. One run per volume: the row is claimed
+// interrupted. The recovery worker reconciles journaled mounts against the
+// committed volume type. A flip alone cannot prove that all guests remounted.
+// One run per volume: the row is claimed
 // with an upsert that only replaces a finished or stale run, and the engine's
 // move lease (leader_lease, drive-to-shared:<id>) still keeps an admin batch
 // and a user run of the same volume apart.
