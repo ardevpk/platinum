@@ -139,7 +139,7 @@ export interface SweepIO {
    * when the reach cannot be read whole (the org's sweep aborts).
    */
   sharedReach?(v: SweepVolume): AsyncIterable<Buffer>;
-  /** Packs the sweep deleted for good (the chunk catalog drops their rows). */
+  /** Packs the sweep quarantined or deleted (the chunk catalog drops their rows). */
   forgetPacks?(shas: string[]): Promise<void>;
   /** Held inline metadata and pending blocks: live whatever the walk saw. Small. */
   held(): Promise<Iterable<string>>;
@@ -2145,6 +2145,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           alive();
           const shard = prefixes[i]!;
           const sizes = new Map<string, number>();
+          const gonepacks: string[] = [];
           const justQuarantined = new Set<string>();
           const quarantine = async (c: { key: string; kind: ObjKind; sha: string; mtimeMs: number }) => {
             const tk = io.trashKey(c.kind, c.sha);
@@ -2179,6 +2180,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
               return;
             }
             if (st) await io.del(c.key);
+            // A dedup hit here would copy the entire pack back out of trash.
+            // Only forget it after the writer recheck and successful removal.
+            if (c.kind === 'packs') gonepacks.push(c.sha);
             justQuarantined.add(tk);
             counters.quarantined++;
           };
@@ -2188,7 +2192,6 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           // kinds run side by side: each kind's list, quarantine and trash
           // pass is the serial one, only the round trips overlap.
           const sizesOf = new Map<ObjKind, Map<string, number>>();
-          const gonepacks: string[] = [];
           await eachLimit(kinds, opts.kindParallel ?? 3, async (kind) => {
             const ks = new Map<string, number>();
             sizesOf.set(kind, ks);
