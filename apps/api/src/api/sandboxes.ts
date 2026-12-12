@@ -97,7 +97,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
-  newBurstSpread, settleBurstSpread, lastSpreadHost,
+  newBurstSpread, settleBurstSpread, lastSpreadHost, noteCreateArrival,
   type CapacityReconcileDeferral, type ReservedHostFacts,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
@@ -6727,10 +6727,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // placeholders (v3); any other the header-mode floor (v2).
     const minSecretPolicyV = requiredSecretsWireV(attachSet.map((r) => (r.secret.mode === 'placeholder' ? 'placeholder' : 'header')));
     // THE BURST-SPREAD PICK (org setting schedBurstSpread, off by default;
-    // scheduler.ts reserveSpread). Decided once per create. While on, this
+    // scheduler.ts reserveSpread; flags.sched_burst_spread_adaptive takes it
+    // only for a create that arrived while another of its org was in flight,
+    // noteCreateArrival; its end() runs in the spawn transaction's finally below). Decided once per create. While on, this
     // create's placements count in each host's depth for every later pick of
     // this process until it settles below: when its spawn transaction ends.
-    const burstSpread = schedBurstSpreadEnabled(auth.orgId) ? newBurstSpread() : null;
+    const arrival = noteCreateArrival(auth.orgId);
+    const burstSpread = schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread() : null;
     // PER-ORG RAM OVERCOMMIT (org setting ramOvercommit, unset = 1; scheduler.ts
     // ramOvercommitOf). Decided once per create, so the early reservation, the
     // in-transaction placement and the refusal's diagnosis judge the same line.
@@ -8123,6 +8126,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // A transaction that may have committed settles as committed now: a later
       // read counts that host command only if it exists.
       settleBurstSpread(burstSpread, !spawnTxBegan || keyOnlyTransaction ? null : lastSpreadHost(burstSpread));
+      // Its spawn transaction is over, committed or not: no longer in flight for the next create's burst test.
+      arrival.end();
       if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
       else if (early && !earlyKept) console.warn(`[spawn] reservation on ${early.id} kept after a spawn transaction threw; the reconciler's recompute settles it`);
     }
