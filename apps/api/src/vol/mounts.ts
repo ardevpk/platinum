@@ -2074,10 +2074,10 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
  * carries the work RPO. An exclusive mount runs git semantics whatever the
  * volume's sync mode (volMountPayload sends it no drive sync or drive log).
  */
-export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }, syncMode?: string | null): boolean {
+export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }, _syncMode?: string | null): boolean {
   if (row.readOnly || row.subPath) return false;
-  if (row.exclusive === true) return true;
-  return row.mountPath === '/' && syncMode !== 'drive';
+  // An existing data volume used as a root keeps its stored sync mode.
+  return row.exclusive === true || row.mountPath === '/';
 }
 
 /**

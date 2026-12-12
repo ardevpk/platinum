@@ -355,11 +355,17 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
     type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
+    mode: { type: 'string', description: 'Deprecated alias for --type block. New block volumes always sync as drives.' },
     ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
-    const type = args.type as string | undefined;
+    let type = args.type as string | undefined;
     if (type !== undefined && type !== 'sharedfs' && type !== 'block') throw new CliError('--type must be sharedfs or block');
+    if (args.mode !== undefined) {
+      if (args.mode !== 'drive' && args.mode !== 'git') throw new CliError('Invalid --mode. Use --type block.');
+      if (type === 'sharedfs') throw new CliError('--mode cannot be combined with --type sharedfs');
+      type = 'block';
+    }
     const src = args.bucket ? await sourceFromArgs(args) : undefined;
     const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), {
       ...(type ? { type } : {}), ...(src ? { source: src } : {}),
