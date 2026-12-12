@@ -632,9 +632,10 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: opts.cache ? CACHE_VOLUME_KIND : 'volume', state: 'available',
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null,
-        // A root disk keeps its source's value, for a control plane from
+        // A root fork always uses the root marker, even when its source was a
+        // data volume used as a boot disk. This also protects peers from
         // before mounts.ts singleWriterMount read the mount path (rootVolume.ts).
-        syncMode: opts.root ? (src.syncMode ?? 'git') : SYNC_MODE,
+        syncMode: opts.root ? 'git' : SYNC_MODE,
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // Format 2 whatever the source's format. The head shares the
         // source's blocks: recipes, or a format 1 source's whole blocks,

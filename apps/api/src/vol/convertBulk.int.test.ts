@@ -24,7 +24,7 @@ async function makeVolume(o: MakeOpts): Promise<{ volId: string; imageSha: strin
   const bytes = o.bytes ?? GIB;
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, durable_seq, sync_mode, mount_path, forked_from_volume_id)
            VALUES (${volId}, ${o.org}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, ${bytes}, ${FP}, ${o.format ?? 1},
-                   1, ${o.durable === false ? 0 : 1}, ${o.syncMode ?? 'git'}, ${o.mountPath ?? null}, ${o.fork ? 'vol_parent' : null})`;
+                   1, ${o.durable === false ? 0 : 1}, ${o.syncMode ?? (o.mountPath === '/' ? 'git' : 'drive')}, ${o.mountPath ?? null}, ${o.fork ? 'vol_parent' : null})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${headId}, ${volId}, ${o.org}, 1, true, 'init', 'system', ${imageSha}, ${sha('e')}, ${bytes}, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${headId} WHERE id = ${volId}`;

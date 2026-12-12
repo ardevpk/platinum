@@ -2309,7 +2309,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const enq = prepared!.sharedfs
         ? await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: SHARE_ATTACH_OP, payload: sharedfsAttachPayload(asInserted) } as any, tx)
         : await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: 'volume.mount', payload: { sandboxId: sbx.id, mount: volMountPayload(asInserted, prepared!.commit,
-            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), volumeFormat(prepared!.vol)) } } as any, tx);
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), volumeFormat(prepared!.vol), prepared!.vol.durability, prepared!.vol.mountPath) } } as any, tx);
       const cmd = enq.id;
       const checks = [...beside.queries, ...release, ...(writers?.queries ?? []), ...images.queries];
       const nb = beside.queries.length;

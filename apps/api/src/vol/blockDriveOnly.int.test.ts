@@ -6,8 +6,8 @@
 // mount is sent the drive payload (synced into, change log), a commit is
 // "save now", a head move sends the mount a volume.sync, health answers, and
 // DELETE with missing_ok removes it. A fork is drive, and a mount pinned to a
-// ref works on a drive volume. The sync_mode column is data only: a row
-// still marked 'git' mounts and syncs the same way. The test plays the host;
+// ref works on a drive volume. The database fences late Git writes
+// without rejecting root disks. The test plays the host;
 // object copies are stubbed.
 process.env.PT_S3_BUCKET ??= 'block-drive-only-test';
 process.env.PT_S3_ENDPOINT ??= 'http://127.0.0.1:9';
@@ -185,26 +185,24 @@ for (const [label, body] of [['{"sync_mode":"git"}', '{"sync_mode":"git"}'], ['{
 }
 
 /**
- * A volume as one made before every block volume was drive, in `mode` (default git): an init
- * head, no mounts. Its size is the org's new-volume size, so a fork of it is
+ * A block volume with an init head and no mounts. Its size is the org's new-volume size, so a fork of it is
  * not grown (service.ts forkVolume) and only copies (stubbed here).
  */
-async function legacyVolume(mode: 'git' | 'drive' = 'git'): Promise<{ id: string; name: string; head: string }> {
+async function legacyVolume(root = false): Promise<{ id: string; name: string; head: string }> {
   const { volLimits } = await import('../config');
   const bytes = volLimits(ORG).volNewGiB * 1073741824;
   const id = newVolumeId();
-  const name = `onemode-legacy-${mode}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const name = `onemode-legacy-${root ? 'root' : 'drive'}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const head = newCommitId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
-             gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${ORG}, ${name}, 'vol', 'vold', 'volume', 'available', ${bytes / 1073741824}, ${bytes}, ${fp}, ${hostId}, 2, 1, ${mode})`;
+             gateway_host_id, vol_format, commit_seq, sync_mode, mount_path)
+           VALUES (${id}, ${ORG}, ${name}, 'vol', 'vold', 'volume', 'available', ${bytes / 1073741824}, ${bytes}, ${fp}, ${hostId}, 2, 1, ${root ? 'git' : 'drive'}, ${root ? '/' : null})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, ${bytes}, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
   return { id, name, head };
 }
-const legacyGitVolume = () => legacyVolume('git');
 
 dbTest('POST makes a drive block volume whatever sync_mode says; "git" or junk is never a 400', async () => {
   const stamp = Date.now().toString(36);
@@ -233,8 +231,8 @@ dbTest('a row inserted without sync_mode gets the column default, drive', async 
   expect((await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode).toBe('drive');
 }, 30_000);
 
-dbTest('a fork of a git volume is drive', async () => {
-  const src = await legacyGitVolume();
+dbTest('a data fork of a root volume is drive', async () => {
+  const src = await legacyVolume(true);
   const r = await json('POST', `/v1/volumes/${src.name}/fork`, JSON.stringify({ name: `${src.name}-f` }));
   expect(r.status, await r.clone().text()).toBe(201);
   const f = await r.json() as any;
@@ -243,7 +241,7 @@ dbTest('a fork of a git volume is drive', async () => {
 }, 60_000);
 
 dbTest('a mount pinned to a ref of a drive volume shows its commit, and a head move passes it over', async () => {
-  const { id, name, head } = await legacyVolume('drive');
+  const { id, name, head } = await legacyVolume();
   const { sbx, payload } = await mount(name, { read_only: true, ref: head });
   expect(payload.mount.readOnly).toBe(true);
   expect(payload.mount.view).toBeUndefined();
@@ -252,16 +250,23 @@ dbTest('a mount pinned to a ref of a drive volume shows its commit, and a head m
   await remove(name, id);
 }, 120_000);
 
-dbTest('a row still marked git mounts and syncs as a drive: the column is data only', async () => {
-  const { id, name } = await legacyGitVolume();
-  // Opened by PUT with any mode: the same volume, never a 409.
-  for (const body of ['{"sync_mode":"drive"}', '{"sync_mode":"git"}', '{}']) {
-    const r = await json('PUT', `/v1/volumes/${name}`, body);
-    expect(r.status).toBe(200);
-    expect((await r.json() as any).id).toBe(id);
+dbTest('the drain guard rejects stale Git writes including when a root becomes a data volume', async () => {
+  const data = await legacyVolume();
+  const root = await legacyVolume(true);
+  for (const id of [data.id, root.id]) {
+    await expect(Promise.resolve(pg`UPDATE volumes SET mount_path = NULL, sync_mode = 'git' WHERE id = ${id}`)).rejects.toMatchObject({
+      code: '23514', constraint_name: 'volumes_block_drive_ck',
+    });
   }
-  const { sbx, payload } = await mount(name);
-  expectDrivePayload(payload);
-  expect(await headMoves(id, sbx)).toBe(1);
-  await remove(name, id);
+  const recovery = await mount(root.name, { read_only: true });
+  expect(recovery.payload.mount.view).toBeUndefined();
+  expect(await headMoves(root.id, recovery.sbx)).toBe(0);
+  // Format 1 data stays readable. A root mount of a data volume must never
+  // receive a background sync, even without a root marker on the volume.
+  await pg`UPDATE volumes SET vol_format = 1 WHERE id = ${data.id}`;
+  const { sbx, payload } = await mount(data.name);
+  expect(payload.mount.drive).toBe(true);
+  expect(payload.mount.policy.format).toBeUndefined();
+  await pg`UPDATE volume_mounts SET mount_path = '/' WHERE volume_id = ${data.id}`;
+  expect(await headMoves(data.id, sbx)).toBe(0);
 }, 120_000);

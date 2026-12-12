@@ -65,11 +65,11 @@ async function enqueueStale(where: ReturnType<typeof sql>, holdInFlight = false)
        AND m.unmounted_at IS NULL AND m.state = 'mounted'
        -- A shared-volume attachment has no device of its own to catch up.
        AND m.share_effective IS DISTINCT FROM 'node'
-       -- An exclusive mount is the head's one writer: it is never synced into.
-       AND NOT m.exclusive
+       -- A root or exclusive mount is the only writer, even on a drive volume.
+       AND NOT m.exclusive AND m.mount_path <> '/'
        -- A mount pinned to a ref shows that commit, never the head.
        AND m.pinned_commit_id IS NULL
-       AND v.mount_path IS DISTINCT FROM '/' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
+       AND v.fs_type = 'block' AND v.mount_path IS DISTINCT FROM '/' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${DRIVE_SYNC_MIN_VOL_V}
        AND COALESCE(m.sub_current_commit_id, m.mounted_commit_id) IS DISTINCT FROM v.head_commit_id
        AND m.last_commit_id IS DISTINCT FROM v.head_commit_id
