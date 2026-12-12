@@ -637,9 +637,8 @@ func TestConversionRestoresMetadata(t *testing.T) {
 	}})
 	r.must(err)
 	for _, p := range []string{"d", "d/private", "d/link"} {
-		e, err := g.Lookup(r.ctx, r.org, r.vol, out.Commit, p)
+		f, err := g.Stat(r.ctx, r.org, r.vol, out.Commit, p)
 		r.must(err)
-		f := fileEntry(e)
 		if p == "d" && (f.Mode != 0o700 || f.Mtime != 1700000000456) ||
 			p == "d/link" && (f.SymlinkTarget == nil || *f.SymlinkTarget != "private" || f.Mtime != 1700000000123) ||
 			p == "d/private" && (f.Mode != 0 || f.Nlink != 1) {

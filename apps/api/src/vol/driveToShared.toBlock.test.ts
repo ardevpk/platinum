@@ -103,6 +103,22 @@ describe('blockPass', () => {
     expect(s.fps.size).toBe(3);
   });
 
+  test('replaces a changed symlink and removes stale links before restoring the parent', async () => {
+    const f = fakes([
+      { path: 'a', type: 'dir' },
+      { path: 'a/link', type: 'symlink', target: '../new' },
+    ], [
+      { path: 'a', type: 'dir', size: 0, mtime: 1000, mode: 0o755 },
+      { path: 'a/link', type: 'symlink', target: '../old', size: 6, mtime: 1000 },
+      { path: 'a/stale', type: 'symlink', target: 'old', size: 3, mtime: 1000 },
+    ]);
+    await blockPass('vol_x', f.sides, f.head(), undefined, never, 2);
+    expect(f.ops).toEqual([[{ op: 'remove', path: 'a/stale', recursive: true }], [
+      { op: 'restore_symlink', path: 'a/link', target: '../new', mtime: 1000 },
+      { op: 'restore_attrs', path: 'a', mode: 0o755, mtime: 1000 },
+    ]]);
+  });
+
   test('a hard link introduced on the last pass refuses the move before any writes', async () => {
     const f = fakes([
       { path: 'h1', type: 'file', body: bytes(10, 3), ino: 7, fp: '7.2' },

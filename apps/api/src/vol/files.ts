@@ -190,14 +190,15 @@ export const diffChangeOut = (c: any): DiffChangeApi => ({
  * gateway from the two commits' indexes (no file data is read). One page,
  * sorted by path; `cursor` is the last path of the previous page.
  */
-export async function diffCommits(vol: VolumeRecord, from: CommitRecord, to: CommitRecord, q: { path: string; limit: number; cursor?: string }) {
+export async function diffCommits(vol: VolumeRecord, from: CommitRecord, to: CommitRecord, q: { path: string; limit: number; cursor?: string; conversion?: boolean }) {
   const r = await gatewayCall(vol, 'GET', 'diff', {
     query: {
-      ...refQuery(refOf(from), 'from'), ...refQuery(refOf(to), 'to'),
+      ...refQuery(refOf(from), 'from'), ...refQuery(refOf(to), 'to'), conversion: q.conversion ? '1' : undefined,
       path: apiPath(q.path), limit: String(q.limit), cursor: q.cursor || undefined,
     },
   });
   return {
+    ...(q.conversion ? { conversion: r?.conversion === true } : {}),
     from_commit_id: from.id, to_commit_id: to.id,
     changes: ((r?.changes ?? []) as any[]).map(diffChangeOut),
     next_cursor: (r?.nextCursor ?? null) as string | null,

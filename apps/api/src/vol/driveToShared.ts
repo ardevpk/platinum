@@ -554,7 +554,8 @@ async function deltaPlan(vol: VolumeRecord, from: CommitRecord, at: CommitRecord
   const dst: TreeEntry[] = [];
   let cursor: string | undefined;
   for (;;) {
-    const page = await retrying(() => diffCommits(vol, from, at, { path: '', limit: 10_000, cursor }));
+    const page = await retrying(() => diffCommits(vol, from, at, { path: '', limit: 10_000, cursor, conversion: true }));
+    if (!page.conversion) return null; // Old gateways omit directory-only timestamp changes.
     for (const c of page.changes) {
       const rel = (p: string) => p.replace(/^\/+/, '');
       if (c.after) requireBlockMetadata(c.after, c.path);
@@ -1485,7 +1486,8 @@ function blockSides(vol: VolumeRecord): BlockSides {
   return {
     files: sfsFiles,
     async manifest(id, path, at, signal) {
-      return (await callSharedFiles('GET', id, 'stat', { path, at, blocks: true }, { signal })).json();
+      const response = await callSharedFiles('GET', id, 'stat', { path, at, blocks: true }, { signal });
+      return response.json() as ReturnType<NonNullable<BlockSides['manifest']>>;
     },
     block: gatewayVolumeSide(vol.id, vol.orgId, AUTHOR),
     async mutate(ops) {
