@@ -15,6 +15,7 @@ import (
 
 // DiffMeta is one side of a change.
 type DiffMeta struct {
+	Nlink uint32 `json:"nlink"`
 	Type  string `json:"type"`
 	Size  uint64 `json:"size"`
 	Mode  uint32 `json:"mode"`
@@ -50,7 +51,7 @@ func diffMeta(e *volimg.Entry) *DiffMeta {
 	if e.Type == volimg.TypeDir {
 		size = 0
 	}
-	return &DiffMeta{Type: typeName(e.Type), Size: size, Mode: e.Mode & 0o7777, Mtime: e.MtimeNs / 1_000_000}
+	return &DiffMeta{Nlink: e.Nlink, Type: typeName(e.Type), Size: size, Mode: e.Mode & 0o7777, Mtime: e.MtimeNs / 1_000_000}
 }
 
 // hidden paths never appear in a diff: the root itself (its times move with

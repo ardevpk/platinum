@@ -1,6 +1,6 @@
 {
-  "id": "4f8d72f8-92fc-4e1d-9c3e-06ca038eb6ca",
-  "prevId": "49901091-7a51-4b0f-a865-ab6f9aad4630",
+  "id": "d3767644-5be7-441a-8a9a-8b3a05ac256c",
+  "prevId": "8f0cf412-0497-4da0-83c8-46773c2d24ca",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -27650,6 +27650,119 @@
       },
       "isRLSEnabled": false
     },
+    "public.volume_convert_runs": {
+      "name": "volume_convert_runs",
+      "schema": "",
+      "columns": {
+        "volume_id": {
+          "name": "volume_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "target": {
+          "name": "target",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "result": {
+          "name": "result",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "step": {
+          "name": "step",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "detail": {
+          "name": "detail",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "live_mounts": {
+          "name": "live_mounts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pause_ms": {
+          "name": "pause_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_by": {
+          "name": "created_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "started_at": {
+          "name": "started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "heartbeat_at": {
+          "name": "heartbeat_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "finished_at": {
+          "name": "finished_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "volume_convert_runs_volume_id_volumes_id_fk": {
+          "name": "volume_convert_runs_volume_id_volumes_id_fk",
+          "tableFrom": "volume_convert_runs",
+          "tableTo": "volumes",
+          "columnsFrom": [
+            "volume_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.volume_directory": {
       "name": "volume_directory",
       "schema": "",
@@ -28663,6 +28776,58 @@
           "value": "\"volume_mounts\".\"state\" in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')"
         }
       },
+      "isRLSEnabled": false
+    },
+    "public.volume_move_recovery": {
+      "name": "volume_move_recovery",
+      "schema": "",
+      "columns": {
+        "volume_id": {
+          "name": "volume_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "slots": {
+          "name": "slots",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "frozen": {
+          "name": "frozen",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "started_at": {
+          "name": "started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "volume_move_recovery_volume_id_volumes_id_fk": {
+          "name": "volume_move_recovery_volume_id_volumes_id_fk",
+          "tableFrom": "volume_move_recovery",
+          "tableTo": "volumes",
+          "columnsFrom": [
+            "volume_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.volume_node_replicas": {
