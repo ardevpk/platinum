@@ -71,7 +71,7 @@ export async function convertRefusal(vol: VolumeRecord, to: ConvertTarget): Prom
   if (!c) return null;
   switch (c.code) {
     case 'not_drive_mode':
-      return new VolConflict(409, 'not_drive_mode', 
+      return new VolConflict(409, 'not_drive_mode',
         `volume ${vol.name} is in legacy git sync mode. Detach it from all sandboxes and wait for Platinum to move it to drive mode before retrying.`,
         { sync_mode: vol.syncMode });
     case 'own_retention':
