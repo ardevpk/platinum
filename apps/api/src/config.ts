@@ -200,6 +200,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   'maxRunners',
   // Volumes v1 tier bundle (volLimits below).
   'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  // Shared volumes: the org's write ops per second at each metadata service (sfsOrgWriteOps).
+  'sfsWriteOpsPerSec',
   // Runners: the longest one job of the org may run, in minutes (runnerJobLimitMs).
   'runnerMaxJobMinutes',
   // API runner VMs (POST /v1/sandboxes {runner}): live ones at once, vCPUs per VM,
@@ -229,7 +231,7 @@ const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePe
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'scratchDisk', 'ptxp']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'scratchDisk', 'ptxp']);
 
 // Per-org decisions that are a boolean and nothing else, and only mean anything
 // on one org (never in a tier bundle). residentialProxy grants or refuses the
@@ -284,7 +286,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browserFastClaim: one org's warm-pool claims take fewer database round trips (browserFastClaimEnabled).
 // inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
 // completePipelined: a host's running report of one org's create, restore or start commits in one round trip (completePipelinedEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined']);
+// deleteSettleAfterAnswer: one org's DELETE /v1/sandboxes/:id answers before its billing settlement finishes (deleteSettleAfterAnswerEnabled).
+// completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -321,6 +325,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Live runner VMs one org may have at once (orgMaxRunners).
   'maxRunners',
   'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  'sfsWriteOpsPerSec',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
   'volAsyncIndex', 'volRpo',
@@ -381,6 +386,12 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'apiKeyAuthOneRead',
   // A host's running report of one org's create/restore/start commits in one round trip: hosts.complete_pipelined, completePipelinedEnabled().
   'completePipelined',
+  // One org's sandbox DELETE answers before its billing settlement finishes: flags.delete_settle_after_answer, deleteSettleAfterAnswerEnabled().
+  'deleteSettleAfterAnswer',
+  // The same for one org's clone or create from a snapshot: hosts.complete_pipelined_clone, completePipelinedCloneEnabled().
+  'completePipelinedClone',
+  // One org's warm forks that are not browsers stop with their memory: flags.sandbox_fork_stop_keeps_memory, stopKeepsForkMemoryOrgs().
+  'stopKeepsForkMemory',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // API runner VMs: one org's caps and free minutes (apiRunnerCaps, apiRunnerFreeMinutes).
@@ -1331,6 +1342,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   'storage.orphan_template_dir_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete prod/templates/<tpl>/ objects whose template row no longer exists, once every object is older than storage.orphan_template_dir_min_age_days. Home region only (the catalogue is global). Measured 2026-11-05: 8,132 dirs, 7.4 GB.' },
   'storage.leak_reap_max_objects_per_pass': { type: 'number', default: 200, min: 1, max: 100000, category: 'storage', description: 'The most S3 objects ONE storage-leak reaper may delete in one hourly pass when its mode is apply. Small on purpose, so turning a reaper on can never delete in bulk by surprise: read a dry_run plan, apply with this cap, check, then raise it.' },
   'storage.orphan_template_dir_min_age_days': { type: 'number', default: 14, min: 2, max: 365, category: 'storage', description: 'Days every object of a row-less template directory must be old before storage.orphan_template_dir_reap may delete it.' },
+  // The DPA's 90-day deletion of an archived org (orgErasure.ts), run by the
+  // region leader every 10 minutes. off (the shipped default) reads nothing;
+  // dry_run records per org what it would erase (org_erasures.remaining, one
+  // log line per org) and deletes nothing; on erases. IRREVERSIBLE: rows and
+  // objects are deleted, not soft-deleted. The 30-day return window is a
+  // constant in the code, not a knob.
+  'storage.org_erasure': { type: 'string', default: 'off', validate: validatePlatformSweepMode, category: 'storage', description: 'off | dry_run | on (default off). Erase the customer data of every org archived (org_tombstones) at least 30 days ago, so that it is gone by day 90 (DPA Section 6): sandboxes and every stored copy (disks, archives, backups, snapshot generations, durable snapshots), volumes and their objects, templates, browsers, profiles and recordings, secrets, webhooks, API keys, apps, runner data, invitations and memberships. Billing records, the audit log and the tombstone are kept. dry_run records what it would erase in org_erasures and the log and deletes nothing. Also, while on, three expiries that apply to every org: the CAS chunks-trash purge (as flags.cas_trash_purge_enabled), the objects of sandboxes hard-deleted at least 30 days ago that nothing reaped (tarball, manifests, every snapshot generation; from the deletion ledger, hourly, at most storage.org_erasure_leak_objects_per_hour objects, and in dry_run a listed plan in region_state org_erasure.leaks), this region\'s copies of templates whose row is gone, and a daily orphan-backup scan and reap (30 days after an orphan is first seen). Read every pass, in every region.' },
+  'storage.org_erasure_leak_objects_per_hour': { type: 'number', default: 2000, min: 1, max: 1000000, category: 'storage', description: 'The most objects the org erasure\'s hourly sweep of hard-deleted sandboxes\' leftovers (orgErasure.ts rowlessSandboxSweep: tarball, manifests, snapshot generations, 30 days after the hard delete) may delete in one pass, counting only objects that exist. Its dry_run lists the same objects into a plan in region_state org_erasure.leaks. Start small, read the plan and the log, then raise it.' },
+  'storage.org_erasure_orgs_per_pass': { type: 'number', default: 5, min: 1, max: 100, category: 'storage', description: 'The most archived orgs one storage.org_erasure pass (every 10 minutes, per region) works on. Each org takes bounded work per pass (200 sandboxes, 2,000 objects, 5,000 rows per table) and resumes on the next.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
@@ -1402,7 +1422,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   'db.background_pool': { type: 'boolean', default: false, category: 'flags', description: 'PERF: statements a timer, sweeper or leader loop sends from outside any request go to a small background pool (db/lane.ts, db/client.ts syncBackgroundPool) instead of the request pool, where they queued users behind them. Off: everything as before. Takes effect within one config refresh.' },
   'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
+  'flags.browser_proxy_prestart': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a platform browser template is captured with its CDP proxy already started and parked (image.ts PROXY_PRESTART, guest/cdp-proxy.cjs): a create restored from it has its proxy listening within milliseconds of the release instead of starting node beside Chromium. us-east 2026-12-11: restore end to proxy listening ~350 ms of a cold create. Takes effect at each browser template capture (seedBaker builder env); captures made with it off keep starting the proxy after the release. Off: as before.' },
+  'flags.browser_template_densify': { type: 'boolean', default: false, category: 'flags', description: 'PERF: the platform browser templates (no org, so templateDensify never reached them) get a dense rootfs on each host after their capture (host-agent densify.go, O_DIRECT). Prod 2026-12-11: the headless template rootfs had 2,338 extents, one reflink took 144 ms against 4 ms dense, and a browser burst on one us-east host queued restores to clone= p95 1,727 ms. Costs up to 10 GiB of disk per browser template per host. Captures made before it was on stay sparse until their next capture. Off: browser captures stay sparse as before.' },
   'flags.spawn_fewer_round_trips': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create, clone or fork takes fewer sequential database round trips (prod: ~20 ms each). (1) The credit gate\'s ADMIT answer is reused per org (creditGateCache.ts), aged from when its query was SENT and never past 2 s of that, end to end (the create\'s p_credit re-check included; the same 2 s a create already reused its own answer for), refreshed in the background once it is 1 s old; a refusal or a failed lookup is never kept. An org that runs out, is suspended (postpaid orgs too) or is deleted is refused within 2 s on every control plane, and at once on the one that wrote the suspension, tombstone or postpaid change. (2) A create\'s template lookup is refreshed in the background once its 5 s cache entry is half way, so steady traffic stops paying the miss; no entry is ever served past 5 s, as before. (3) A create placed by an early reservation takes the host facts (region, snapshot presence, policy versions, pool) from the reservation statement\'s RETURNING instead of re-reading the host in its transaction, draws its vsock cid without a probe (the unique index and the retry arbitrate, as on the plain path) and leaves a name collision to the unique index (409 name_taken, as on the plain path). (4) The create response\'s region comes from the facts the create already holds instead of a read after COMMIT. (5) Clone and fork, once the source is loaded and authorised, send their pre-transaction reads together (each still judged at its place, in the same order; none for a memory fork), and their insert transaction in two flights: the spawn lock with the locked pool count, then the child row, its host command (built without re-reading the row it inserts) and its billing anchor with COMMIT; the first vsock cid without a probe, as in (3). (6) A create with an image reads its inline template (`inline-<hash>`) beside the credit gate instead of after it (the gate still refuses first), and keeps a READY one per org and name for 5 s from when its read was sent (api/templates.ts, THE INLINE LOOKUP CACHE); a kept answer is re-checked by the by-id template lookup the create makes anyway, and one gone, not ready or redirected since is read again, uncached; a delete in the same process drops it at once. OFF (default) = every one of these exactly as before. Per org: limits.org_overrides[org].spawnFewerRoundTrips (true/false) wins over this for that org.' },
+  'flags.delete_settle_after_answer': { type: 'boolean', default: false, category: 'flags', description: 'PERF: DELETE /v1/sandboxes/:id answers once its own work is durable, not once the billing settlement behind it has run (api/sandboxes.ts, deleteSettlement.ts). Before it answers, as always: the row is tombstoned (deleted_at set, state stopping or deleted) with its secret bindings revoked and the host\'s sandbox.delete command queued, all in one COMMIT, so the sandbox stops counting against the org\'s pool and quotas and can never run again; and its sandbox.delete audit row is committed. What moves behind the answer is the terminal billing settlement, which already runs on the same connection right after that COMMIT: its interval still ends at deleted_at (fixed by the tombstone, not by when it runs), its fallback finalizer still runs when the one-batch settlement does not apply, and a failure is still left to the reconciler\'s close-out, as it is today; none of it was ever part of the answer (a failed settlement answered 200 too). The audit row goes first in that post-COMMIT batch instead of last, so the answer waits for it and not for the settlement. A shutdown waits for settlements still running (drainDeleteSettlements). Prod 2026-12-11: the settlement was >=100 ms of the EU DELETE (p50 160 ms) and >=48 ms of the us-east one (p50 94 ms). Only the accumulator settlement (billing.write_mode accumulators, the org\'s own caller); any other delete is as before. OFF (default) = every DELETE exactly as before. Per org: limits.org_overrides[org].deleteSettleAfterAnswer (true/false) wins over this for that org.' },
   'flags.api_key_auth_one_read': { type: 'boolean', default: false, category: 'flags', description: 'PERF: an API key whose cached row has expired (the per-process credential cache, authCache.ts, 30 s) is read with its creator\'s membership and ban state in ONE statement (api_keys LEFT JOIN bauth_member, bauth_user) instead of three in a row (prod: ~14 ms each, on every key once per 30 s per control plane, holding an auth slot and a request-pool connection). The three rows land in the same cache entries the three reads filled, with the same TTLs; one is not stored when any credential eviction ran while the statement was out (authCache.ts note 3a). Revocation, expiry, membership removal and a ban are judged exactly as before, from the same rows. OFF (default) = the three reads, as before. Per org: limits.org_overrides[org].apiKeyAuthOneRead (true/false) wins over this, from the second read of a key in a process (the first read of a key does not know its org yet and follows this flag).' },
   'flags.sched_burst_spread': { type: 'boolean', default: false, category: 'flags', description: 'A burst of creates spreads over the fleet (scheduler.ts reserveSpread): placement reads every candidate host with its ranking keys, then chooses in the control plane, counting in each host\'s in-flight depth the creates this process has placed there whose host commands are not committed yet, and reserves the chosen host with the same gates and atomic capacity re-check. Locality still ranks first and the RAM/CPU lottery still breaks ties. OFF = placement is the one-statement pick as before, which a burst that arrives within one spawn transaction places on the lottery alone (Dev: 19 of 20 creates on one host). Costs one extra read per create while on, and an org that has it skips the collapsed terminal create path. Per org: limits.org_overrides[org].schedBurstSpread (true/false) wins over this for that org\'s creates.' },
   'flags.org_ram_overcommit': { type: 'boolean', default: true, category: 'flags', description: 'Kill switch for the per-org RAM overcommit (limits.org_overrides[org].ramOvercommit, a factor 1-2, unset for every org by default). While on, a create of an org with the factor may place on a host while ram_allocated_mb + its ram_mb <= ram_total_mb x the host\'s RAM ratio x the factor; every other org, and every other placement path, keeps factor 1. Only that room check changes: the sandbox is still booked and billed at its full ram_mb, and the measured memory gates (overcommit.host_ram_refuse_pct, overcommit.vm_slice_refuse_pct) still refuse a host for every create. OFF = every org is placed at factor 1, whatever its override says.' },
@@ -1414,11 +1437,17 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.archive_tarball_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive-tarball reaper DELETE prod/archives/<id>.tar.zst for archived sandboxes that carry complete, current snap_refs. OFF is a hard stop, not a dry run — the reaper returns without listing. Deletion is IRREVERSIBLE: the bucket has no lifecycle rule and versioning was never enabled, so the tarball is the only copy unless the refs restore. Every host must advertise unarchiveRefsV >= the CP constant first; the reaper refuses the whole fleet otherwise. Turn on only after reading a dryRun plan. Coupled to chunks-trash retention — see archiveTarballReap.ts.' },
   'flags.archive_drop_memory': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive memory drop (archiveMemoryDrop.ts) stop referencing the guest-RAM image (memory.manifest) of archived sandboxes older than storage.archive_drop_memory_after_days, so the CAS chunk sweep reclaims it. Such a box then unarchives DISK-ONLY: its rootfs is restored from the CAS and cold-booted, and its processes and in-memory state are gone. Measured 2026-11-05: ~35 TB of the 46 TB live chunk set is RAM of archived boxes; 16 unarchives against 4,913 archives in 7 days. OFF is a hard stop: the pass returns before any query. On, it still writes nothing while storage.archive_drop_memory_dry_run is true (the default) — it only logs which rows it would change. Needs every host at unarchiveRefsV >= 2; at most storage.archive_drop_memory_per_pass rows per 10-minute pass; each row only after its descriptor, rootfs manifest and sidecar answer in S3. The dropped key is kept on the row (snap_refs_mem_dropped_key): POST /internal/admin/archive-memory/restore puts it back while its chunks still exist (turn this flag off first). Tarballs and backups of a disk-only row are kept.' },
   'flags.archived_backup_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the storage-reclaim loop DELETE prod/backups/<id>.tar.zst for ARCHIVED sandboxes that carry complete, current snap_refs which resolve in S3. The backup is the third copy of an archived box (tarball and CAS refs are the other two) and no automatic path reads it; only an explicit restore-from-backup would, and that is a cold boot from an older rootfs. Measured 2026-09-29: 52.2 TiB. Deletion is IRREVERSIBLE (no lifecycle, no versioning). Same fleet gate as flags.archive_tarball_reap_enabled. A row without refs keeps its backup.' },
-  'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
+  'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. Also on while storage.org_erasure is on. PT_CAS_TRASH_PURGE=1/0 overrides both.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
-  'flags.fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A browser (its sandbox is a warm fork, restored from the browser template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only, so its resume restores memory (Chromium and its open tabs alive) rather than cold-booting. Browsers only: other warm forks (Kortix pool forks of up to 8 GiB) keep disk-only stops. The host still falls back to disk-only when it cannot confirm the restore finished loading memory, or the fork carries no restore marker. A stop that asks memory "discard" never keeps it. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it.' },
+  'flags.fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A browser (its sandbox is a warm fork, restored from the browser template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only, so its resume restores memory (Chromium and its open tabs alive) rather than cold-booting. Browsers only: other warm forks (Kortix pool forks of up to 8 GiB) keep disk-only stops unless their org has stopKeepsForkMemory (flags.sandbox_fork_stop_keeps_memory). The host still falls back to disk-only when it cannot confirm the restore finished loading memory, or the fork carries no restore marker. A stop that asks memory "discard" never keeps it. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it.' },
+  'flags.guest_srso_microcode': { type: 'boolean', default: false, category: 'flags', description: 'Guests: a cold boot or template capture of a plain sandbox boots its guest kernel with spec_rstack_overflow=microcode (hostCommandPolicy.ts withGuestSrso, host-agent guest_srso.go): on SRSO-affected AMD hosts (Zen 3/4) the guest keeps the IBPB-extending microcode and drops Safe RET, which makes every guest syscall about 3x cheaper (a 512 B read+write pair 880 -> 298 ns on an EPYC 8434P). The guest kernel loses its defence against its own unprivileged processes; the host keeps its own SRSO mitigation and KVM its IBPB between VMs, so isolation between tenants and from the host is unchanged. Never for browsers (a browser sandbox, or the capture of a browser template): Chromium runs as an unprivileged guest user in front of root-only secrets. One org: limits.org_overrides[orgId].guestSrsoMicrocode (true or false wins over this), which reaches that org\'s cold boots and the captures of its own templates; a create that restores a platform template (and a seed-baker pool sandbox) gets the mode that template was captured with, which this flag decides. A capture keeps its mode until it is re-captured: turning this off re-captures nothing (hosts[].metadata.snapshotTemplates[].guestSrso names the captures that carry it). A host without the microcode adds nothing. Only cold boots and captures read it: a running or restored guest keeps the kernel it booted with. Default off.' },
+  'flags.sandbox_fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A warm fork that is not a browser (a sandbox restored from a stateful template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only: its stop answers memory_saved true and its next start resumes its processes (restore "memory") rather than cold-booting the kept disk with every process gone. It costs what any sandbox\'s stop costs: a RAM-size memory image written to the host\'s data disk and uploaded to object storage (a disk-only fork stop writes none), and a stop soon after the restore waits for its background prefault (inside the stop\'s RAM-derived deadline). The host still stops disk-only when it cannot confirm the restore finished loading memory, when the fork carries no restore marker, or on a low data-disk reserve. Browsers keep following flags.fork_stop_keeps_memory. A stop that asks memory "discard", or of a hung guest, never keeps it. Per org: limits.org_overrides[org].stopKeepsForkMemory (true/false) wins over this. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it. OFF (default) = those stops stay disk-only, as before.' },
   'flags.browser_agent_compat': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: compatibility with agent CDP clients such as agent-browser, for every new browser (browsers/image.ts AGENT_COMPAT_ENV, guest/cdp-proxy.cjs AGENT_COMPAT, browsers/service.ts). Three changes, all measured on Dev 2026-12-05 with agent-browser 0.45.0. (1) Input focus: the guest\'s CDP proxy sends Emulation.setFocusEmulationEnabled on a page\'s session just before the first input, screenshot or screencast a client sends there, so a tab that is not in front draws and takes the click at once (off: 5073 ms per click and 3664 ms per screenshot on a tab behind another, Chromium\'s 5 s fallback). The page reads visible and focused while that client is attached, as a tab a person switched to does. (2) Upload paths: DOM.setFileInputFiles naming a path that is not a readable file on the browser\'s machine is answered with an error that says to write the file there first (off: Chromium sets a 0-byte file under that name and answers success). (3) A browser restored from the template\'s image answers its create once Chromium answers a client\'s upgrade (off: the create answers first and the first upgrade waits 1.6-6.5 s for Chromium, past agent-browser\'s 5 s connect deadline). (1) and (2) are not in browsers created with console_events (their relay is byte for byte); restricted browsers refuse uploads by path anyway. Read at each create; a browser keeps what it got. Per-org: limits.org_overrides[orgId].browserAgentCompat = true enables one org while this is off, false disables one org while it is on.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
+  'flags.agents_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL Managed PI (/v1/agents, /v1/sessions): hosted PI agents, one disposable sandbox per session with its messages and files on volumes (agents/, packages/pi-worker, docs/internal/hosted-agents.md). OFF = both namespaces and /agent-worker/v1 404 for every org without a grant. limits.org_overrides[orgId].agents = true turns one org on while this is off; = false turns one org off while this is on. ON = every other org, admins always.' },
+  'agents.provisioner': { type: 'string', default: 'platinum', validate: (v) => (v === 'platinum' || v === 'local' ? null : 'must be platinum or local'), category: 'agents', description: 'Where sessions run. platinum (default): a sandbox per session, built from the agent image with the pi-worker added, on a state volume and a workspace volume. local: a worker process on the control plane host with directories as its volumes, for development and tests only; refused when PT_PRODUCTION=1.' },
+  'agents.test_model_enabled': { type: 'boolean', default: false, category: 'agents', description: 'Let an agent use the scripted test model (model.provider platinum-test, packages/pi-worker/src/testmodel.ts): deterministic turns with no model account, for the dynamic checks on dev and the load lane. OFF (default): such an agent is refused at create and update.' },
+  'agents.worker_api_url': { type: 'string', default: '', category: 'agents', description: 'The control plane URL a session worker calls (/agent-worker/v1). Empty: PT_PUBLIC_API_URL, else https://api.platinum.dev.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'flags.browser_exit_race': { type: 'boolean', default: false, category: 'flags', description: 'Exit race for managed-proxy browsers (browsers/exitRace.ts), and a bounded exit check. On: a POST /v1/browsers with proxy {type: "managed"} and no profile_id asks the residential provider for fresh sessions from the control plane at the start of the create: two at once, two more after 1.5 s if neither answered. Through each it opens CONNECT + TLS to www.cloudflare.com:443 and GETs /cdn-cgi/trace (the exit\'s IP and country). The first answer from the asked country is the browser\'s exit (one from another country only when none from it answered); the others are closed and never used. Its answer is the exit check: exit_ip is always recorded and no lookup runs in the guest. No exit within 4 s fails the create with 502 proxy_exit_unreachable naming the country and what each try saw. It runs beside the restore; the host\'s first grant waits for the winner at most 4.5 s from the create\'s start. A browser from a saved profile keeps the profile\'s exit: its guest runs the lookup and the check side by side, each within 6 s, instead of one after the other with 15 s each. Measured on Dev 2026-12-05 (managed US, emulated with two browsers per race): keeping the faster of two exits cut the first navigation\'s commit p50 1717 -> 1165 ms headless, p90 9085 -> 2153 ms headful. Off (the default): every create keeps its own session and today\'s check. Per-org: limits.org_overrides[orgId].browserExitRace = true enables one org while this is off, false disables one org while it is on.' },
   'flags.browser_bfcache': { type: 'boolean', default: false, category: 'flags', description: 'The back/forward cache for new browsers (browsers/image.ts BFCACHE_ENV): the create puts PT_BROWSER_BFCACHE=1 in the guest env and the supervisor starts Chromium without --disable-back-forward-cache, as stock Chrome runs, so a back or forward to a page that allows it is restored from memory instead of loaded again. Measured on Dev (2 vCPU, the third-party throughput benchmark\'s 50-action session, 30 pairs): every back a restore, the wait after it 402 -> 218 ms, actions/s 2.931 -> 3.014 (paired 1.025, 95% CI 0.995-1.058), p95 session 21.3 -> 19.4 s, each screenshot 311 -> 344 ms; no action failed. Off (the default): every browser starts Chromium with the switches it had before. A browser keeps what it was created with; a warm pool keeps the org\'s browsers with it apart (warmPool.ts poolClass). Per-org: limits.org_overrides[orgId].browserBackForwardCache = true turns one org on while this is off, false turns one org off while it is on.' },
@@ -1437,6 +1466,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.browser_reduced_motion': { type: 'boolean', default: false, category: 'flags', description: 'Reduced motion for new browsers (browsers/guest/cdp-proxy.cjs part 11; the create puts PT_BROWSER_REDUCED_MOTION in the guest env). On: every page and frame of the browser reads prefers-reduced-motion: reduce (the CDP proxy\'s own session sets it before each first document, and a client\'s own value of that one media feature never reaches Chromium), so a page whose CSS honours it stops its endless animations: Wikipedia\'s pulsating dot kept an idle 2 vCPU browser\'s Chromium at 14.5% of a vCPU, 2.65% with it (Dev 2026-12-10, one article open, no client). Page-visible: matchMedia(\'(prefers-reduced-motion: reduce)\') and the CSS media query are true, as for a person who turned animations off in their system, and a client on flat CDP sessions (Playwright\'s, Puppeteer\'s) cannot set it back. Off (the default): every browser as before. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].browserReducedMotion = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.browser_instant_release': { type: 'boolean', default: false, category: 'flags', description: 'Instant release (browsers/service.ts deleteBrowser): DELETE /v1/browsers/:id marks the browser deleted and answers 200 {status: "deleting"} at once, and its sandbox is deleted right after, in the background, through DELETE /v1/sandboxes/:id as before (so its billing ends when it did before: the sandbox delete starts at the same point). A read shows "deleting" until the sandbox is gone, then "deleted"; browser.deleted is recorded once it is. A teardown that did not land (the process stopped, the sandbox delete refused) is retried by the region leader\'s 5-minute browser sweep (retryLostReleases). A persist, recorded or failed browser, a repeated DELETE, and the expiry sweep keep the synchronous delete. Off (the default): every DELETE waits for the sandbox delete and answers "deleted", as before. Per-org: limits.org_overrides[orgId].browserInstantRelease = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.direct_routing_certs': { type: 'boolean', default: false, category: 'flags', description: 'Direct routing certificates (apps/api/src/directCert.ts, apps/edge/src/directCert.ts): this control plane answers a host edge\'s POST /internal/hosts/self/direct-cert, a CSR for exactly `*.<host label>.<PT_DIRECT_SUFFIX>` made with a key that never leaves the host, by ordering that wildcard from ACME (PT_ACME_DIRECTORY, default Let\'s Encrypt) with DNS-01 on Cloudflare (PT_CLOUDFLARE_DNS_TOKEN, Zone:DNS:Edit on the direct domain\'s own zone only, CP only), after pointing a DNS-only A record of that name at the host. Every DNS write is fenced to names under PT_DIRECT_SUFFIX, a registrable domain of its own (directSuffix.ts refuses one inside the dashboard\'s, the API\'s or the previews\' domain, and nothing is ordered). The region leader reconciles the zone every 10 min: a record of a host that is gone is deleted, one that points at an old address is moved. At most 3 orders per host a day. Off (the default): every request is refused (direct-certs-off) and nothing is ordered; certificates already issued stay on their hosts until they expire.' },
+  'flags.edge_tls': { type: 'string', default: 'off', validate: (v) => (['off', 'prefer', 'require'].includes(v as string) ? null : 'must be off, prefer or require'), category: 'flags', description: 'The control plane\'s leg to each host edge over TLS (apps/api/src/edgeTls.ts, apps/edge/src/cpTls.ts). Every preview request, WebSocket (CDP and live view included) and raw TCP tunnel this CP relays reaches the sandbox\'s host edge across the public internet; on :80 that leg is in clear. A host edge with EDGE_CP_TLS_PORT serves the same handlers over TLS with a key made on the host and publishes its self-signed certificate (POST /internal/hosts/self/edge-tls, the host\'s own key); the CP pins exactly that certificate for that host (the only trust anchor, name cp.edge.pt.invalid). off (the default): every leg in clear, as before. prefer: TLS to every host that published a certificate, never retried in clear when it fails (that request 502s, platinum_edge_tls_failures_total); a host without one stays in clear, counted (platinum_edge_leg_total{scheme="plain",reason="no_certificate"}) and logged. require: a host without a certificate gets no leg (502 edge-tls-unavailable). Roll the hosts, prefer, watch the plaintext count reach 0, then require; off is the rollback.' },
   'flags.direct_routing': { type: 'boolean', default: false, category: 'flags', description: 'Direct routing (apps/edge/src/directRouting.ts, directListener.ts; apps/api/src/directRouting.ts): a preview or a browser\'s CDP connection may go straight to the host that runs the sandbox, on the host edge\'s TLS listener (`<port>-<sandbox>.<host>.<PT_DIRECT_SUFFIX>`, a registrable domain of its own: one inside the dashboard\'s, the API\'s or the previews\' domain is refused, directSuffix.ts), instead of through the region\'s control plane, saving the CP hop on every round trip. The host edge admits only a preview token it can verify, then asks this control plane once per connection (POST /internal/hosts/self/direct-admit: this grant, the sandbox placed on that host, the port\'s exposure and generation, the revocation list, an active handoff, a restricted browser not yet current, a session that ends on idle), meters what it serves and holds every open socket to its grant (POST /internal/hosts/self/direct-sync every 2 s; a socket unconfirmed for 30 s closes); a handoff closes the browser\'s direct sockets before the person\'s input opens. Off (the default): every direct admission is refused (direct-not-granted) and open direct sockets close at the next sync; the control-plane URLs are unchanged either way. Per-org: limits.org_overrides[orgId].directRouting = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.browser_fit_window': { type: 'boolean', default: false, category: 'flags', description: 'A person\'s window (browsers/liveRelay.ts Platinum.fitWindow, guest/cdp-proxy.cjs part 10): while a person holds a handoff (the dashboard\'s Take control, a handoff\'s own live link), the page they see sends the size of its visible area and the browser\'s window is resized to it for real (Browser.setWindowBounds: screen.* never moves), so the page renders 1:1 with no bars; clamped to the fingerprint\'s screen work area and to a viewport of at most 1920x1080, never below an 800x600 window, the area\'s shape kept where it can be. The window\'s own size comes back before the handoff ends (whichever process ends it, before its end lets the agent act), and by the guest itself 2 s before a handoff times out. A view link is refused it, by the relay; so is any link but the handoff\'s own or a drive link naming the active handoff (drive links are minted only with the org\'s own credentials; the dashboard holds one), and a headful browser. Fits of one handoff run one at a time, 400 ms apart at least, each marked on the handoff\'s row first (a fit after its end is refused on any process). The guest keeps the windows it owes in its runtime directory (a proxy started again still owes them) and tries again until they are back; a restore counts only once every window is. Off (the default): Platinum.fitWindow is refused and Platinum.getLiveInfo says fit_window false, and every view keeps scaling the page to fit, as before. A window already fitted is still put back after this goes off. Needs a template built with it (a guest that predates it refuses). Per-org: limits.org_overrides[orgId].browserFitWindow = true turns one org on while this is off, false turns one org off while it is on.' },
   'flags.browser_unlocked': { type: 'boolean', default: false, category: 'flags', description: 'The unlocked browser for new browsers (browsers/image.ts UNLOCKED_ENV, UNLOCKED_SWITCHES; browsers/unlocked.ts): Chromium starts with site isolation off (--disable-site-isolation-trials; IsolateOrigins and site-per-process disabled), so the pages of different sites share renderer processes inside the browser\'s own single-tenant VM. Never for a restricted, sealed, credentialed, profiled or CAPTCHA-solving browser, nor a warm pool\'s fill (the guest refuses it for a restricted one too). Nothing a page can read changes. Off (the default): every browser starts Chromium with the switches it had before, byte for byte. A browser keeps what it was created with. Per-org: limits.org_overrides[orgId].browserUnlocked = true turns one org on while this is off, false turns one org off while it is on.' },
@@ -1715,6 +1745,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'create.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.create / restore_clone whose env JSON is at least this many bytes carries a reference instead of the env; the host command poll reads it from the sandbox row the spawn transaction inserted (hostCommandEnv.ts). One tenant\'s creates wrote 117-204 KB of env into the command (writes 168-223 ms p50, prod 2026-11-03). 0 = always copy the env (the old path).' },
   'hosts.poll_claim_deadline_ms': { type: 'number', default: 2000, min: 0, max: 30_000, category: 'limits', description: 'A host\'s command poll answers within this many ms of starting its first claim (hostCommandClaim.ts claimHostCommandsWithin; the host gives an answer 3 s to start): a claim with no answer by then (its database connection gone silent) is answered empty at once, so the host polls again on another connection; what the late claim took is made due again when it lands (releaseLateClaim: still in progress, picked_at moved past the 3 s redelivery line) and the host woken. The next poll of that host claims without a deadline, so a slow database never starves it. Prod 2026-12-09, 100 creates at once: one host\'s claim stalled 3.4 s on a dead connection after its poll had already timed out, and its commands reached it 12.5 s after their creates committed. Normal claims: p50 27 ms, p90 50 ms. 0 = wait for the claim however long it takes (the old path).' },
   'hosts.complete_pipelined': { type: 'boolean', default: false, category: 'limits', description: 'PERF: a host\'s completion of a sandbox.create, sandbox.restore_clone or sandbox.start that reports the sandbox running (POST /internal/hosts/:id/commands/complete) commits in ONE database round trip instead of four (five for a start) (api/hosts.ts completeRunningInOneTrip): the command\'s finalize, the sandbox row\'s lock, its running transition (guarded on that finalize having landed, on the host still owning the row, on the row being live and in a state that may become running, and for a start on it being the sandbox\'s newest start) and COMMIT go out as one pipelined batch, with the host.* audit row behind the COMMIT. Anything else, or any guard that does not hold, rolls the batch back and takes the ordinary path unchanged: a duplicate or late completion, a failure, any other op or state, a mounted create, carried mount reports. The drive-sync scan after a running report runs only when the sandbox has live mounts. OFF (default) = every completion exactly as before. Per org: limits.org_overrides[org].completePipelined (true/false) wins over this for that org. Only the completion of the very command a create or start sent by this control plane for an org with the setting tries it, once (bootOrgHint.ts): any other report, a duplicate or a late completion never does, and the statement checks the row\'s org again.' },
+  'hosts.complete_pipelined_clone': { type: 'boolean', default: false, category: 'limits', description: 'PERF: hosts.complete_pipelined for a sandbox.clone too: the host\'s running report of a clone or a create from a snapshot (POST /v1/sandboxes/:id/clone, POST /v1/sandboxes/from-snapshot: a cold boot of the snapshot\'s disk, api/sandboxes.ts restoreSnapshotAsNewSandbox) commits in ONE database round trip instead of four, with the same statement, guards and fallback as a create\'s (api/hosts.ts completeRunningInOneTrip). The answer of a waited from-snapshot is woken by that commit, so it comes ~3 round trips sooner (prod: ~14 ms each). Needs hosts.complete_pipelined (or its org override) as well: the statement checks that one on the row. A memory fork\'s clone is never tried. OFF (default) = every clone completion exactly as before. Per org: limits.org_overrides[org].completePipelinedClone (true/false) wins over this for that org.' },
   'hosts.env_value_hash_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: the host command poll reads a by-reference env with every string value at or over this many bytes as its sha256, and fills those values from the control plane\'s own cache of values it has read before (hostCommandEnv.ts). One tenant\'s 117-204 KB env took 59-90 ms to come back over new PlanetScale sockets on every start and create (prod 2026-11-08) while its big values repeat. 0 = read the whole env every time (the old path).' },
   'start.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.start whose env JSON is at least this many bytes carries a reference instead of the env, and the host command poll reads the env from the sandbox row at delivery (hostCommandEnv.ts). Writing ~166 KB of env into every start command cost 121 ms p50 of the start (prod 2026-11-03); reading it back costs one round trip. 0 = always copy the env into the command (the old path).' },
   'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
@@ -1943,6 +1974,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'db.zombie_reaper_enabled': { type: 'boolean', default: true, category: 'flags', description: 'The control plane terminates its own database backends stranded mid-statement: active / ClientRead for over 60 s (db/zombieBackends.ts). postgres.js sends an unprepared parameterized statement as Parse + Describe + Flush, so a lost second half leaves the backend waiting forever while it holds the locks parsing took, and Postgres never ends it (statement_timeout is ignored while it waits for client input). Prod 2026-10-31: one such backend held ACCESS SHARE on hosts for 15 min, a deploy ALTER queued behind it, and every hosts query queued behind the ALTER (612 user 503s). Read per pass, so OFF stops it without a restart.' },
   'db.end_lost_backends': { type: 'boolean', default: true, category: 'flags', description: 'When a database socket goes away, other than by the control plane closing it, the control plane ends the backend behind it at once from another connection (db/lostBackends.ts). The database edge closes the client side and leaves the backend running, holding its locks, until db.zombie_reaper_enabled ends it after 60 s or more. OFF leaves them to the reaper.' },
   'db.zombie_reap_idle_in_tx': { type: 'boolean', default: false, category: 'flags', description: 'Also TERMINATE the control plane\'s backends idle inside a transaction for over 120 s. OFF (default) reports them ([db.zombie] would terminate, Sentry) without terminating: a path that opens a transaction and awaits S3, HTTP or a host command before COMMIT would be cut mid-operation, so read a day of reports before turning this on.' },
+  'placement.compact_reservation_sql': { type: 'boolean', default: false, category: 'placement', description: 'PERF: send the host reservation (scheduler.ts allocationStatement) without its SQL comments. With them the pick statement is 18-19 KB, past the 16,384-character limit under which the database driver keeps a statement\'s described parameter types and warm-on-open prepares it, so on every request connection that has not run it yet (they live 42-70 s) the reservation is not one round trip: the pick waits a round trip to be described, then executes and takes the host row lock, and apply and COMMIT follow only once its reply is back. In a burst every reservation queued on that host row waits that round trip out (15 ms RTT, c100: server-side BEGIN-to-apply p90 128-155 ms on cold connections against 5-6 ms warm). Without comments it is ~5 KB: one round trip on every connection. The SQL is otherwise the same text. Read per reservation. OFF (default) = current behaviour.' },
   'placement.reserve_before_spawn_tx': { type: 'boolean', default: false, category: 'placement', description: 'PERF: reserve the create\'s host capacity in its own short statement BEFORE the spawn transaction, instead of inside it. Inside, schedule()\'s UPDATE hosts holds the chosen host\'s row lock until COMMIT, so every create placed on that host waits for the one ahead of it to finish its writes and commit; prod 2026-10-28 [create-timing]: schedule p50 519 ms / p90 3.7 s on the one-host fast pool (74-114 ms elsewhere). Reserved first, the lock lasts one statement; the reservation is released if the create does not commit, and the reconciler\'s every-cycle recompute reclaims one a crash leaks. Only the unpinned path (no worker, template not host-pinned); pinned creates are unchanged. OFF (default) = current behaviour.' },
 };
 
@@ -2028,9 +2060,15 @@ export const K = {
   BROWSER_FAST_CLAIM: 'flags.browser_fast_claim',
   BROWSER_UNLOCKED: 'flags.browser_unlocked',
   DIRECT_ROUTING: 'flags.direct_routing',
+  EDGE_TLS: 'flags.edge_tls',
   DIRECT_ROUTING_CERTS: 'flags.direct_routing_certs',
   APPS_ENABLED:     'flags.apps_enabled',
+  AGENTS_ENABLED:   'flags.agents_enabled',
+  AGENTS_PROVISIONER: 'agents.provisioner',
+  AGENTS_WORKER_API_URL: 'agents.worker_api_url',
+  AGENTS_TEST_MODEL: 'agents.test_model_enabled',
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
+  SANDBOX_FORK_STOP_KEEPS_MEMORY: 'flags.sandbox_fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSER_EXIT_RACE: 'flags.browser_exit_race',
   BROWSER_BFCACHE: 'flags.browser_bfcache',
@@ -2103,6 +2141,8 @@ export const K = {
   EXEC_WAIT_COMING_UP: 'flags.exec_wait_coming_up',
   EXEC_ROUTE_PRIME: 'flags.exec_route_prime',
   TEMPLATE_DENSIFY: 'flags.template_densify',
+  BROWSER_PROXY_PRESTART: 'flags.browser_proxy_prestart',
+  BROWSER_TEMPLATE_DENSIFY: 'flags.browser_template_densify',
   TEMPLATE_EVICTION_SERIALIZED: 'flags.template_eviction_serialized',
   RESTORE_FAST_NET: 'flags.restore_fast_net',
   DB_BACKGROUND_POOL: 'db.background_pool',
@@ -2110,6 +2150,7 @@ export const K = {
   ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
   SPAWN_FEWER_ROUND_TRIPS: 'flags.spawn_fewer_round_trips',
   API_KEY_AUTH_ONE_READ: 'flags.api_key_auth_one_read',
+  DELETE_SETTLE_AFTER_ANSWER: 'flags.delete_settle_after_answer',
   SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
@@ -2132,6 +2173,9 @@ export const K = {
   ORPHAN_TEMPLATE_DIR_REAP:        'storage.orphan_template_dir_reap',
   ORPHAN_TEMPLATE_DIR_MIN_AGE_DAYS: 'storage.orphan_template_dir_min_age_days',
   LEAK_REAP_MAX_OBJECTS_PER_PASS:  'storage.leak_reap_max_objects_per_pass',
+  ORG_ERASURE:                     'storage.org_erasure',
+  ORG_ERASURE_ORGS_PER_PASS:       'storage.org_erasure_orgs_per_pass',
+  ORG_ERASURE_LEAK_OBJECTS_PER_HOUR: 'storage.org_erasure_leak_objects_per_hour',
   BILL_VOLUMES:     'flags.bill_volumes',
   VOLUME_PRICE:     'billing.volume_gib_hour_micros',
   VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',
@@ -2273,6 +2317,7 @@ export const K = {
   PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
   VOLUME_AFFINITY_RAM_LINE_PCT: 'placement.volume_affinity_ram_line_pct',
   SPAWN_RESERVE_BEFORE_TX: 'placement.reserve_before_spawn_tx',
+  COMPACT_RESERVATION_SQL: 'placement.compact_reservation_sql',
   DB_ZOMBIE_REAPER_ENABLED: 'db.zombie_reaper_enabled',
   DB_ZOMBIE_REAP_IDLE_IN_TX: 'db.zombie_reap_idle_in_tx',
   DB_END_LOST_BACKENDS: 'db.end_lost_backends',
@@ -2293,6 +2338,7 @@ export const K = {
   ENV_VALUE_HASH_MIN_BYTES: 'hosts.env_value_hash_min_bytes',
   POLL_CLAIM_DEADLINE_MS: 'hosts.poll_claim_deadline_ms',
   COMPLETE_PIPELINED: 'hosts.complete_pipelined',
+  COMPLETE_PIPELINED_CLONE: 'hosts.complete_pipelined_clone',
   CREATE_ENV_BY_REF_MIN_BYTES: 'create.env_by_ref_min_bytes',
 } as const;
 
@@ -2907,6 +2953,56 @@ export function signupsPaused(): boolean {
 export function forkStopKeepsMemory(): boolean {
   try { return cfgBool(K.FORK_STOP_KEEPS_MEMORY); } catch { return false; }
 }
+
+/**
+ * Managed PI for one organization. An org grant decides first:
+ * limits.org_overrides[orgId].agents = true turns it on for that org while the
+ * flag is off (how it is rolled out, one org at a time), false turns it off
+ * while the flag is on. Otherwise the flag decides; admins pass when it is on.
+ */
+export function agentsEnabled(orgId: string, isAdmin: boolean): boolean {
+  let grant: boolean | undefined;
+  try {
+    const v = (cfgJson<Record<string, { agents?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.agents;
+    if (typeof v === 'boolean') grant = v;
+  } catch { /* a malformed map grants nothing */ }
+  if (grant === true) return true;
+  if (!cfgBool(K.AGENTS_ENABLED)) return false;
+  if (isAdmin) return true;
+  return grant !== false;
+}
+// The Managed PI grant (agentsEnabled): PATCH /internal/admin/org-overrides/:orgId {"set":{"agents":true}}.
+ORG_OVERRIDE_PATCH_FIELDS.add('agents');
+
+/** Whether Managed PI is on for anyone: the flag, or at least one org grant. Gates the worker channel. */
+export function agentsOnAnywhere(): boolean {
+  if (cfgBool(K.AGENTS_ENABLED)) return true;
+  try {
+    return Object.values(cfgJson<Record<string, { agents?: unknown }>>(K.ORG_OVERRIDES) || {}).some((o) => o?.agents === true);
+  } catch { return false; }
+}
+
+/**
+ * Whether a stop of one org's warm forks that are not browsers keeps their memory
+ * (flags.sandbox_fork_stop_keeps_memory): the org's own `stopKeepsForkMemory` override (true/false),
+ * else the flag (default off). As data for a statement: the flag, and the orgs whose override turns
+ * it on or off. The stop claim (sandboxStopAdmission.ts) decides on the claimed row's org inside its
+ * one statement, so it needs no read of the sandbox first. Never throws.
+ */
+export function stopKeepsForkMemoryOrgs(): { all: boolean; on: string[]; off: string[] } {
+  let all = false;
+  try { all = cfgBool(K.SANDBOX_FORK_STOP_KEEPS_MEMORY); } catch { all = false; }
+  const on: string[] = [], off: string[] = [];
+  try {
+    const o = cfgJson<Record<string, { stopKeepsForkMemory?: unknown }>>(K.ORG_OVERRIDES) || {};
+    for (const [org, v] of Object.entries(o)) {
+      if (v?.stopKeepsForkMemory === true) on.push(org);
+      else if (v?.stopKeepsForkMemory === false) off.push(org);
+    }
+  } catch { /* none */ }
+  return { all, on, off };
+}
+ORG_BOOL_FIELDS.add('stopKeepsForkMemory');
 
 export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
   if (!cfgBool(K.APPS_ENABLED)) return false;
@@ -3710,6 +3806,28 @@ export function browserAgentCompatEnabled(orgId: string | null | undefined): boo
   try { return cfgBool(BROWSER_AGENT_COMPAT); } catch { return false; }
 }
 
+/** The flag guestSrsoMicrocodeEnabled reads (REGISTRY 'flags.guest_srso_microcode'). */
+const GUEST_SRSO_MICROCODE = 'flags.guest_srso_microcode';
+// guestSrsoMicrocode: one org's plain sandboxes cold-boot (and its templates are captured) without the guest
+// kernel's SRSO Safe RET: a boolean, patchable from the Admin UI (the org-overrides PATCH).
+ORG_BOOL_FIELDS.add('guestSrsoMicrocode');
+ORG_OVERRIDE_PATCH_FIELDS.add('guestSrsoMicrocode');
+
+/**
+ * Does a cold boot or template capture owned by this org ask for the microcode-only SRSO mitigation in its guest
+ * (host-agent guest_srso.go)? Its explicit guestSrsoMicrocode override, else flags.guest_srso_microcode (default
+ * off); a platform template (no org) follows the flag alone. The caller excludes browsers (hostCommandPolicy.ts
+ * withGuestSrso): this answers for the owner, not for the image. Never throws: a broken map reads as the flag.
+ */
+export function guestSrsoMicrocodeEnabled(orgId: string | null | undefined): boolean {
+  let override: unknown;
+  try { override = orgId ? (cfgJson<Record<string, { guestSrsoMicrocode?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.guestSrsoMicrocode : undefined; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(GUEST_SRSO_MICROCODE); } catch { return false; }
+}
+
 /**
  * Volumes are available exactly when this control plane has object storage
  * (PT_S3_*): every volume is a chain of commits in the bucket. Without it every
@@ -3896,6 +4014,23 @@ export function templateDensifyEnabled(orgId: string | null | undefined): boolea
   try { return cfgBool(K.TEMPLATE_DENSIFY); } catch { return false; }
 }
 
+/** Is a platform browser template captured with its CDP proxy prestarted (image.ts PROXY_PRESTART)?
+ *  flags.browser_proxy_prestart, default off. Never throws. */
+export function browserProxyPrestartEnabled(): boolean {
+  try { return cfgBool(K.BROWSER_PROXY_PRESTART); } catch { return false; }
+}
+
+/**
+ * Should the capture of a platform browser template (keepsPageCache in
+ * seedBaker) be densified on the host? flags.browser_template_densify, default
+ * off. Browser templates have no org, so templateDensifyEnabled reaches them
+ * only through the platform-wide flags.template_densify, which would densify
+ * every org's captures too. Never throws.
+ */
+export function browserTemplateDensifyEnabled(): boolean {
+  try { return cfgBool(K.BROWSER_TEMPLATE_DENSIFY); } catch { return false; }
+}
+
 /**
  * The burst-spread pick (scheduler.ts reserveSpread) for an org's creates: its
  * explicit `schedBurstSpread` override, else flags.sched_burst_spread (default
@@ -3958,6 +4093,37 @@ export function completePipelinedEnabled(orgId: string | null | undefined): bool
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.COMPLETE_PIPELINED); } catch { return false; }
+}
+
+/**
+ * Does this org's DELETE /v1/sandboxes/:id answer before its billing settlement finishes
+ * (flags.delete_settle_after_answer)? The org's own `deleteSettleAfterAnswer` override (true/false),
+ * else the flag (default off). Never throws.
+ */
+export function deleteSettleAfterAnswerEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { deleteSettleAfterAnswer?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.deleteSettleAfterAnswer; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.DELETE_SETTLE_AFTER_ANSWER); } catch { return false; }
+}
+
+/**
+ * Does a host's running report of this org's clone or create from a snapshot commit in one round trip
+ * (hosts.complete_pipelined_clone, api/sandboxes.ts restoreSnapshotAsNewSandbox)? Only with
+ * completePipelinedEnabled as well (the one-trip statement checks that one on the row). The org's own
+ * `completePipelinedClone` override (true/false), else the flag (default off). Never throws.
+ */
+export function completePipelinedCloneEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId || !completePipelinedEnabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { completePipelinedClone?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.completePipelinedClone; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.COMPLETE_PIPELINED_CLONE); } catch { return false; }
 }
 
 /**
@@ -4289,6 +4455,19 @@ export function volLimits(orgId: string): VolLimits {
   try { o = resolveOrgEntry(orgId); } catch { o = undefined; }
   const tierName = typeof o?.tier === 'string' ? o.tier : 'free';
   return resolveVolLimits(tierName, o && typeof o === 'object' ? o : {});
+}
+
+/**
+ * The write ops per second one org may send to each shared-volume metadata
+ * service (metad orgfair.go): limits.org_overrides[org].sfsWriteOpsPerSec, a
+ * whole number; 0 = the service's own default (SFS_ORG_WRITE_OPS). Sent with
+ * every metering pass, so clearing the override restores the default there.
+ */
+export function sfsOrgWriteOps(orgId: string): number {
+  let o: any;
+  try { o = resolveOrgEntry(orgId); } catch { o = undefined; }
+  const v = o?.sfsWriteOpsPerSec;
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0;
 }
 
 /** volLimits plus what produced it: the tier, the tier's limits alone, and the org's own override fields. */

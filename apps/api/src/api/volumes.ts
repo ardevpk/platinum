@@ -44,7 +44,7 @@ import { templateVolumeSupport, type MountRow } from '../vol/mounts';
 import { parseShare, parseShareFallback, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, removeIfVersion, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
@@ -1152,6 +1152,42 @@ export const volumesRoute = new Hono<Env>()
     return c.json(serializeCommit(row));
   }))
 
+  // POST /:v/convert {"to": "shared" | "block", "dry_run"?}: convert the
+  // volume between block and shared, live and in place (vol/convertVolume.ts,
+  // the admin's drive-to-shared engine both ways): same id, name, size and
+  // mount paths. 202 with the run; GET reads it. A volume the move would
+  // refuse answers its code here, before anything runs. dry_run answers the
+  // same checks and starts nothing.
+  .post('/:v/convert', wrap(async (c) => {
+    const auth = c.get('auth') as AuthCtx;
+    const vol = await loadVolume(c);
+    const body = await jsonObjectBody(cappedText(c.req.raw));
+    const { isConvertTarget, CONVERT_TARGETS_TEXT } = await import('../vol/convertTargets');
+    if (!isConvertTarget(body.to)) return err(c, 400, 'bad_request', `to must be ${CONVERT_TARGETS_TEXT}`);
+    const to = body.to;
+    const dryRun = boolField(body.dry_run, 'dry_run');
+    const { convertRefusal, startConvertRun } = await import('../vol/convertVolume');
+    const refused = await convertRefusal(vol, to);
+    if (refused) {
+      if (!dryRun) await audit(c, 'volume.convert', { resourceType: 'volume', resourceId: vol.id, status: 'denied', metadata: { to, code: refused.code } });
+      throw refused;
+    }
+    if (dryRun) {
+      return c.json({ dry_run: true, volume_id: vol.id, to, eligible: true, logical_bytes: Number(vol.logicalBytes), file_count: Number(vol.fileCount) });
+    }
+    const run = await startConvertRun(vol, to, { createdBy: actorId(auth) });
+    await audit(c, 'volume.convert', { resourceType: 'volume', resourceId: vol.id, metadata: { to, run_id: run.id }, sync: true });
+    return c.json(run, 202);
+  }))
+
+  .get('/:v/convert', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    // type: the volume's type now ("sharedfs" or "block" once a move flipped it).
+    const { readConvertRun, volumeTypeNow } = await import('../vol/convertVolume');
+    const [run, type] = await Promise.all([readConvertRun(vol), volumeTypeNow(vol.id)]);
+    return c.json({ ...(run ?? { volume_id: vol.id, state: 'none' }), type });
+  }))
+
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
     let vol = await loadVolume(c);
@@ -1609,19 +1645,23 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const path = normalizeVolPath(c.req.query('path'));
+    const expected = c.req.header('x-pt-if-version');
+    if (expected !== undefined && (!expected || boolQ(c.req.query('recursive')))) return err(c, 400, 'bad_request', 'expected a file version');
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     const said = attributionFromQuery((k) => c.req.query(k));
     if (isSharedfs(vol)) {
       assertNoSharedAttribution(said);
       const recursive = boolQ(c.req.query('recursive'));
-      const r = await sfsFiles.remove(vol.id, `/${path}`, recursive);
+      const r = await sfsFiles.remove(vol.id, `/${path}`, recursive, { expected });
       // a folder's removal counts the folder: what was in it is not known here
       await versionSharedfsWrite(vol.id, r.stamp, { changed: 0, deleted: 1, truncated: recursive });
       await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'removed', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` });
     }
     assertNotLostFound(path);
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth, said), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
+    const r = await withVolumeWriteSlot(vol.id, () => expected
+      ? removeIfVersion(vol, authorOf(auth, said), path, expected)
+      : mutateFiles(vol, authorOf(auth, said), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));
@@ -1656,6 +1696,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   const ifMatch = c.req.header('if-match')?.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
   // '*' is any existing file: the file API checks it (and a version) in the
   // rename that installs the write, so a missing file is never created.
+  if (c.req.header('if-match') !== undefined && (!ifMatch || ifMatch === 'absent')) return err(c, 412, 'precondition_failed', 'invalid file version');
   const cond = ifMatch ? ifMatch : overwrite ? undefined : 'absent';
   // Without a declared length the body is buffered, bounded by the block cap.
   const body: ReadableStream<Uint8Array> | Uint8Array = len === undefined

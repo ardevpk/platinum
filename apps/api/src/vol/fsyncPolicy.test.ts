@@ -30,7 +30,10 @@ describe('fsync-class mounts', () => {
   test('a root disk and an exclusive mount of an fsync volume flush at peer on a host at VOL_V_FSYNC', () => {
     for (const r of [row({}), row({ mountPath: '/work', exclusive: true })]) {
       expect(fsyncMount(r, 'fsync', VOL_V_FSYNC)).toBe(true);
-      expect(volMountPayload(r, ref, VOL_V_FSYNC, 1, 'fsync').policy.durability).toBe('peer');
+      const payload = volMountPayload(r, ref, VOL_V_FSYNC, 2, 'fsync');
+      expect(payload.policy.durability).toBe('peer');
+      expect(payload.drive).toBeUndefined();
+      expect(payload.policy.driveLog).toBeUndefined();
     }
   });
 

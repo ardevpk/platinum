@@ -22,6 +22,8 @@ package metad
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +42,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -89,6 +92,16 @@ type Config struct {
 	// SFS_TAIL_POLL_US default. Tests set it per server, so a test never
 	// writes a package variable a tailer goroutine is reading.
 	tailPoll time.Duration
+
+	// TLS (package sfstls, tls.go): TLSMode is Run's switch for the ops and
+	// chunk ports (the file API's listener takes it from its caller), TLS
+	// the server config and TLSCert its certificate (both nil when off).
+	// PeerTLS: the pins an https:// Peer is verified against. TLSFiles: the file API listener's counters, shown in /stats.
+	TLSMode  sfstls.Mode
+	TLS      *tls.Config
+	TLSCert  *x509.Certificate
+	PeerTLS  *sfstls.Pins
+	TLSFiles *sfstls.Stats
 }
 
 func DefaultConfig() Config {
@@ -97,6 +110,7 @@ func DefaultConfig() Config {
 }
 
 type Server struct {
+	orgw   orgWrites // per-org write budget (orgfair.go)
 	cfg    Config
 	kv     KV
 	chunks *ChunkStore
@@ -134,6 +148,8 @@ type Server struct {
 	peerMu  sync.Mutex // peerTok, peerAt: this metad's credential on its peer (peerCred)
 	peerTok string
 	peerAt  time.Time
+
+	tlsOps, tlsHTTP sfstls.Stats // Run's wrapped ports (tls.go)
 }
 
 func New(cfg Config, kv KV) (*Server, error) {
@@ -143,7 +159,10 @@ func New(cfg Config, kv KV) (*Server, error) {
 	if cfg.Prefix == "" {
 		cfg.Prefix = "sfs"
 	}
-	cs, err := NewChunkStore(cfg.Chunks, cfg.Fsync, cfg.Peer)
+	if err := checkPeerTLS(cfg); err != nil {
+		return nil, err
+	}
+	cs, err := newChunkStore(cfg.Chunks, cfg.Fsync, cfg.Peer, cfg.PeerTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -159,6 +178,8 @@ func New(cfg Config, kv KV) (*Server, error) {
 	s.trash.s, s.trash.kick = s, make(chan struct{}, 1)
 	s.stats.ops = map[string]*opStats{}
 	s.live.init()
+	s.orgw.srv = s
+	go s.orgw.logLoop(s.quit)
 	if cfg.S3Endpoint != "" {
 		c, err := NewS3(cfg.S3Endpoint, cfg.S3Region, cfg.S3Bucket, cfg.S3Prefix, cfg.S3Access, cfg.S3Secret)
 		if err != nil {
@@ -357,6 +378,7 @@ func Run(cfg Config) error {
 		return err
 	}
 	opsLn, httpLn = WrapAllow(opsLn, allow, "ops"), WrapAllow(httpLn, allow, "http")
+	opsLn, httpLn = s.WrapTLS(opsLn, httpLn)
 	accessMode := "off"
 	if s.keys != nil {
 		accessMode = "credential checked, uncredentialed admitted"
@@ -364,8 +386,8 @@ func Run(cfg Config) error {
 			accessMode = "credential required"
 		}
 	}
-	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s store=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q",
-		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, s.storeID, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode)
+	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s store=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q tls=%s",
+		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, s.storeID, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode, s.tlsDesc())
 	s.Serve(opsLn, httpLn)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -500,10 +522,11 @@ func (s *Server) Stats() map[string]any {
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(), "group_halvings": groupHalvings.Load(),
 		"shared_groups": sharedGroups.Load(), "shared_group_ops": sharedGroupOps.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
-		"chunks": cs.Stats(), "put_admit": putAdmit.stats(), "fresh_full": freshFull.Load(), "fresh_bytes": freshTotal.Load(), "s3_put_slots_busy": len(s3PutSlot), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
+		"chunks": cs.Stats(), "put_admit": putAdmit.stats(), "fresh_full": freshFull.Load(), "fresh_bytes": freshTotal.Load(), "s3_put_slots_busy": len(s3PutSlot), "txn": txStats.out(), "live": s.live.out(), "org_writes": s.orgw.out(), "gc": s.gcStats.out(),
 		"access":    s.stats.access.out(),
 		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
 		"store_refused": s.stats.storeRefused.Load(),
+		"tls":           s.tlsOut(),
 	}
 	if _, ok := s.kv.(*pgKV); ok {
 		out["pg"] = PgStats()

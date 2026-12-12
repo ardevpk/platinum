@@ -65,6 +65,12 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // API key. Global beside the api_keys the exchange mints, through dbGlobal
   // (oidc/service.ts).
   'oidc_trusts',
+  // Managed PI (agents/schema.ts): agent definitions and their versions, the
+  // sessions, and each session's journaled history and blob index. Global:
+  // agent_sessions and agent_versions reference agents, and a session is read
+  // by its org from any region. The sandboxes and volumes they name are
+  // ordinary regional rows, referenced by id.
+  'agents', 'agent_versions', 'agent_sessions', 'agent_session_events', 'agent_session_blobs',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
@@ -178,6 +184,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'volume_sources', 'volume_source_objects', 'volume_source_runs',
   // the volume S3 API's per-object headers and checksums (vol/s3Objects.ts)
   'volume_s3_objects',
+  // A volume's latest conversion between block and shared asked through the API.
+  'volume_convert_runs',
+  'volume_move_recovery',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks', 'volume_chunk_refs', 'volume_chunk_copy',
   // metering, produced where the sandboxes run; settled into the global ledger
@@ -197,6 +206,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // admin analytics rollups (adminRollups.ts), built by each region's leader from its own tables
   'admin_usage_hourly', 'admin_inference_hourly', 'admin_inference_upstream_hourly', 'admin_op_latency_daily',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
+  // where the erasure of an archived org stands in this region (orgErasure.ts):
+  // each region erases its own rows and objects and keeps its own evidence row
+  'org_erasures',
   // one row per named-model inference request, written by the serving region
   'inference_requests',
   // coordination among this region's control planes
