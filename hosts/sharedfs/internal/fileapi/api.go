@@ -503,7 +503,7 @@ func (a *API) hList(w http.ResponseWriter, r *http.Request) {
 	if qBool(r, "recursive") {
 		// limit: one page of a resumable walk (walk.go); without it, the
 		// whole tree or 413 past max (the control plane's own walks).
-		wk := &walker{s: s}
+		wk := &walker{s: s, conversion: qBool(r, "conversion")}
 		var after []string
 		if r.URL.Query().Has("limit") {
 			wk.limit = int(qInt(r, "limit", 1000, 1, 10_000))

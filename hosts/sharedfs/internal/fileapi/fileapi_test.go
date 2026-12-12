@@ -630,4 +630,12 @@ func TestConversionFence(t *testing.T) {
 	if x := r.put(vol, "/before", []byte("new"), nil); x.status != 201 {
 		t.Fatal(x.status, string(x.body))
 	}
+	// The mount can create names reserved by the file API. A successful
+	// conversion must never certify the filtered tree as complete.
+	if _, e := m.LibCreateFile(wire2.RootIno, ".pt-put-report", []byte("user file")); e != 0 {
+		t.Fatal(e)
+	}
+	if x := r.do("GET", vol, "list", url.Values{"recursive": {"1"}, "conversion": {"1"}}, nil); x.status != 409 {
+		t.Fatalf("conversion silently filtered a reserved path: %d %s", x.status, x.body)
+	}
 }
