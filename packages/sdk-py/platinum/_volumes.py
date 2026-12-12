@@ -840,7 +840,7 @@ class Volume(_VolumeBase):
         the run (``state == "running"``): read it with ``conversion()``.
         ``dry_run=True`` runs the checks and starts nothing. Refusals raise with
         their code: 409 ``already_shared``, ``already_block``, ``not_drive_mode``
-        (switch with ``update(sync_mode="drive")`` first), ``temporary_volume``,
+        (detach all mounts and wait for the platform to convert this legacy volume to drive), ``temporary_volume``,
         ``own_retention`` (set ``retention=None`` first), ``root_disk``,
         ``exclusive_mount``, ``guest_cannot_share``, ``host_cannot_share``,
         ``too_large``, ``block_head_gone``, ``convert_in_progress``; 503

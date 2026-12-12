@@ -1251,7 +1251,7 @@ export class Volume {
    * running sandboxes are switched without a restart. `'shared'` takes a block volume in drive sync mode;
    * `'block'` takes a shared volume. Returns the run (`state: 'running'`): read it
    * with `conversion()`. `dryRun: true` runs the checks and starts nothing. Refusals throw with their code:
-   * 409 `already_shared`, `already_block`, `not_drive_mode` (switch with `update({ sync_mode: 'drive' })` first),
+   * 409 `already_shared`, `already_block`, `not_drive_mode` (detach all mounts and wait for the platform to convert this legacy volume to drive),
    * `temporary_volume`, `own_retention` (set `retention: null` first), `root_disk`, `exclusive_mount`,
    * `guest_cannot_share`, `host_cannot_share`, `too_large`, `block_head_gone`, `convert_in_progress`;
    * 503 `sharedfs_unavailable`, `volume_not_ready`.
