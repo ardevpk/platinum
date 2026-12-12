@@ -1943,12 +1943,15 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
       type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Deprecated alias for type block. New block volumes always sync as drives.'),
     },
     outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, type }) => {
+  }, async ({ name, type, sync_mode }) => {
+    if (sync_mode && type === 'sharedfs') return errText('sync_mode cannot be combined with type sharedfs');
+    const volumeType = sync_mode ? 'block' : type;
     try {
-      const v = await client.volumes.create(name, { ...(type ? { type } : {}) });
+      const v = await client.volumes.create(name, { ...(volumeType ? { type: volumeType } : {}) });
       const how = v.type === 'block' ? `block, ${v.syncMode} mode` : v.type;
       return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
