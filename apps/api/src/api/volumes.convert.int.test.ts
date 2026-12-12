@@ -339,6 +339,12 @@ dbTest('a crash after detach restores the shared mount once the move lease expir
     expect([...(await pg`SELECT mount_path, read_only, state FROM volume_mounts WHERE volume_id = ${v.id}`)])
       .toEqual([{ mount_path: '/recover', read_only: true, state: 'mounted' }]);
     expect(await pg`SELECT volume_id FROM volume_move_recovery WHERE volume_id = ${v.id}`).toHaveLength(0);
+    // If the sandbox stopped in the gap, restore an unended mount for boot.
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sandboxId}`;
+    await pg`UPDATE volume_mounts SET unmounted_at = now(), state = 'unmounted' WHERE volume_id = ${v.id}`;
+    await pg`INSERT INTO volume_move_recovery (volume_id, slots, frozen) VALUES (${v.id}, ${pg.json([slot])}, false)`;
+    await recoverVolumeMoves();
+    expect((await pg`SELECT state FROM volume_mounts WHERE volume_id = ${v.id} AND unmounted_at IS NULL`)[0]?.state).toBe('parked');
   } finally {
     await lease?.release();
     await pg`DELETE FROM host_commands WHERE sandbox_id = ${sandboxId}`;

@@ -719,9 +719,11 @@ async function reconcileMove(volumeId: string, lease: MoveLease) {
     try {
       if (lease.lost()) throw new Error('lost move lease');
       const [sb] = await db.select().from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1);
-      if (!sb || sb.deletedAt || sb.state !== 'running' || sb.hostId !== s.hostId) continue;
+      if (!sb || sb.deletedAt || sb.state === 'deleted') continue;
+      if (sb.hostId) s.hostId = sb.hostId;
       const live = (await liveRows(volumeId)).find(r => r.sandbox_id === s.sandboxId && r.mount_path === s.mountPath);
       if (live) {
+        if (live.state === 'parked' && PARKED_STATES.has(sb.state)) continue;
         if (live.state !== 'mounted' || live.host_id !== s.hostId || (live.share_effective === 'node') !== (vol.fsType === 'sharedfs')) {
           throw new Error(`mount ${live.id} is ${live.state}, waiting for host reconciliation`);
         }
@@ -795,6 +797,8 @@ async function detach(r: LiveRow, volumeId: string, lease: MoveLease): Promise<{
   return { ok: true };
 }
 
+const PARKED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
+
 /** Insert a mount row for `s` and send its attach, in `tx`. Shared: a node share; block: the device at the head. */
 async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 'block', prepared?: any, lease?: MoveLease): Promise<string | null> {
   if (lease) {
@@ -804,12 +808,20 @@ async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 
   }
   const [sbx] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
     .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1).for('update');
-  if (!sbx || sbx.deletedAt || sbx.state !== 'running' || sbx.hostId !== s.hostId) return null; // stopped or moved: its next boot mounts the volume
+  if (!sbx || sbx.deletedAt || sbx.state === 'deleted') return null;
   const base = {
     id: newMountId(), volumeId: vol.id, orgId: vol.orgId, sandboxId: s.sandboxId, hostId: s.hostId, mountPath: s.mountPath,
     subPath: s.subPath, readOnly: s.readOnly, generation: 1, pinnedCommitId: null, state: 'pending',
     ...(s.required === false ? { required: false } : {}),
   };
+  // Detach ended the old row. Boot only considers unended mounts, so a
+  // sandbox that stopped in the gap still needs a replacement under its lock.
+  if (PARKED_STATES.has(sbx.state)) {
+    await tx.insert(volumeMounts).values({ ...base, state: 'parked', hostId: sbx.hostId,
+      ...(kind === 'sharedfs' ? SHAREDFS_SHARE_COLUMNS : { baseCommitId: vol.headCommitId, mountedCommitId: vol.headCommitId }) });
+    return null;
+  }
+  if (sbx.state !== 'running' || sbx.hostId !== s.hostId) throw new Error('sandbox moved or changed state during reattach');
   if (kind === 'sharedfs') {
     await admitSharedfsWriter(tx, vol.id, s.readOnly);
     const [row] = await tx.insert(volumeMounts).values({ ...base, baseCommitId: null, mountedCommitId: null, ...SHAREDFS_SHARE_COLUMNS }).returning();
@@ -1413,7 +1425,7 @@ export async function blockPass(volumeId: string, sides: BlockSides, head: strin
   force: ((path: string, fp: string) => boolean) | null, parallel: number, guard: Guard = NO_GUARD): Promise<BlockPassStats> {
   const t0 = Date.now();
   const [shr, blk] = await Promise.all([
-    retrying(() => sides.files.list(volumeId, { path: '/', at, recursive: true, max: MAX_ENTRIES })),
+    retrying(() => sides.files.list(volumeId, { path: '/', at, recursive: true, conversion: true, max: MAX_ENTRIES })),
     retrying(() => sides.block.list(head, MAX_ENTRIES)),
   ]);
   const fps = new Map<string, string>();

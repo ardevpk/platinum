@@ -50,7 +50,7 @@ export type PutOpts = CallOpts & {
 /** The calls the control plane makes; a test swaps in its own. */
 export interface SfsFiles {
   head(vol: string): Promise<string | null>;
-  list(vol: string, q: { path: string; at?: string; recursive?: boolean; max?: number; limit?: number; cursor?: string }): Promise<SfsList>;
+  list(vol: string, q: { path: string; at?: string; recursive?: boolean; conversion?: boolean; max?: number; limit?: number; cursor?: string }): Promise<SfsList>;
   stat(vol: string, path: string, at?: string): Promise<{ stamp: string | null; entry: SfsEntry }>;
   read(vol: string, path: string, q?: { at?: string; off?: number; len?: number }): Promise<Response>;
   put(vol: string, path: string, body: ReadableStream<Uint8Array> | Uint8Array, o?: PutOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
@@ -340,7 +340,7 @@ export async function sfsConversionFence(vol: string, frozen: boolean, checkLeas
 export const sfsFiles: SfsFiles = {
   async head(vol) { return (await json<{ stamp: string | null }>(call('GET', vol, 'head', {}))).stamp; },
   async list(vol, q) {
-    const r = await json<SfsList>(call('GET', vol, 'list', { path: q.path || '/', at: q.at, recursive: q.recursive, max: q.max, limit: q.limit, cursor: q.cursor }, { timeoutMs: 300_000 }));
+    const r = await json<SfsList>(call('GET', vol, 'list', { path: q.path || '/', at: q.at, recursive: q.recursive, conversion: q.conversion, max: q.max, limit: q.limit, cursor: q.cursor }, { timeoutMs: 300_000 }));
     // An empty folder lists as "entries": null (metad's nil slice): no entries.
     return { ...r, entries: r.entries ?? [] };
   },
