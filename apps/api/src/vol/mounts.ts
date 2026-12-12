@@ -3238,10 +3238,8 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
   // A mount waiting on this writer to leave (waitForDepartingWriters) looks again.
   const left = [...new Set(changed.map((r) => r.volumeId))];
   for (const v of left) notifyVol(headKey(v));
-  // A git volume this sandbox was the last to hold is quiet now: it moves to
-  // drive, so its next boot is the one mode (convertSyncMode.ts). Off the
-  // caller's path; the reaper's sweep retries whatever this misses.
-  if (left.length) {
+  // A stop still has a memory resume. Only deletion ends these mounts.
+  if (state === 'deleted' && left.length) {
     void import('./convertSyncMode').then((c) => c.convertWhenQuiet(left))
       .catch((e: any) => console.warn(`[vol] sync mode on ${sandboxId} ${state}: ${e?.message ?? e}`));
   }

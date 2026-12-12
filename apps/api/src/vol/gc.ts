@@ -2367,9 +2367,9 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): P
 }
 
 /**
- * Git block volumes that went quiet without a stop to notice (a merge landed,
+ * Git block volumes that went quiet after detach or deletion (a merge landed,
  * an ended mount's host reported its flush) move to drive (convertSyncMode.ts).
- * Every ten minutes, 200 at most: the stop hook takes the common case.
+ * Every ten minutes, 200 at most. Sandbox deletion also checks immediately.
  */
 const GIT_TO_DRIVE_MS = 10 * 60_000;
 let gitToDriveAt = 0;

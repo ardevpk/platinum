@@ -272,17 +272,30 @@ dbTest('a git volume keeps git until converted; the converter waits for it to be
   const report = syncModeReport(await listSyncModeCandidates([ORG]));
   expect(report.orgs[0]).toMatchObject({ orgId: ORG, openForks: 1, blocked: { live_mount: 1 } });
   expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'live_mount' });
-  // An unmerged commit holds it too, after the mount stops (parked).
+  // A parked mount can resume the original Git policy. Only detachment ends it.
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE volume_id = ${id}`;
+  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'detach_parked_mount' });
+  await pg`UPDATE volume_mounts SET mount_path = '/' WHERE volume_id = ${id}`;
+  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'root_disk' });
+  await pg`UPDATE volume_mounts SET mount_path = '/workspace', state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id}`;
   const side = newCommitId(), job = newMergeJobId();
   const [mrow] = await pg`SELECT id FROM volume_mounts WHERE volume_id = ${id}`;
+  // Even after the row ended, a late host save can open an intent.
+  const { beginIntentGuarded } = await import('./commits');
+  const pending = await beginIntentGuarded({ volumeId: id, mountId: mrow!.id, hostId, commitId: side });
+  expect(pending).not.toBeNull();
+  try {
+    expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'commit_in_flight' });
+  } finally {
+    await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${id}`;
+  }
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, on_head, kind, base_id, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written)
            SELECT ${side}, ${id}, ${ORG}, false, 'side', head_commit_id, 'sandbox', ${mrow!.id}, ${sha('5')}, ${sha('6')}, 1073741824, true FROM volumes WHERE id = ${id}`;
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${job}, ${id}, ${side}, 'pending')`;
   expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'unmerged_commits' });
   expect(syncModeReport(await listSyncModeCandidates([ORG])).orgs[0]).toMatchObject({ unmergedCommits: 1, openForks: 0 });
   await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
-  // Quiet (a parked row is fine: its next boot builds the new payload): converted, and again is a no-op.
+  // Quiet after detach and merge. Running again is a no-op.
   expect(await convertVolumeSyncMode(id, 'drive', { dryRun: true })).toMatchObject({ outcome: 'converted', from: 'git' });
   expect((await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode).toBe('git');
   expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'converted', from: 'git', to: 'drive' });
@@ -303,33 +316,51 @@ dbTest('a git volume keeps git until converted; the converter waits for it to be
   await remove(name, id);
 }, 120_000);
 
-dbTest('a git volume moves to drive on its own once quiet: at its sandbox\'s stop, or at the sweep; a live mount keeps it git', async () => {
+dbTest('Git drain waits for detach, skips busy volumes and rejects an attach prepared before the flip', async () => {
   const { onSandboxState } = await import('./mounts');
-  const { convertQuietGitVolumes } = await import('./convertSyncMode');
-  const modeOf = async (id: string) => (await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode as string;
-  const a = await legacyGitVolume(), b = await legacyGitVolume(), c = await legacyGitVolume();
-  const ma = await mount(a.name), mb = await mount(b.name), mc1 = await mount(c.name), mc2 = await mount(c.name);
-  // Every one is mounted: the sweep moves none of them (only the org's other, unmounted, git volumes).
-  expect((await convertQuietGitVolumes({ orgs: [ORG] })).blocked).toBe(0);
-  for (const v of [a, b, c]) expect(await modeOf(v.id)).toBe('git');
-  // a's sandbox stops: its row parks and a is drive, without a sweep.
-  await onSandboxState(ma.sbx, 'stopped');
-  for (let i = 0; i < 100 && await modeOf(a.id) !== 'drive'; i++) await Bun.sleep(20);
-  expect(await modeOf(a.id)).toBe('drive');
-  // c's first sandbox stops while a second still mounts it: c stays git.
-  await onSandboxState(mc1.sbx, 'paused');
-  await Bun.sleep(300);
-  expect(await modeOf(c.id)).toBe('git');
-  expect(await modeOf(b.id)).toBe('git');
-  // b's mount goes quiet without a stop event (a row parked elsewhere): the sweep moves it; c is still held.
-  await pg`UPDATE volume_mounts SET state = 'parked' WHERE volume_id = ${b.id}`;
-  expect(await convertQuietGitVolumes({ orgs: [ORG] })).toEqual({ converted: 1, blocked: 0 });
-  expect(await modeOf(b.id)).toBe('drive');
-  expect(await modeOf(c.id)).toBe('git');
-  // c's last sandbox archives: drive.
-  await onSandboxState(mc2.sbx, 'archived');
-  for (let i = 0; i < 100 && await modeOf(c.id) !== 'drive'; i++) await Bun.sleep(20);
-  expect(await modeOf(c.id)).toBe('drive');
-  for (const v of [a, b, c]) await remove(v.name, v.id);
-  void mb;
+  const { convertQuietGitVolumes, convertVolumeSyncMode } = await import('./convertSyncMode');
+  const { K, __setConfigValueForTest } = await import('../config');
+  const { db } = await import('../db/client');
+  const { assertAttachBeside, attachBesideChecks } = await import('./rootVolume');
+  const { pipelinedTransaction } = await import('../db/pipeline');
+  const modeOf = async (id: string) => (await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode;
+  const sweep = () => convertQuietGitVolumes({ orgs: [ORG] });
+  const a = await legacyGitVolume(), b = await legacyGitVolume();
+  const first = await mount(a.name), second = await mount(a.name);
+  __setConfigValueForTest(K.VOL_GIT_DRAIN, false);
+  try {
+    expect((await sweep()).converted).toBe(0);
+    __setConfigValueForTest(K.VOL_GIT_DRAIN, true);
+    await onSandboxState(first.sbx, 'stopped');
+    await onSandboxState(second.sbx, 'paused');
+    // A prepared attach that already holds the shared lock wins. So does
+    // an intent (KEY SHARE). Neither may deadlock the reaper.
+    const stale = { id: b.id, name: b.name, syncMode: 'git', deleteWithSandbox: false };
+    await db.transaction(async (tx: any) => {
+      await assertAttachBeside(tx, stale);
+      expect(await convertVolumeSyncMode(b.id)).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+    });
+    await pg.begin(async tx => {
+      await tx`SELECT id FROM volumes WHERE id = ${b.id} FOR KEY SHARE`;
+      expect(await convertVolumeSyncMode(b.id)).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+    });
+    await sweep();
+    expect(await modeOf(a.id)).toBe('git');
+    expect(await modeOf(b.id)).toBe('drive');
+    // The attach prepared before conversion must fail inside SQL even
+    // when its COMMIT was pipelined behind the checks.
+    const beside = attachBesideChecks(stale, { refuseInSql: true });
+    await expect(pipelinedTransaction(db, tx => tx.send(beside.queries, {
+      commit: true, check: (answers, failed) => beside.check(answers, failed),
+    }))).rejects.toMatchObject({ code: 'base_changed' });
+    await onSandboxState(first.sbx, 'deleted');
+    await sweep();
+    expect(await modeOf(a.id)).toBe('git');
+    await onSandboxState(second.sbx, 'deleted');
+    for (let i = 0; i < 100 && await modeOf(a.id) !== 'drive'; i++) await Bun.sleep(20);
+    expect(await modeOf(a.id)).toBe('drive');
+    for (const v of [a, b]) await remove(v.name, v.id);
+  } finally {
+    __setConfigValueForTest(K.VOL_GIT_DRAIN, undefined);
+  }
 }, 120_000);
