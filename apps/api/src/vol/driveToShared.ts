@@ -1421,10 +1421,12 @@ function blockBatches(files: TreeEntry[]): TreeEntry[][] {
  * before each write.
  */
 export async function blockPass(volumeId: string, sides: BlockSides, head: string, at: string | undefined,
-  force: ((path: string, fp: string) => boolean) | null, parallel: number, guard: Guard = NO_GUARD): Promise<BlockPassStats> {
+  force: ((path: string, fp: string) => boolean) | null, parallel: number, guard: Guard = NO_GUARD, frozen = false): Promise<BlockPassStats> {
   const t0 = Date.now();
   const [shr, blk] = await Promise.all([
-    retrying(() => sides.files.list(volumeId, { path: '/', at, recursive: true, conversion: true, max: MAX_ENTRIES })),
+    // During catch-up .pt-put-* can be a genuine upload in progress. Only
+    // the fenced listing must prove there are no filtered upload names.
+    retrying(() => sides.files.list(volumeId, { path: '/', at, recursive: true, conversion: frozen, max: MAX_ENTRIES })),
     retrying(() => sides.block.list(head, MAX_ENTRIES)),
   ]);
   const fps = new Map<string, string>();
@@ -1623,11 +1625,11 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   const sides = blockSides(vol);
   let fps: Map<string, string> | null = null;
   let headNow = vol.headCommitId!;
-  const pass = async (at: string | undefined) => {
+  const pass = async (at: string | undefined, frozen = false) => {
     guard.check();
     const prev = fps;
     const force = prev ? (p: string, fp: string) => prev.get(p) !== fp : null;
-    const s = await blockPass(volumeId, sides, headNow, at, force, parallel, guard);
+    const s = await blockPass(volumeId, sides, headNow, at, force, parallel, guard, frozen);
     // The counters only: an outcome is kept (admin batches), a pass's per-file maps are not.
     const { fps: _f, head: _h, ...counts } = s;
     out.passes!.push(counts);
@@ -1680,7 +1682,7 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
     await db.transaction((tx: any) => journalMove(tx, volumeId, lease));
     await sfsConversionFence(volumeId, true, () => lease.renew());
     finalAt = await retrying(() => sfsFiles.head(volumeId));
-    await pass(finalAt ?? undefined);
+    await pass(finalAt ?? undefined, true);
   } catch (e: any) {
     return stop('failed', 'final', e?.message ?? String(e));
   }
