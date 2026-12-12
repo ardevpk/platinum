@@ -19,13 +19,13 @@ from core import Fail, Skip, check
 _ENC = lambda s: urllib.parse.quote(s, safe="-_.~")
 
 
-def _signer(ctx, akid, secret):
+def _signer(ctx, akid, secret, root="/v1/s3"):
     """call(method, "/bucket/key?query", body, headers) -> (status, body, headers), SigV4 over /v1/s3."""
     base = urllib.parse.urlparse(ctx.t.api)
 
     def call(method, path, body=b"", headers=None):
         p, _, qs = path.partition("?")
-        canon_path = "/v1/s3" + "/".join(_ENC(seg) for seg in p.split("/"))
+        canon_path = root + "/".join(_ENC(seg) for seg in p.split("/"))
         pairs = sorted((_ENC(k), _ENC(v)) for k, v in urllib.parse.parse_qsl(qs, keep_blank_values=True))
         cq = "&".join(f"{k}={v}" for k, v in pairs)
         now = dt.datetime.now(dt.timezone.utc)
@@ -344,3 +344,54 @@ def s3_public_read(ctx):
             vols.cleanup()
     if bad:
         raise Fail("; ".join(bad))
+
+
+@check("volume.s3.alert_counters", "volume", kind="correctness")
+def s3_alert_counters(ctx):
+    """The volume S3 API counts what it answers for alerting (alert-cron's vol_s3_5xx_rate and
+    vol_s3_latency_p95 read the same counts from region_state): 12 unsigned GETs of a missing
+    volume's object each answer 403 AccessDenied, and the CP's platinum_vol_s3_answers_total rises
+    by at least 12 (platinum_vol_s3_errors_total counts only 5xx). Needs the admin
+    /metrics of the target (the bench CP's own token, or meta.admin_key_file). Before: no counter."""
+    from checks_load_cp import admin_token, metrics
+
+    if not admin_token(ctx):
+        raise Skip(f"no admin token for {ctx.t.name}: /metrics is admin-only")
+    m0 = metrics(ctx)
+    if "platinum_vol_s3_answers_total" not in m0:
+        raise Fail("/metrics has no platinum_vol_s3_answers_total: the S3 front does not count its answers")
+    n = 12
+    for i in range(n):
+        code, body, _ = rq(ctx, "GET", f"{ctx.t.api}/v1/s3/vol_00000000000000000000000000/alert-{i}", absolute=True)
+        if (code, _code(body)) != (403, "AccessDenied"):
+            raise Fail(f"unsigned GET of a missing volume -> {code} {_code(body)}, want 403 AccessDenied")
+    # Several CP processes may answer /metrics (blue-green): read until this one shows the requests.
+    seen = []
+    for _ in range(6):
+        m1 = metrics(ctx)
+        a = m1.get("platinum_vol_s3_answers_total", 0) - m0["platinum_vol_s3_answers_total"]
+        e = m1.get("platinum_vol_s3_errors_total", 0) - m0.get("platinum_vol_s3_errors_total", 0)
+        seen.append((a, e))
+        if a >= n:
+            ctx.metric("vol_s3_answers_counted", a)
+            return
+    raise Fail(f"platinum_vol_s3_answers_total rose by {[s[0] for s in seen]} after {n} S3 answers, want >= {n}")
+
+@check("volume.s3.archive_boundary", "volume", kind="correctness", cost="light")
+def archive_boundary(ctx):
+    """An unbound bucket has no archive access. Historical bulk deletes fail before touching files."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code in (400, 404):
+        raise Skip("S3 credentials unavailable for the eval key")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}")
+    bucket = "/unbound-" + os.urandom(12).hex()
+    keys = (cred["access_key_id"], cred["secret_access_key"])
+    archive = _signer(ctx, *keys, root="/v1/s3-archive")
+    status, xml, _ = archive("GET", bucket + "?object-lock")
+    if status != 403 or _code(xml) != "AccessDenied":
+        raise Fail(f"unbound archive -> {status} {_code(xml)}")
+    historical = b"<Delete><Object><Key>live</Key><VersionId>past</VersionId></Object></Delete>"
+    status, xml, _ = _signer(ctx, *keys)("POST", bucket + "?delete", historical)
+    if status != 400 or _code(xml) != "InvalidArgument":
+        raise Fail(f"historical DeleteObjects -> {status} {_code(xml)}")
