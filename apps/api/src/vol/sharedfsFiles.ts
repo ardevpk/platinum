@@ -214,7 +214,7 @@ export async function sharedfsFilesReachable(ms = 10_000): Promise<boolean> {
 const PASS = new Set([
   'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',
   'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full',
-  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed', 'conversion_busy',
+  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed', 'conversion_busy', 'incomplete_listing',
 ]);
 
 type CallInit = {
