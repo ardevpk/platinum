@@ -43,7 +43,7 @@ const gateway = Bun.serve({
       for (const [f, b] of files) {
         const segs = f.split('/');
         for (let i = 1; i < segs.length; i++) dirs.add(segs.slice(0, i).join('/'));
-        out.push({ path: `/${f}`, type: 'file', size: b.length, mtime: MTIME, mode: 0o100644 });
+        out.push({ path: `/${f}`, type: 'file', size: b.length, mtime: MTIME, mode: 0o100644, nlink: 1 });
       }
       for (const d of dirs) out.push({ path: `/${d}`, type: 'dir', size: 0, mtime: MTIME, mode: 0o40755 });
       return Response.json({ entries: out.sort((a, b) => a.path.localeCompare(b.path)), nextCursor: null });

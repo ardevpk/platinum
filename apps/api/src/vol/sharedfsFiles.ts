@@ -214,7 +214,7 @@ export async function sharedfsFilesReachable(ms = 10_000): Promise<boolean> {
 const PASS = new Set([
   'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',
   'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full',
-  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed',
+  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed', 'conversion_busy',
 ]);
 
 type CallInit = {
@@ -325,6 +325,18 @@ export async function call(method: string, vol: string, op: string, q: Record<st
 
 const json = async <T>(r: Promise<Response>): Promise<T> => (await r).json() as Promise<T>;
 
+// Read the current token BEFORE proving ownership. Even an open → open
+// transition advances the token, invalidating delayed calls from prior owners.
+export async function sfsConversionFence(vol: string, frozen: boolean, checkLease: () => Promise<boolean>): Promise<void> {
+  type Fence = { token: string; frozen: boolean };
+  const op = 'conversion-fence';
+  const prior = await json<Fence>(call('GET', vol, op, {}));
+  if (typeof prior?.token !== 'string' || typeof prior.frozen !== 'boolean') throw new Error('invalid shared volume fence');
+  if (!await checkLease()) throw new Error('the volume move lease was lost before fencing');
+  const next = await json<Fence>(call('POST', vol, op, { expected: prior.token, state: frozen ? 'frozen' : 'open' }));
+  if (!next?.token || next.token === prior.token || next.frozen !== frozen) throw new Error('shared volume fence change was not confirmed');
+}
+
 export const sfsFiles: SfsFiles = {
   async head(vol) { return (await json<{ stamp: string | null }>(call('GET', vol, 'head', {}))).stamp; },
   async list(vol, q) {
@@ -341,7 +353,7 @@ export const sfsFiles: SfsFiles = {
     }));
   },
   mkdir(vol, path, a = {}, o = {}) {
-    return json(call('POST', vol, 'mkdir', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }, { signal: o.signal }));
+    return json(call('POST', vol, 'mkdir', { path, mode: a.mode !== undefined ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }, { signal: o.signal }));
   },
   symlink(vol, path, target, mtimeMs, o = {}) {
     return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }, { signal: o.signal }));

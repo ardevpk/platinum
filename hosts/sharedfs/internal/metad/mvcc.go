@@ -175,7 +175,7 @@ func (c *txc) roCheck() error {
 	if c.at != nil {
 		return fail(wire2.EROFS, "time-travel session is read-only")
 	}
-	return nil
+	return writable(c.tx.Get(c.k.conversion()))
 }
 
 // vset writes a live row and, on an MVCC volume, its history row.

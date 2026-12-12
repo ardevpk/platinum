@@ -120,9 +120,12 @@ function view(r: Row, fsType: string): ConvertRun {
   let state = r.state as ConvertRun['state'];
   let { result, step, detail } = r;
   if (state === 'running' && r.stale) {
-    // The process died after the flip committed: the volume is what it was asked to become.
-    if (fsType === FS_OF[to]) { state = 'done'; result = 'converted'; step = null; detail = `the volume is ${to}; the run that moved it stopped before it reported`; }
-    else { state = 'interrupted'; detail = `the control plane running the move stopped; the volume is still ${from}. POST again to resume`; }
+    // The flip can commit before the last guest acknowledges its new mount.
+    state = 'interrupted';
+    result = null;
+    detail = fsType === FS_OF[to]
+      ? `the volume is ${to}, but the move stopped before confirming all mounts`
+      : `the control plane running the move stopped; the volume is still ${from}. POST again to resume`;
   }
   return {
     id: r.id, volume_id: r.volume_id, to, state, result, step, detail,

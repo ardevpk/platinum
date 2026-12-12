@@ -168,7 +168,7 @@ export async function listFiles(vol: VolumeRecord, at: CommitRecord, q: { path: 
 
 
 
-export type DiffSide = { type: string; size: number; mode: number; mtime: number };
+export type DiffSide = { nlink?: number; type: string; size: number; mode: number; mtime: number };
 export type DiffChangeApi = {
   status: 'added' | 'modified' | 'deleted' | 'renamed';
   path: string; old_path: string | null; type: string;
@@ -176,7 +176,7 @@ export type DiffChangeApi = {
 };
 
 const diffSide = (m: any): DiffSide | null => m
-  ? { type: String(m.type ?? 'other'), size: Number(m.size ?? 0), mode: Number(m.mode ?? 0), mtime: Number(m.mtime ?? 0) }
+  ? { ...(m.nlink !== undefined ? { nlink: Number(m.nlink) } : {}), type: String(m.type ?? 'other'), size: Number(m.size ?? 0), mode: Number(m.mode ?? 0), mtime: Number(m.mtime ?? 0) }
   : null;
 
 /** The gateway's change row, as the public snake_case shape. */
@@ -374,7 +374,9 @@ export type MutateOp =
   | { op: 'copy'; src: string; dst: string; into?: boolean; recursive: boolean; overwrite: boolean }
   | { op: 'move'; src: string; dst: string; into?: boolean; overwrite: boolean }
   | { op: 'remove'; path: string; recursive: boolean }
-  | { op: 'mkdirs'; path: string };
+  | { op: 'mkdirs'; path: string }
+  | { op: 'restore_attrs'; path: string; mode: number; mtime: number }
+  | { op: 'restore_symlink'; path: string; target: string; mtime: number };
 
 export async function removeIfVersion(vol: VolumeRecord, author: Author, path: string, version: string) {
   const head = await headOf(vol);
@@ -389,7 +391,7 @@ export async function removeIfVersion(vol: VolumeRecord, author: Author, path: s
 
 export function mutateFiles(vol: VolumeRecord, author: Author, ops: MutateOp[]) {
   const wire = ops.map((o) => {
-    if (o.op === 'remove' || o.op === 'mkdirs') return { ...o, path: apiPath(o.path) };
+    if ('path' in o) return { ...o, path: apiPath(o.path) };
     return { ...o, src: apiPath(o.src), dst: apiPath(o.dst) };
   });
   return mutate(vol, author, (base, commitId) => gatewayCall(vol, 'POST', 'mutate', {
