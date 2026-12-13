@@ -2,34 +2,27 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "drop-git-sync-paths",
   "pr": 4401,
-  "commit": "eeb90a56c37143f668d9403aeb49a571943654e1",
-  "claim": "A block volume row still marked sync_mode \"git\" mounts with the drive payload and gets 1 volume.sync per head move, up from 0: no code path reads the column any more.",
+  "commit": "153b20d5b185c2bbd5241f804b1ff61fe2853351",
+  "claim": "The retirement migration refuses a live Git data volume. After the drain it rejects stale Git writes and keeps root disks out of automatic sync.",
   "metrics": [
     {
-      "name": "volume.sync commands sent to a private mount of a git-marked volume when its head moves",
-      "unit": "commands",
-      "before": 0,
-      "after": 1,
+      "name": "Stale Git writes accepted for an existing block data volume",
+      "unit": "writes",
+      "before": 1,
+      "after": 0,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=<scratch Postgres 16, bun run db:migrate> bun test src/vol/blockDriveOnly.int.test.ts (bun, macOS, 2026-12-10), case 'a row still marked git mounts and syncs as a drive'. Before = #4398 head 243ddb01f (copy of apps/api, apps/edge) with this file: that case fails; after = this commit: 8 pass"
+      "source": "PostgreSQL 16 with Bun 1.4.2. Ran blockDriveOnly.int.test.ts before and after migration 0261. The first UPDATE succeeded before the guard and failed with SQLSTATE 23514 afterward."
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/vol/blockDriveOnly.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/blockDriveOnly.int.test.ts against a scratch Postgres 16 migrated with bun run db:migrate: 8 pass, 0 fail",
+      "command": "cd apps/api && bun test ./src/vol/blockDriveOnly.int.test.ts (8 pass, 103 assertions)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "#4398 head 243ddb01f with this test file: 7 pass, 1 fail. The git-marked volume's mount payload had no drive flag and a head move sent 0 volume.sync"
-    },
-    {
-      "id": "apps/api volume suites touched by the signatures",
-      "kind": "integration",
-      "command": "cd apps/api && bun test, one file per process: commits.int 26/0, mergeRetention.int 17/0, convertBulk.int 7/0, driveLogFresh.int 11/0, driveSubimageFallback.int 9/0, fsyncPolicy 5/0, policyPayload 3/0, rpoPolicy 10/0, volumeFormat 8/0, chunksPlacement 12/0, asyncIndex.int 14/0, exclusiveMounts.int 25/0, driveLog.int 7/0, bootReads.int 2/0; bunx tsc --noEmit clean",
-      "result": "pass",
-      "fails_without_change": false
+      "without_change": "Using the schema through 0260 the stale Git UPDATE unexpectedly succeeded. Seven tests passed and one failed."
     },
     {
       "id": "verify/giga/checks_volume_sync_mode.py::volume.sync_mode_ignored",
@@ -42,23 +35,23 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "eeb90a56c37143f668d9403aeb49a571943654e1",
+      "commit": "153b20d5b185c2bbd5241f804b1ff61fe2853351",
       "result": "pass",
-      "detail": "Local run on a developer machine of 245 API test files, one per process: 1858 pass, 30 fail before the fixture updates; the 10 tied to this change now pass and the other 20 fail the same way on an origin/main copy here or stop at the local disk floor",
-      "source": "apps/api on this branch, scratch Postgres 16 with bun run db:migrate, each file in its own bun process"
+      "detail": "Migration refused a seeded live Git data volume, then applied after switching the fixture to Drive. All eight mode and mount tests passed with the guard in place.",
+      "source": "Local PostgreSQL 16, bun run db:migrate and bun test ./src/vol/blockDriveOnly.int.test.ts"
     }
   ],
   "not_measured": [
     {
       "what": "any prod or lane run",
-      "why": "This PR is a draft that may merge only after every prod region has converted its git-mode data volumes, which needs Allen's go; nothing was run against prod"
+      "why": "Full retirement requires a completed drain in every target database. Only disposable local data was changed."
     },
     {
       "what": "pre-prod gate on this head",
       "why": "Runs once the conversion is done and the PR is ready; the gate runs on staging's head after merge"
     }
   ],
-  "rollback": "Revert the PR. Root disks are still written sync_mode 'git' and data volumes are all 'drive' after the conversion, so the code before this change reads every row the same way.",
+  "rollback": "Roll back the binary to the drain release while keeping Drive data and the constraint. A return to Git writes requires a separate forward migration after all retirement binaries have stopped.",
   "links": [
     "apps/api/src/vol/mounts.ts",
     "apps/api/src/vol/blockDriveOnly.int.test.ts"
