@@ -4,56 +4,31 @@
 // tag or block is touched, so history, tags, restore and fork read the same
 // commits before and after.
 //
-// A flip is safe only while the volume is quiet, because a running mount was
-// sent the payload of the mode it opened in (mounts.ts volMountPayload) and a
-// queued merge was decided for the mode its side was written in:
-//
-//   - no live mount that holds a device: every row with unmounted_at NULL is
-//     'parked' (a stopped sandbox: its next boot builds its payload from the
-//     new mode) or 'failed' (a held optional mount: its retry does the same);
-//   - no ended mount whose host may still commit through it (dirty bytes, or
-//     a commit after it ended, inside the 14 days gc.ts keeps such rows);
-//   - no merge job that can still land (pending, running, or parked and not
-//     superseded), and no open commit intent.
-//
-// A volume that is not quiet is reported with its reason and left alone; the
-// next run tries it again (a Kortix workspace goes quiet when its box stops).
-// The check and the flip are one transaction that holds the volume row and
-// every live mount row, so a boot re-pointing a parked row (it locks the row,
-// mounts.ts bootReads) either lands first and is seen as live, or waits and
-// re-points under the new mode. An attach that read the volume before the
-// flip and inserts its row after can still open under the old mode's
-// payload; that mount then syncs as a drive from the volume's next head move
-// (volume.sync runs on any writable mount) and gets the drive payload at its
-// next boot. Nothing is lost either way: its commits merge like any other.
-//
-// Every new block volume is already drive (vol/service.ts SYNC_MODE), so
-// any org's git volumes may move.
-//
-// Root disks and shared volumes are never converted (a root disk is its
-// volume's one writer; a shared volume has no sync mode). Rollback is the
-// same flip to 'git' under the same checks; the conflict copies a drive-mode
-// merge made while converted stay as ordinary files.
+// A parked device may resume from vol-meta.json with the old sync policy,
+// even when the next boot payload specifies Drive. Wait for every mount to
+// end, including parked roots whose volumes.mount_path is null.
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { scheduleDriveSync } from './driveSync';
 
 export type SyncModeTarget = 'drive' | 'git';
-export type ConvertBlocker = 'live_mount' | 'ended_mount_unsaved' | 'unmerged_commits' | 'commit_in_flight' | 'root_disk' | 'sharedfs' | 'deleted' | 'not_found';
+export type ConvertBlocker = 'busy' | 'unsupported' | 'detach_parked_mount' | 'live_mount' | 'ended_mount_unsaved' | 'unmerged_commits' | 'commit_in_flight' | 'root_disk' | 'sharedfs' | 'deleted' | 'not_found';
 export type ConvertOutcome = { volumeId: string; outcome: 'converted' | 'already' | 'blocked'; from?: string; to: SyncModeTarget; blocker?: ConvertBlocker };
 
-/** Rows whose mount still holds a device, or may: every live state but parked and failed. */
-const LIVE_SQL = sql.raw(`m.unmounted_at IS NULL AND m.state NOT IN ('parked', 'failed')`);
-/** An ended mount its host may still commit through (gc.ts keeps it for the same window). */
-const ENDED_UNSAVED_SQL = sql.raw(`m.unmounted_at IS NOT NULL AND m.unmounted_at > now() - interval '14 days'
-  AND (m.dirty_bytes > 0 OR (m.last_commit_at IS NOT NULL AND m.last_commit_at > m.unmounted_at))`);
+const LIVE_SQL = sql.raw(`m.unmounted_at IS NULL`);
+// An ended mount may still save. Block known unsaved work and open intents.
+// A later Git save on a changed head merges with Drive's keep-both policy.
+const ENDED_UNSAVED_SQL = sql.raw(`m.unmounted_at IS NOT NULL
+  AND (m.dirty_bytes > 0 OR m.unsaved_since IS NOT NULL OR m.last_commit_at > m.unmounted_at)`);
 /** A merge job that can still land (gc.ts UNRESOLVED_JOB). */
 const UNRESOLVED_SQL = sql.raw(`(j.state IN ('pending', 'running') OR (j.state = 'failed' AND j.superseded_at IS NULL))`);
 
 /** Per-volume facts the decision reads, as one SQL row: the counts behind each blocker. */
 export function factsSql(volumeId: ReturnType<typeof sql>) {
   return sql`
+    EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${LIVE_SQL} AND m.mount_path = '/') AS root_mount,
+    EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${LIVE_SQL} AND m.state = 'parked') AS parked_mount,
     (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${LIVE_SQL}) AS live_mounts,
     (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${LIVE_SQL} AND NOT m.read_only AND m.pinned_commit_id IS NULL) AS live_writers,
     (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${ENDED_UNSAVED_SQL}) AS ended_unsaved,
@@ -61,13 +36,22 @@ export function factsSql(volumeId: ReturnType<typeof sql>) {
     (SELECT count(*)::int FROM volume_commit_intents i WHERE i.volume_id = ${volumeId} AND i.state = 'active') AS intents`;
 }
 
-export type Facts = { live_mounts: number; live_writers: number; ended_unsaved: number; unmerged: number; intents: number };
+// This check belongs to mode changes only. A Drive-to-Shared run uses
+// factsSql itself while holding the move lease.
+function moving(volumeId: ReturnType<typeof sql>) {
+  return sql`(EXISTS (SELECT 1 FROM leader_lease WHERE scope = 'drive-to-shared:' || ${volumeId} AND expires_at > now())
+    OR EXISTS (SELECT 1 FROM volume_move_recovery WHERE volume_id = ${volumeId}))`;
+}
+
+export type Facts = { moving: boolean; root_mount: boolean; parked_mount: boolean; live_mounts: number; live_writers: number; ended_unsaved: number; unmerged: number; intents: number };
 
 /** The first reason a volume may not be flipped now, or null. */
 export function blockerOf(v: { mount_path: string | null; fs_type: string | null; deleted_at: unknown }, f: Facts): ConvertBlocker | null {
+  if (f.moving) return 'busy';
   if (v.deleted_at) return 'deleted';
-  if (v.mount_path === '/') return 'root_disk';
+  if (v.mount_path === '/' || f.root_mount) return 'root_disk';
   if ((v.fs_type ?? 'block') !== 'block') return 'sharedfs';
+  if (f.parked_mount) return 'detach_parked_mount';
   if (Number(f.live_mounts) > 0) return 'live_mount';
   if (Number(f.ended_unsaved) > 0) return 'ended_mount_unsaved';
   if (Number(f.unmerged) > 0) return 'unmerged_commits';
@@ -82,12 +66,19 @@ export function blockerOf(v: { mount_path: string | null; fs_type: string | null
  */
 export async function convertVolumeSyncMode(volumeId: string, to: SyncModeTarget = 'drive', opts: { dryRun?: boolean } = {}): Promise<ConvertOutcome> {
   const res: ConvertOutcome = await db.transaction(async (tx: any) => {
-    const [v] = await tx.execute(sql`SELECT id, org_id, sync_mode, mount_path, fs_type, deleted_at FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
+    // Hot attach reads the mode under the shared rootvol lock. Create can
+    // already hold the mount FK before taking that lock, so never wait for
+    // its KEY SHARE here. An intent takes KEY SHARE too (commits.ts).
+    const busy: ConvertOutcome = { volumeId, outcome: 'blocked', to, blocker: 'busy' };
+    const [lock] = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(hashtext(${`rootvol:${volumeId}`})) AS acquired`);
+    if (!lock.acquired) return busy;
+    const [v] = await tx.execute(sql`SELECT id, driver, kind, sync_mode, mount_path, fs_type, deleted_at
+      FROM volumes WHERE id = ${volumeId} FOR UPDATE SKIP LOCKED`) as any[];
+    if (!v && (await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId}`)).length) return busy;
     if (!v) return { volumeId, outcome: 'blocked', to, blocker: 'not_found' } as ConvertOutcome;
+    if (v.driver !== 'vold' || v.kind === 'cache') return { volumeId, outcome: 'blocked', to, blocker: 'unsupported' } as ConvertOutcome;
     if (v.sync_mode === to) return { volumeId, outcome: 'already', from: v.sync_mode, to } as ConvertOutcome;
-    // The live rows, held: a boot that re-points one waits for this decision.
-    await tx.execute(sql`SELECT id FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL ORDER BY id FOR NO KEY UPDATE`);
-    const [f] = await tx.execute(sql`SELECT ${factsSql(sql`${volumeId}`)}`) as any[];
+    const [f] = await tx.execute(sql`SELECT ${moving(sql`${volumeId}`)} AS moving, ${factsSql(sql`${volumeId}`)}`) as any[];
     const blocker = blockerOf(v, f as Facts);
     if (blocker) return { volumeId, outcome: 'blocked', from: v.sync_mode, to, blocker } as ConvertOutcome;
     if (opts.dryRun) return { volumeId, outcome: 'converted', from: v.sync_mode, to } as ConvertOutcome;
@@ -110,7 +101,7 @@ export type SyncModeCandidate = {
 export async function listSyncModeCandidates(orgs: string[], opts: { from?: SyncModeTarget; only?: string[]; limit?: number } = {}): Promise<SyncModeCandidate[]> {
   const arr = (xs: string[]) => sql`ARRAY[${sql.join(xs.map((x) => sql`${x}`), sql`, `)}]::text[]`;
   const rows = await db.execute(sql`
-    SELECT v.id, v.org_id, v.name, v.sync_mode, v.mount_path, v.fs_type, v.deleted_at, ${factsSql(sql`v.id`)}
+    SELECT v.id, v.org_id, v.name, v.sync_mode, v.mount_path, v.fs_type, v.deleted_at, ${moving(sql`v.id`)} AS moving, ${factsSql(sql`v.id`)}
       FROM volumes v
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.sync_mode = ${opts.from ?? 'git'}
        AND COALESCE(v.fs_type, 'block') = 'block' AND v.mount_path IS DISTINCT FROM '/'

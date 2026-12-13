@@ -272,17 +272,30 @@ dbTest('a git volume keeps git until converted; the converter waits for it to be
   const report = syncModeReport(await listSyncModeCandidates([ORG]));
   expect(report.orgs[0]).toMatchObject({ orgId: ORG, openForks: 1, blocked: { live_mount: 1 } });
   expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'live_mount' });
-  // An unmerged commit holds it too, after the mount stops (parked).
+  // A parked mount can resume the original Git policy. Only detachment ends it.
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE volume_id = ${id}`;
+  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'detach_parked_mount' });
+  await pg`UPDATE volume_mounts SET mount_path = '/' WHERE volume_id = ${id}`;
+  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'root_disk' });
+  await pg`UPDATE volume_mounts SET mount_path = '/workspace', state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id}`;
   const side = newCommitId(), job = newMergeJobId();
   const [mrow] = await pg`SELECT id FROM volume_mounts WHERE volume_id = ${id}`;
+  // Even after the row ended, a late host save can open an intent.
+  const { beginIntentGuarded } = await import('./commits');
+  const pending = await beginIntentGuarded({ volumeId: id, mountId: mrow!.id, hostId, commitId: side });
+  expect(pending).not.toBeNull();
+  try {
+    expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'commit_in_flight' });
+  } finally {
+    await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${id}`;
+  }
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, on_head, kind, base_id, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written)
            SELECT ${side}, ${id}, ${ORG}, false, 'side', head_commit_id, 'sandbox', ${mrow!.id}, ${sha('5')}, ${sha('6')}, 1073741824, true FROM volumes WHERE id = ${id}`;
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${job}, ${id}, ${side}, 'pending')`;
   expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'unmerged_commits' });
   expect(syncModeReport(await listSyncModeCandidates([ORG])).orgs[0]).toMatchObject({ unmergedCommits: 1, openForks: 0 });
   await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
-  // Quiet (a parked row is fine: its next boot builds the new payload): converted, and again is a no-op.
+  // Quiet after detach and merge. Running again is a no-op.
   expect(await convertVolumeSyncMode(id, 'drive', { dryRun: true })).toMatchObject({ outcome: 'converted', from: 'git' });
   expect((await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode).toBe('git');
   expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'converted', from: 'git', to: 'drive' });
@@ -299,6 +312,43 @@ dbTest('a git volume keeps git until converted; the converter waits for it to be
   expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'live_mount' });
   await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id} AND unmounted_at IS NULL`;
   await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE sandbox_id = ${next.sbx} AND status = 'pending'`;
+  const { claimMoveLease } = await import('./driveToShared');
+  const lease = await claimMoveLease(id);
+  expect(lease).not.toBeNull();
+  try {
+    expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+  } finally { await lease!.release(); }
+  await pg`INSERT INTO volume_move_recovery (volume_id, slots, frozen) VALUES (${id}, '[]', true)`;
+  expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+  await pg`DELETE FROM volume_move_recovery WHERE volume_id = ${id}`;
   expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'converted', from: 'drive', to: 'git' });
   await remove(name, id);
 }, 120_000);
+
+dbTest('a late Git save after the switch merges under Drive conflict rules', async () => {
+  const { convertVolumeSyncMode } = await import('./convertSyncMode');
+  const { beginIntentGuarded, submitCommit } = await import('./commits');
+  const { id, name, head } = await legacyGitVolume();
+  const { sbx } = await mount(name);
+  const [row] = await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id} RETURNING id`;
+  expect((await convertVolumeSyncMode(id)).outcome).toBe('converted');
+  await headMoves(id, sbx);
+  const save = { volumeId: id, hostId, mountId: row!.id, commitId: newCommitId(), baseCommitId: head };
+  const intent = await beginIntentGuarded(save);
+  expect(intent).not.toBeNull();
+  expect((await convertVolumeSyncMode(id, 'git')).blocker).toBe('commit_in_flight');
+  const result = await submitCommit({ ...save, intentId: intent!.intentId, imageSha: sha('3'), indexSha: sha('4'),
+    sizeBytes: 1073741824, logicalBytes: 4096, fileCount: 1, authorKind: 'sandbox' });
+  expect(result.outcome).toBe('queued');
+  for (let i = 0; i < 100; i++) {
+    const [cmd] = await pg`SELECT c.payload FROM volume_merge_jobs j JOIN host_commands c ON c.id = j.command_id
+      WHERE j.volume_id = ${id} AND j.side_commit_id = ${save.commitId}`;
+    if (cmd) {
+      expect(cmd.payload.jobs[0].keepBoth).toBe(true);
+      expect((await convertVolumeSyncMode(id, 'git')).outcome).toBe('blocked');
+      return;
+    }
+    await Bun.sleep(20);
+  }
+  throw new Error('late save never reached the merge worker');
+}, 30_000);
