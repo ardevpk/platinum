@@ -355,7 +355,7 @@ dbTest('a late Git save after the switch merges under Drive conflict rules', asy
 
 dbTest('Git drain waits for detach, skips busy volumes and rejects an attach prepared before the flip', async () => {
   const { onSandboxState } = await import('./mounts');
-  const { convertQuietGitVolumes, convertVolumeSyncMode } = await import('./convertSyncMode');
+  const { convertQuietGitVolumes, convertVolumeSyncMode, listSyncModeCandidates } = await import('./convertSyncMode');
   const { K, __setConfigValueForTest } = await import('../config');
   const { db } = await import('../db/client');
   const { assertAttachBeside, attachBesideChecks } = await import('./rootVolume');
@@ -386,6 +386,8 @@ dbTest('Git drain waits for detach, skips busy volumes and rejects an attach pre
     expect(await modeOf(b.id)).toBe('drive');
     // A rollback with the sweep enabled would immediately be undone.
     expect(await convertVolumeSyncMode(b.id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+    const [candidate] = await listSyncModeCandidates([ORG], { only: [b.id], from: 'drive' });
+    expect(candidate?.blocker).toBe('busy');
     // The attach prepared before conversion must fail inside SQL even
     // when its COMMIT was pipelined behind the checks.
     const beside = attachBesideChecks(stale, { refuseInSql: true });

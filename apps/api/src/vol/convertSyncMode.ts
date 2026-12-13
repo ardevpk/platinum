@@ -114,8 +114,9 @@ export async function listSyncModeCandidates(orgs: string[], opts: { from?: Sync
      ORDER BY v.org_id, v.id
      ${opts.limit ? sql`LIMIT ${opts.limit}` : sql``}
   `) as any[];
+  const rollbackBlocked = opts.from === 'drive' && cfgBool(K.VOL_GIT_DRAIN);
   return rows.map((r) => ({
-    volumeId: r.id, orgId: r.org_id, name: r.name, syncMode: r.sync_mode, blocker: blockerOf(r, r),
+    volumeId: r.id, orgId: r.org_id, name: r.name, syncMode: r.sync_mode, blocker: rollbackBlocked ? 'busy' : blockerOf(r, r),
     liveMounts: Number(r.live_mounts), liveWriters: Number(r.live_writers), endedUnsaved: Number(r.ended_unsaved),
     unmerged: Number(r.unmerged), intents: Number(r.intents),
   }));
