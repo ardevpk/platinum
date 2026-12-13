@@ -6,10 +6,7 @@
 //
 // A parked device may resume from vol-meta.json with the old sync policy,
 // even when the next boot payload specifies Drive. Wait for every mount to
-// end, including parked roots whose volumes.mount_path is null. The automatic
-// drain is opt-in after all CPs enforce the fences. Disable it before manual
-// rollback. Deletion triggers a check and the sweep catches later detaches,
-// commits and merges.
+// end, including parked roots whose volumes.mount_path is null.
 
 import { sql, type SQL } from 'drizzle-orm';
 import { cfgBool, K } from '../config';
@@ -21,8 +18,8 @@ export type ConvertBlocker = 'busy' | 'unsupported' | 'detach_parked_mount' | 'l
 export type ConvertOutcome = { volumeId: string; outcome: 'converted' | 'already' | 'blocked'; from?: string; to: SyncModeTarget; blocker?: ConvertBlocker };
 
 const LIVE_SQL = sql.raw(`m.unmounted_at IS NULL`);
-// The ended row still authorizes a late commit until GC removes it. Neither
-// its age nor a stale dirty-bytes sample proves the host finished draining.
+// An ended mount may still save. Block known unsaved work and open intents.
+// A later Git save on a changed head merges with Drive's keep-both policy.
 const ENDED_UNSAVED_SQL = sql.raw(`m.unmounted_at IS NOT NULL
   AND (m.dirty_bytes > 0 OR m.unsaved_since IS NOT NULL OR m.last_commit_at > m.unmounted_at)`);
 /** A merge job that can still land (gc.ts UNRESOLVED_JOB). */
@@ -40,10 +37,18 @@ export function factsSql(volumeId: ReturnType<typeof sql>) {
     (SELECT count(*)::int FROM volume_commit_intents i WHERE i.volume_id = ${volumeId} AND i.state = 'active') AS intents`;
 }
 
-export type Facts = { root_mount: boolean; parked_mount: boolean; live_mounts: number; live_writers: number; ended_unsaved: number; unmerged: number; intents: number };
+// This check belongs to mode changes only. A Drive-to-Shared run uses
+// factsSql itself while holding the move lease.
+function moving(volumeId: ReturnType<typeof sql>) {
+  return sql`(EXISTS (SELECT 1 FROM leader_lease WHERE scope = 'drive-to-shared:' || ${volumeId} AND expires_at > now())
+    OR EXISTS (SELECT 1 FROM volume_move_recovery WHERE volume_id = ${volumeId}))`;
+}
+
+export type Facts = { moving: boolean; root_mount: boolean; parked_mount: boolean; live_mounts: number; live_writers: number; ended_unsaved: number; unmerged: number; intents: number };
 
 /** The first reason a volume may not be flipped now, or null. */
 export function blockerOf(v: { mount_path: string | null; fs_type: string | null; deleted_at: unknown }, f: Facts): ConvertBlocker | null {
+  if (f.moving) return 'busy';
   if (v.deleted_at) return 'deleted';
   if (v.mount_path === '/' || f.root_mount) return 'root_disk';
   if ((v.fs_type ?? 'block') !== 'block') return 'sharedfs';
@@ -73,8 +78,9 @@ export async function convertVolumeSyncMode(volumeId: string, to: SyncModeTarget
     if (!v && (await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId}`)).length) return busy;
     if (!v) return { volumeId, outcome: 'blocked', to, blocker: 'not_found' } as ConvertOutcome;
     if (v.driver !== 'vold' || v.kind === 'cache') return { volumeId, outcome: 'blocked', to, blocker: 'unsupported' } as ConvertOutcome;
+    if (to === 'git' && cfgBool(K.VOL_GIT_DRAIN)) return busy;
     if (v.sync_mode === to) return { volumeId, outcome: 'already', from: v.sync_mode, to } as ConvertOutcome;
-    const [f] = await tx.execute(sql`SELECT ${factsSql(sql`${volumeId}`)}`) as any[];
+    const [f] = await tx.execute(sql`SELECT ${moving(sql`${volumeId}`)} AS moving, ${factsSql(sql`${volumeId}`)}`) as any[];
     const blocker = blockerOf(v, f as Facts);
     if (blocker) return { volumeId, outcome: 'blocked', from: v.sync_mode, to, blocker } as ConvertOutcome;
     if (opts.dryRun) return { volumeId, outcome: 'converted', from: v.sync_mode, to } as ConvertOutcome;
@@ -97,7 +103,7 @@ export type SyncModeCandidate = {
 export async function listSyncModeCandidates(orgs: string[], opts: { from?: SyncModeTarget; only?: string[]; limit?: number } = {}): Promise<SyncModeCandidate[]> {
   const arr = (xs: string[]) => sql`ARRAY[${sql.join(xs.map((x) => sql`${x}`), sql`, `)}]::text[]`;
   const rows = await db.execute(sql`
-    SELECT v.id, v.org_id, v.name, v.sync_mode, v.mount_path, v.fs_type, v.deleted_at, ${factsSql(sql`v.id`)}
+    SELECT v.id, v.org_id, v.name, v.sync_mode, v.mount_path, v.fs_type, v.deleted_at, ${moving(sql`v.id`)} AS moving, ${factsSql(sql`v.id`)}
       FROM volumes v
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.sync_mode = ${opts.from ?? 'git'}
        AND COALESCE(v.fs_type, 'block') = 'block' AND v.mount_path IS DISTINCT FROM '/'
@@ -170,6 +176,7 @@ async function quietGitVolumes(scope: SQL, limit: number): Promise<string[]> {
      WHERE v.sync_mode = 'git' AND v.deleted_at IS NULL AND v.driver = 'vold'
        AND COALESCE(v.fs_type, 'block') = 'block' AND v.mount_path IS DISTINCT FROM '/'
        AND v.kind IS DISTINCT FROM 'cache' AND ${scope}
+       AND NOT ${moving(sql`v.id`)}
        AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND ((${LIVE_SQL}) OR (${ENDED_UNSAVED_SQL})))
        AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.volume_id = v.id AND ${UNRESOLVED_SQL})
        AND NOT EXISTS (SELECT 1 FROM volume_commit_intents i WHERE i.volume_id = v.id AND i.state = 'active')

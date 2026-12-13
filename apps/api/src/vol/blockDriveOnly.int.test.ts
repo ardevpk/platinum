@@ -312,9 +312,46 @@ dbTest('a git volume keeps git until converted; the converter waits for it to be
   expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'live_mount' });
   await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id} AND unmounted_at IS NULL`;
   await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE sandbox_id = ${next.sbx} AND status = 'pending'`;
+  const { claimMoveLease } = await import('./driveToShared');
+  const lease = await claimMoveLease(id);
+  expect(lease).not.toBeNull();
+  try {
+    expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+  } finally { await lease!.release(); }
+  await pg`INSERT INTO volume_move_recovery (volume_id, slots, frozen) VALUES (${id}, '[]', true)`;
+  expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+  await pg`DELETE FROM volume_move_recovery WHERE volume_id = ${id}`;
   expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'converted', from: 'drive', to: 'git' });
   await remove(name, id);
 }, 120_000);
+
+dbTest('a late Git save after the switch merges under Drive conflict rules', async () => {
+  const { convertVolumeSyncMode } = await import('./convertSyncMode');
+  const { beginIntentGuarded, submitCommit } = await import('./commits');
+  const { id, name, head } = await legacyGitVolume();
+  const { sbx } = await mount(name);
+  const [row] = await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id} RETURNING id`;
+  expect((await convertVolumeSyncMode(id)).outcome).toBe('converted');
+  await headMoves(id, sbx);
+  const save = { volumeId: id, hostId, mountId: row!.id, commitId: newCommitId(), baseCommitId: head };
+  const intent = await beginIntentGuarded(save);
+  expect(intent).not.toBeNull();
+  expect((await convertVolumeSyncMode(id, 'git')).blocker).toBe('commit_in_flight');
+  const result = await submitCommit({ ...save, intentId: intent!.intentId, imageSha: sha('3'), indexSha: sha('4'),
+    sizeBytes: 1073741824, logicalBytes: 4096, fileCount: 1, authorKind: 'sandbox' });
+  expect(result.outcome).toBe('queued');
+  for (let i = 0; i < 100; i++) {
+    const [cmd] = await pg`SELECT c.payload FROM volume_merge_jobs j JOIN host_commands c ON c.id = j.command_id
+      WHERE j.volume_id = ${id} AND j.side_commit_id = ${save.commitId}`;
+    if (cmd) {
+      expect(cmd.payload.jobs[0].keepBoth).toBe(true);
+      expect((await convertVolumeSyncMode(id, 'git')).outcome).toBe('blocked');
+      return;
+    }
+    await Bun.sleep(20);
+  }
+  throw new Error('late save never reached the merge worker');
+}, 30_000);
 
 dbTest('Git drain waits for detach, skips busy volumes and rejects an attach prepared before the flip', async () => {
   const { onSandboxState } = await import('./mounts');
@@ -347,6 +384,8 @@ dbTest('Git drain waits for detach, skips busy volumes and rejects an attach pre
     await sweep();
     expect(await modeOf(a.id)).toBe('git');
     expect(await modeOf(b.id)).toBe('drive');
+    // A rollback with the sweep enabled would immediately be undone.
+    expect(await convertVolumeSyncMode(b.id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
     // The attach prepared before conversion must fail inside SQL even
     // when its COMMIT was pipelined behind the checks.
     const beside = attachBesideChecks(stale, { refuseInSql: true });
