@@ -288,7 +288,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // completePipelined: a host's running report of one org's create, restore or start commits in one round trip (completePipelinedEnabled).
 // deleteSettleAfterAnswer: one org's DELETE /v1/sandboxes/:id answers before its billing settlement finishes (deleteSettleAfterAnswerEnabled).
 // completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -350,6 +350,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserInstantRelease',
   // A person's window for one org's browsers: flags.browser_fit_window, browserFitWindowEnabled().
   'browserFitWindow',
+  // Native local-to-remote text paste in the live browser, off unless this org opts in.
+  'browserClipboardPaste',
   // The unlocked browser for one org's new browsers: flags.browser_unlocked, browserUnlockedEnabled() (browsers/unlocked.ts).
   'browserUnlocked',
   // Fewer database round trips on one org's warm-pool claims: flags.browser_fast_claim, browserFastClaimEnabled().
@@ -366,6 +368,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'execRoutePrime',
   // The org's stateful-template captures get a dense rootfs on each host: templateDensifyEnabled().
   'templateDensify',
+  // The org's stateful-template captures get a compact rootfs, holes kept, on each host: templateCompactEnabled().
+  'templateCompact',
   // The org's restores skip the shell MAC stamp for a native agent: restoreFastNetEnabled().
   'restoreFastNet',
   // One org's creates placed by the burst-spread pick: flags.sched_burst_spread, schedBurstSpreadEnabled().
@@ -1422,12 +1426,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   'db.background_pool': { type: 'boolean', default: false, category: 'flags', description: 'PERF: statements a timer, sweeper or leader loop sends from outside any request go to a small background pool (db/lane.ts, db/client.ts syncBackgroundPool) instead of the request pool, where they queued users behind them. Off: everything as before. Takes effect within one config refresh.' },
   'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
+  'flags.template_compact': { type: 'boolean', default: false, category: 'flags', description: 'PERF: after a template capture, the host rewrites its rootfs compact (host-agent densify.go compact-wanted): every hole kept, each data run in one allocation, so a burst of restores reflinks it in ms instead of queueing on the extent map. Loop XFS 2026-12-12: 1,734 extents to 37, one reflink 172 ms to 2.6 ms. Unlike flags.template_densify it never fills the holes: about no disk beyond the data it rewrites. A capture asked to densify (templateDensify) is densified as before. Per org: limits.org_overrides[org].templateCompact (true/false) wins over this for that org\'s templates; platform templates follow this flag. Captures made before it was on stay as they are until their next capture. OFF = no compact-only captures, as before.' },
   'flags.browser_proxy_prestart': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a platform browser template is captured with its CDP proxy already started and parked (image.ts PROXY_PRESTART, guest/cdp-proxy.cjs): a create restored from it has its proxy listening within milliseconds of the release instead of starting node beside Chromium. us-east 2026-12-11: restore end to proxy listening ~350 ms of a cold create. Takes effect at each browser template capture (seedBaker builder env); captures made with it off keep starting the proxy after the release. Off: as before.' },
   'flags.browser_template_densify': { type: 'boolean', default: false, category: 'flags', description: 'PERF: the platform browser templates (no org, so templateDensify never reached them) get a dense rootfs on each host after their capture (host-agent densify.go, O_DIRECT). Prod 2026-12-11: the headless template rootfs had 2,338 extents, one reflink took 144 ms against 4 ms dense, and a browser burst on one us-east host queued restores to clone= p95 1,727 ms. Costs up to 10 GiB of disk per browser template per host. Captures made before it was on stay sparse until their next capture. Off: browser captures stay sparse as before.' },
   'flags.spawn_fewer_round_trips': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create, clone or fork takes fewer sequential database round trips (prod: ~20 ms each). (1) The credit gate\'s ADMIT answer is reused per org (creditGateCache.ts), aged from when its query was SENT and never past 2 s of that, end to end (the create\'s p_credit re-check included; the same 2 s a create already reused its own answer for), refreshed in the background once it is 1 s old; a refusal or a failed lookup is never kept. An org that runs out, is suspended (postpaid orgs too) or is deleted is refused within 2 s on every control plane, and at once on the one that wrote the suspension, tombstone or postpaid change. (2) A create\'s template lookup is refreshed in the background once its 5 s cache entry is half way, so steady traffic stops paying the miss; no entry is ever served past 5 s, as before. (3) A create placed by an early reservation takes the host facts (region, snapshot presence, policy versions, pool) from the reservation statement\'s RETURNING instead of re-reading the host in its transaction, draws its vsock cid without a probe (the unique index and the retry arbitrate, as on the plain path) and leaves a name collision to the unique index (409 name_taken, as on the plain path). (4) The create response\'s region comes from the facts the create already holds instead of a read after COMMIT. (5) Clone and fork, once the source is loaded and authorised, send their pre-transaction reads together (each still judged at its place, in the same order; none for a memory fork), and their insert transaction in two flights: the spawn lock with the locked pool count, then the child row, its host command (built without re-reading the row it inserts) and its billing anchor with COMMIT; the first vsock cid without a probe, as in (3). (6) A create with an image reads its inline template (`inline-<hash>`) beside the credit gate instead of after it (the gate still refuses first), and keeps a READY one per org and name for 5 s from when its read was sent (api/templates.ts, THE INLINE LOOKUP CACHE); a kept answer is re-checked by the by-id template lookup the create makes anyway, and one gone, not ready or redirected since is read again, uncached; a delete in the same process drops it at once. OFF (default) = every one of these exactly as before. Per org: limits.org_overrides[org].spawnFewerRoundTrips (true/false) wins over this for that org.' },
   'flags.delete_settle_after_answer': { type: 'boolean', default: false, category: 'flags', description: 'PERF: DELETE /v1/sandboxes/:id answers once its own work is durable, not once the billing settlement behind it has run (api/sandboxes.ts, deleteSettlement.ts). Before it answers, as always: the row is tombstoned (deleted_at set, state stopping or deleted) with its secret bindings revoked and the host\'s sandbox.delete command queued, all in one COMMIT, so the sandbox stops counting against the org\'s pool and quotas and can never run again; and its sandbox.delete audit row is committed. What moves behind the answer is the terminal billing settlement, which already runs on the same connection right after that COMMIT: its interval still ends at deleted_at (fixed by the tombstone, not by when it runs), its fallback finalizer still runs when the one-batch settlement does not apply, and a failure is still left to the reconciler\'s close-out, as it is today; none of it was ever part of the answer (a failed settlement answered 200 too). The audit row goes first in that post-COMMIT batch instead of last, so the answer waits for it and not for the settlement. A shutdown waits for settlements still running (drainDeleteSettlements). Prod 2026-12-11: the settlement was >=100 ms of the EU DELETE (p50 160 ms) and >=48 ms of the us-east one (p50 94 ms). Only the accumulator settlement (billing.write_mode accumulators, the org\'s own caller); any other delete is as before. OFF (default) = every DELETE exactly as before. Per org: limits.org_overrides[org].deleteSettleAfterAnswer (true/false) wins over this for that org.' },
   'flags.api_key_auth_one_read': { type: 'boolean', default: false, category: 'flags', description: 'PERF: an API key whose cached row has expired (the per-process credential cache, authCache.ts, 30 s) is read with its creator\'s membership and ban state in ONE statement (api_keys LEFT JOIN bauth_member, bauth_user) instead of three in a row (prod: ~14 ms each, on every key once per 30 s per control plane, holding an auth slot and a request-pool connection). The three rows land in the same cache entries the three reads filled, with the same TTLs; one is not stored when any credential eviction ran while the statement was out (authCache.ts note 3a). Revocation, expiry, membership removal and a ban are judged exactly as before, from the same rows. OFF (default) = the three reads, as before. Per org: limits.org_overrides[org].apiKeyAuthOneRead (true/false) wins over this, from the second read of a key in a process (the first read of a key does not know its org yet and follows this flag).' },
   'flags.sched_burst_spread': { type: 'boolean', default: false, category: 'flags', description: 'A burst of creates spreads over the fleet (scheduler.ts reserveSpread): placement reads every candidate host with its ranking keys, then chooses in the control plane, counting in each host\'s in-flight depth the creates this process has placed there whose host commands are not committed yet, and reserves the chosen host with the same gates and atomic capacity re-check. Locality still ranks first and the RAM/CPU lottery still breaks ties. OFF = placement is the one-statement pick as before, which a burst that arrives within one spawn transaction places on the lottery alone (Dev: 19 of 20 creates on one host). Costs one extra read per create while on, and an org that has it skips the collapsed terminal create path. Per org: limits.org_overrides[org].schedBurstSpread (true/false) wins over this for that org\'s creates.' },
+  'flags.sched_burst_spread_adaptive': { type: 'boolean', default: false, category: 'flags', description: 'The burst-spread pick (flags.sched_burst_spread) only for creates that arrive in a burst: a create takes it when another create of the same org is in flight in this control-plane process: arrived, and its spawn transaction not yet ended (scheduler.ts noteCreateArrival; one that never ends stops counting after 30 s). A lone create, every create of an org that creates one at a time however fast, and the first create of a burst keep the one-statement pick and the collapsed spawn transaction, so they cost nothing extra; the rest of the burst spreads over the fleet instead of piling on the lottery host. An org\'s explicit schedBurstSpread true/false still wins, and flags.sched_burst_spread on still spreads every create.' },
   'flags.org_ram_overcommit': { type: 'boolean', default: true, category: 'flags', description: 'Kill switch for the per-org RAM overcommit (limits.org_overrides[org].ramOvercommit, a factor 1-2, unset for every org by default). While on, a create of an org with the factor may place on a host while ram_allocated_mb + its ram_mb <= ram_total_mb x the host\'s RAM ratio x the factor; every other org, and every other placement path, keeps factor 1. Only that room check changes: the sandbox is still booked and billed at its full ram_mb, and the measured memory gates (overcommit.host_ram_refuse_pct, overcommit.vm_slice_refuse_pct) still refuse a host for every create. OFF = every org is placed at factor 1, whatever its override says.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
@@ -2141,12 +2147,14 @@ export const K = {
   EXEC_WAIT_COMING_UP: 'flags.exec_wait_coming_up',
   EXEC_ROUTE_PRIME: 'flags.exec_route_prime',
   TEMPLATE_DENSIFY: 'flags.template_densify',
+  TEMPLATE_COMPACT: 'flags.template_compact',
   BROWSER_PROXY_PRESTART: 'flags.browser_proxy_prestart',
   BROWSER_TEMPLATE_DENSIFY: 'flags.browser_template_densify',
   TEMPLATE_EVICTION_SERIALIZED: 'flags.template_eviction_serialized',
   RESTORE_FAST_NET: 'flags.restore_fast_net',
   DB_BACKGROUND_POOL: 'db.background_pool',
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
+  SCHED_BURST_SPREAD_ADAPTIVE: 'flags.sched_burst_spread_adaptive',
   ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
   SPAWN_FEWER_ROUND_TRIPS: 'flags.spawn_fewer_round_trips',
   API_KEY_AUTH_ONE_READ: 'flags.api_key_auth_one_read',
@@ -3653,6 +3661,14 @@ export function browserInstantReleaseEnabled(orgId: string): boolean {
   try { return cfgBool(K.BROWSER_INSTANT_RELEASE); } catch { return false; }
 }
 
+ORG_BOOL_FIELDS.add('browserClipboardPaste');
+
+/** A browser's live UI may use the trusted native paste event only when its organization opts in. */
+export function browserClipboardPasteEnabled(orgId: string): boolean {
+  try { return (cfgJson<Record<string, { browserClipboardPaste?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserClipboardPaste === true; }
+  catch { return false; }
+}
+
 /**
  * A person's window (flags.browser_fit_window, default off) for one org's browsers: the org's explicit
  * browserFitWindow override, else the flag. `true` turns one org on while the flag is off; `false` turns
@@ -4014,6 +4030,24 @@ export function templateDensifyEnabled(orgId: string | null | undefined): boolea
   try { return cfgBool(K.TEMPLATE_DENSIFY); } catch { return false; }
 }
 
+/**
+ * Should a capture of this org's template be compacted on the host, holes kept
+ * and never densified? The org's own templateCompact (true/false), else
+ * flags.template_compact (default off). A platform template (no org) follows
+ * the flag. A capture that templateDensifyEnabled densifies is not asked for
+ * this too (seedBaker templateSnapshotPayload). Never throws.
+ */
+export function templateCompactEnabled(orgId: string | null | undefined): boolean {
+  if (orgId) {
+    let override: unknown;
+    try { override = (cfgJson<Record<string, { templateCompact?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.templateCompact; }
+    catch { override = undefined; }
+    if (override === true) return true;
+    if (override === false) return false;
+  }
+  try { return cfgBool(K.TEMPLATE_COMPACT); } catch { return false; }
+}
+
 /** Is a platform browser template captured with its CDP proxy prestarted (image.ts PROXY_PRESTART)?
  *  flags.browser_proxy_prestart, default off. Never throws. */
 export function browserProxyPrestartEnabled(): boolean {
@@ -4034,17 +4068,22 @@ export function browserTemplateDensifyEnabled(): boolean {
 /**
  * The burst-spread pick (scheduler.ts reserveSpread) for an org's creates: its
  * explicit `schedBurstSpread` override, else flags.sched_burst_spread (default
- * off). `true` enables one org while the flag is off; `false` disables one org
- * while it is on. Read once per create (api/sandboxes.ts). Never throws.
+ * off), else, for a create that arrived while another of its org was in flight
+ * (`inBurst`, scheduler.ts noteCreateArrival), flags.sched_burst_spread_adaptive
+ * (default off). `true`
+ * enables one org while the flags are off; `false` disables one org while they
+ * are on. Read once per create (api/sandboxes.ts). Never throws.
  */
-export function schedBurstSpreadEnabled(orgId: string | null | undefined): boolean {
+export function schedBurstSpreadEnabled(orgId: string | null | undefined, inBurst = false): boolean {
   if (!orgId) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { schedBurstSpread?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.schedBurstSpread; }
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  try { return cfgBool(K.SCHED_BURST_SPREAD); } catch { return false; }
+  try { if (cfgBool(K.SCHED_BURST_SPREAD)) return true; } catch { /* unreadable: off */ }
+  if (!inBurst) return false;
+  try { return cfgBool(K.SCHED_BURST_SPREAD_ADAPTIVE); } catch { return false; }
 }
 
 /**

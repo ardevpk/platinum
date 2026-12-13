@@ -718,7 +718,8 @@ async function reconcileMove(volumeId: string, lease: MoveLease) {
   if (vol) for (const s of row.slots) {
     try {
       if (lease.lost()) throw new Error('lost move lease');
-      const [sb] = await db.select().from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1);
+      const [sb] = await db.select({ state: sandboxes.state, hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
+        .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1);
       if (!sb || sb.deletedAt || sb.state === 'deleted') continue;
       if (sb.hostId) s.hostId = sb.hostId;
       const live = (await liveRows(volumeId)).find(r => r.sandbox_id === s.sandboxId && r.mount_path === s.mountPath);
@@ -767,8 +768,18 @@ export async function recoverVolumeMoves() {
 async function withRecovery(volumeId: string, lease: MoveLease, run: () => Promise<D2sOutcome>): Promise<D2sOutcome> {
   try {
     await reconcileMove(volumeId, lease);
-    try { return await run(); }
-    finally { await reconcileMove(volumeId, lease); }
+    let outcome: D2sOutcome | undefined;
+    try { outcome = await run(); }
+    finally {
+      try { await reconcileMove(volumeId, lease); }
+      catch (e: any) {
+        // A failed move and a pending recovery are both actionable. Keep
+        // the original failing step, and never report success until reconciled.
+        if (outcome?.result !== 'failed') throw e;
+        outcome.detail = [outcome.detail, `recovery pending: ${e.message}`].filter(Boolean).join('; ');
+      }
+    }
+    return outcome;
   } catch (e: any) {
     return { volumeId, result: 'failed', step: 'recovery', detail: e.message };
   } finally { await lease.release(); }
@@ -1171,6 +1182,13 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   let final: string;
   let copied: string | null;
   try {
+    // Serialize with submitCommit before draining. Otherwise an API write
+    // can enqueue a side commit after settle without changing the head.
+    // Recovery removes the fence even if this worker dies before the flip.
+    await db.transaction(async (tx: any) => {
+      await tx.execute(sql`SELECT id FROM volumes WHERE id = ${volumeId} FOR NO KEY UPDATE`);
+      await journalMove(tx, volumeId, lease);
+    });
     if (hooks.beforeFinal) await hooks.beforeFinal();
     if (!(await settle(volumeId))) return putBack('busy', 'settle', 'the final commits did not land in time');
     final = await drive.head();
@@ -1206,9 +1224,10 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
       }
     }
     attaches = await db.transaction(async (tx: any) => {
-      const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
+      const [v] = await tx.execute(sql`SELECT fs_type, mount_path, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');
       if (v.fs_type !== 'block') throw new Error(`fs_type is ${v.fs_type}`);
+      if (v.mount_path === '/') throw new Error('root_disk: volume became a root disk during conversion');
       // A PATCH gave it its own retention after the check (driveBlocker own_retention).
       if (v.retention != null) throw new Error('own_retention: the volume was given its own retention meanwhile');
       if (v.head_commit_id !== final) throw new Error('the head moved after the final pass');
@@ -1607,7 +1626,8 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   // 1: the block side's size, and its history.
   const born = !vol.headCommitId;
   try {
-    const want = await blockClass(vol);
+    const source = vol;
+    const want = await retrying(() => blockClass(source));
     if ('tooLarge' in want) return stop('blocked', 'check', `too_large: ${want.tooLarge}`);
     guard.check();
     if (born) {

@@ -20,6 +20,7 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import {
   lastSpreadHost, newBurstSpread, pickSpread, reserveHost, reserveHostStatements, settleBurstSpread, uncommittedSpawns,
   SPAWN_NOTE_MAX_MS, type BurstSpread, type SpreadCandidate,
+  noteCreateArrival, __resetCreateArrivalsForTest, __createArrivalsSizeForTest, BURST_INFLIGHT_MAX_MS,
 } from './scheduler';
 import { __setConfigValueForTest, ORG_OVERRIDE_PATCH_FIELDS, schedBurstSpreadEnabled, validateOrgOverrides } from './config';
 import { waitForWork } from './commandWake';
@@ -424,6 +425,25 @@ describe('the org setting', () => {
     __setConfigValueForTest('limits.org_overrides', {});
   });
 
+  test('the adaptive flag spreads only a create that arrived in a burst', () => {
+    __setConfigValueForTest('limits.org_overrides', { off: { schedBurstSpread: false } });
+    __setConfigValueForTest('flags.sched_burst_spread', undefined);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', undefined);
+    expect(schedBurstSpreadEnabled('org_x', true)).toBe(false);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', true);
+    expect(schedBurstSpreadEnabled('org_x', true)).toBe(true);
+    expect(schedBurstSpreadEnabled('org_x', false)).toBe(false);
+    expect(schedBurstSpreadEnabled('org_x')).toBe(false);
+    expect(schedBurstSpreadEnabled('off', true)).toBe(false);
+    expect(schedBurstSpreadEnabled(null, true)).toBe(false);
+    // the always-on flag still spreads a lone create
+    __setConfigValueForTest('flags.sched_burst_spread', true);
+    expect(schedBurstSpreadEnabled('org_x', false)).toBe(true);
+    __setConfigValueForTest('flags.sched_burst_spread', undefined);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', undefined);
+    __setConfigValueForTest('limits.org_overrides', {});
+  });
+
   test('a boolean, patchable on one org', () => {
     expect(validateOrgOverrides({ org_x: { schedBurstSpread: true } })).toBeNull();
     expect(validateOrgOverrides({ org_x: { schedBurstSpread: 1 } })).toContain('schedBurstSpread');
@@ -436,7 +456,10 @@ describe('the org setting', () => {
 // decisions are pinned (scheduler.materialize-locality.test.ts).
 test('the create path asks the org setting, passes the spread to both placements, and settles it', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  expect(src).toContain('const burstSpread = schedBurstSpreadEnabled(auth.orgId) ? newBurstSpread() : null;');
+  expect(src).toContain('const arrival = noteCreateArrival(auth.orgId);\n    const burstSpread = schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread() : null;');
+  // in flight until the spawn transaction's finally, on every exit after the decision
+  const fin = src.slice(src.indexOf('settleBurstSpread(burstSpread, !spawnTxBegan'), src.indexOf('settleBurstSpread(burstSpread, !spawnTxBegan') + 400);
+  expect(fin).toContain('arrival.end();');
   const builder = src.slice(src.indexOf('const unpinnedPlacement = ('), src.indexOf('const reserveEarly ='));
   expect(builder).toContain('      burstSpread,\n');
   // The terminal path books its host inside its own transaction, in SQL: an org with the pick takes the ordinary path.
@@ -451,4 +474,80 @@ test('the create path asks the org setting, passes the spread to both placements
     .filter((f) => !/\.test\.ts$|^test\//.test(f))
     .filter((f) => readFileSync(join(import.meta.dir, f), 'utf8').includes('burstSpread'));
   expect(callers.sort()).toEqual(['api/sandboxes.ts', 'scheduler.ts']);
+});
+
+describe('burst detection (noteCreateArrival)', () => {
+  test('a create is a burst only while another create of its org is in flight', () => {
+    __resetCreateArrivalsForTest();
+    const a = noteCreateArrival('org_a', 1_000);
+    expect(a.inBurst).toBe(false);
+    const b = noteCreateArrival('org_a', 1_002);
+    expect(b.inBurst).toBe(true);
+    // another org's creates are its own
+    expect(noteCreateArrival('org_b', 1_004).inBurst).toBe(false);
+    a.end(); b.end();
+    // both over: the next is not a burst, however soon it comes
+    expect(noteCreateArrival('org_a', 1_005).inBurst).toBe(false);
+  });
+
+  test('creates one at a time are never a burst, even 1 ms apart', () => {
+    __resetCreateArrivalsForTest();
+    let t = 5_000;
+    for (let i = 0; i < 50; i++) { const c = noteCreateArrival('org_a', t); expect(c.inBurst).toBe(false); c.end(); t += 1; }
+    expect(__createArrivalsSizeForTest()).toBe(0);
+  });
+
+  test('a 100-create burst: the first keeps the one-statement pick, the other 99 spread', () => {
+    __resetCreateArrivalsForTest();
+    const arrivals = Array.from({ length: 100 }, (_, i) => noteCreateArrival('org_burst', 10_000 + i * 0.5));
+    expect(arrivals.filter((x) => x.inBurst).length).toBe(99);
+    expect(arrivals[0]!.inBurst).toBe(false);
+    for (const x of arrivals) x.end();
+    expect(__createArrivalsSizeForTest()).toBe(0);
+  });
+
+  test('end() is idempotent and only ends its own create', () => {
+    __resetCreateArrivalsForTest();
+    const a = noteCreateArrival('org_a', 1);
+    const b = noteCreateArrival('org_a', 2);
+    a.end(); a.end();
+    expect(noteCreateArrival('org_a', 3).inBurst).toBe(true); // b is still in flight
+    b.end();
+  });
+
+  test('a create that never ends stops counting after BURST_INFLIGHT_MAX_MS', () => {
+    __resetCreateArrivalsForTest();
+    noteCreateArrival('org_leak', 100);                       // never ended (a throw before the try)
+    expect(noteCreateArrival('org_leak', 100 + BURST_INFLIGHT_MAX_MS - 1).inBurst).toBe(true);
+    __resetCreateArrivalsForTest();
+    noteCreateArrival('org_leak', 100);
+    expect(noteCreateArrival('org_leak', 100 + BURST_INFLIGHT_MAX_MS).inBurst).toBe(false);
+  });
+
+  test('no org, no burst, nothing kept', () => {
+    __resetCreateArrivalsForTest();
+    expect(noteCreateArrival(null).inBurst).toBe(false);
+    expect(noteCreateArrival(undefined).inBurst).toBe(false);
+    noteCreateArrival(null).end();
+    expect(__createArrivalsSizeForTest()).toBe(0);
+  });
+
+  test('the map stays bounded: orgs with only expired creates are dropped, one in flight keeps its burst', () => {
+    __resetCreateArrivalsForTest();
+    for (let i = 0; i < 9_999; i++) noteCreateArrival(`stale_${i}`, 0);   // leaked, never ended
+    noteCreateArrival('fresh', 200_000);
+    expect(__createArrivalsSizeForTest()).toBe(10_000);
+    expect(noteCreateArrival('next', 200_001).inBurst).toBe(false);
+    expect(__createArrivalsSizeForTest()).toBe(2);
+    expect(noteCreateArrival('fresh', 200_002).inBurst).toBe(true);
+  });
+
+  test('the map stays bounded when every org has a create in flight: it is cleared, never grows', () => {
+    __resetCreateArrivalsForTest();
+    for (let i = 0; i < 10_000; i++) noteCreateArrival(`busy_${i}`, 300_000 + i * 0.001);
+    expect(__createArrivalsSizeForTest()).toBe(10_000);
+    noteCreateArrival('one_more', 300_011);
+    expect(__createArrivalsSizeForTest()).toBe(1);
+    __resetCreateArrivalsForTest();
+  });
 });
