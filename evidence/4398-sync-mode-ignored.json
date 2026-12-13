@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "sync-mode-ignored",
   "pr": 4398,
-  "commit": "9c5b723f885343e3b8bb55d98e784747dbdd4585",
+  "commit": "21af31a9b8fa985b52063c1a9a513ba8a9c2e50c",
   "claim": "Every new block volume and data-volume fork is drive for every org: of 3 creates asking for sync_mode \"git\" (POST, PUT, fork), 0 are made in it, down from 3; a junk sync_mode is a 201, not a 400.",
   "metrics": [
     {
@@ -28,10 +28,10 @@
     {
       "id": "apps/api/src/vol/blockDriveOnly.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/blockDriveOnly.int.test.ts against a scratch Postgres 16 migrated with bun run db:migrate: 8 pass, 0 fail",
+      "command": "cd apps/api && bun test ./src/vol/blockDriveOnly.int.test.ts (PostgreSQL 16, 9 pass, 139 assertions)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "origin/main 6639c3e09 copy with this test file: 1 pass, 7 fail. PUT/POST made sync_mode git, a fork of a git volume stayed git, a pinned mount of a drive volume answered 409 'syncs as a drive; mount its head instead of a ref'"
+      "without_change": "Before adding the move lease check, rollback returned converted while a Drive-to-Shared run owned the volume. Eight cases passed and one failed."
     },
     {
       "id": "apps/api volume neighbours",
@@ -59,6 +59,13 @@
   "eval": [
     {
       "kind": "ci",
+      "commit": "21af31a9b8fa985b52063c1a9a513ba8a9c2e50c",
+      "result": "pass",
+      "detail": "9 mode tests, 20 conversion and retention tests, 35 history tests and 3 DB egress checks passed. The history suite used an isolated filesystem for its free-space reserve.",
+      "source": "Local Bun 1.4.2 and PostgreSQL 16 with both migration lanes"
+    },
+    {
+      "kind": "ci",
       "commit": "9c5b723f885343e3b8bb55d98e784747dbdd4585",
       "result": "pass",
       "detail": "Local run on a developer machine of the touched and neighbouring suites on this commit: 244 API test files one per process, 0 failures from this change; the failures seen (sweep*, scrub.int, platformSweep.int, sharedfsHistory.int) stop at the local disk floor or also fail on an origin/main copy here",
@@ -78,9 +85,9 @@
       "why": "The change is control-plane request handling and one column default; the gate runs on staging's head after merge"
     }
   ],
-  "rollback": "Revert the PR. Migration 0254 only changes the column default; the old code writes sync_mode explicitly on every insert, so the default need not be reverted.",
+  "rollback": "Migration 0260 changes the default only. Before reverting, ensure older readers accept explicit Git requests for volumes already created as Drive. Otherwise reopening them can return sync_mode_mismatch.",
   "links": [
     "apps/api/src/vol/blockDriveOnly.int.test.ts",
-    "apps/api/drizzle/migrations/0254_vol_sync_mode_default_drive.sql"
+    "apps/api/drizzle/migrations/0260_vol_sync_mode_default_drive.sql"
   ]
 }
