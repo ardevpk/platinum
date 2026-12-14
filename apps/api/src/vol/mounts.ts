@@ -3239,7 +3239,13 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
   if (state === 'running') await import('./driveSync').then((d) => d.scheduleSandboxSync(sandboxId));
   for (const r of changed) notifyVol(mountKey(r.id));
   // A mount waiting on this writer to leave (waitForDepartingWriters) looks again.
-  for (const v of new Set(changed.map((r) => r.volumeId))) notifyVol(headKey(v));
+  const left = [...new Set(changed.map((r) => r.volumeId))];
+  for (const v of left) notifyVol(headKey(v));
+  // A stop still has a memory resume. Only deletion ends these mounts.
+  if (state === 'deleted' && left.length) {
+    void import('./convertSyncMode').then((c) => c.convertWhenQuiet(left))
+      .catch((e: any) => console.warn(`[vol] sync mode on ${sandboxId} ${state}: ${e?.message ?? e}`));
+  }
 }
 
 /** Sandbox states in which an archive has started or finished: its stop is long done, and no VM runs anywhere. */

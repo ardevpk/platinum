@@ -8,7 +8,8 @@
 // even when the next boot payload specifies Drive. Wait for every mount to
 // end, including parked roots whose volumes.mount_path is null.
 
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
+import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { scheduleDriveSync } from './driveSync';
 
@@ -77,6 +78,7 @@ export async function convertVolumeSyncMode(volumeId: string, to: SyncModeTarget
     if (!v && (await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId}`)).length) return busy;
     if (!v) return { volumeId, outcome: 'blocked', to, blocker: 'not_found' } as ConvertOutcome;
     if (v.driver !== 'vold' || v.kind === 'cache') return { volumeId, outcome: 'blocked', to, blocker: 'unsupported' } as ConvertOutcome;
+    if (to === 'git' && cfgBool(K.VOL_GIT_DRAIN)) return busy;
     if (v.sync_mode === to) return { volumeId, outcome: 'already', from: v.sync_mode, to } as ConvertOutcome;
     const [f] = await tx.execute(sql`SELECT ${moving(sql`${volumeId}`)} AS moving, ${factsSql(sql`${volumeId}`)}`) as any[];
     const blocker = blockerOf(v, f as Facts);
@@ -112,8 +114,9 @@ export async function listSyncModeCandidates(orgs: string[], opts: { from?: Sync
      ORDER BY v.org_id, v.id
      ${opts.limit ? sql`LIMIT ${opts.limit}` : sql``}
   `) as any[];
+  const rollbackBlocked = opts.from === 'drive' && cfgBool(K.VOL_GIT_DRAIN);
   return rows.map((r) => ({
-    volumeId: r.id, orgId: r.org_id, name: r.name, syncMode: r.sync_mode, blocker: blockerOf(r, r),
+    volumeId: r.id, orgId: r.org_id, name: r.name, syncMode: r.sync_mode, blocker: rollbackBlocked ? 'busy' : blockerOf(r, r),
     liveMounts: Number(r.live_mounts), liveWriters: Number(r.live_writers), endedUnsaved: Number(r.ended_unsaved),
     unmerged: Number(r.unmerged), intents: Number(r.intents),
   }));
@@ -161,4 +164,59 @@ export async function convertSyncModeBatch(orgs: string[], opts: { to?: SyncMode
     if (opts.pauseMs) await Bun.sleep(opts.pauseMs);
   }
   return out;
+}
+
+/**
+ * Git block volumes that read quiet now (no blocker blockerOf would name), at
+ * most `limit`, by id. Each NOT EXISTS is a probe on the volume's own rows,
+ * so a blocked volume costs one index lookup and never fills the batch.
+ */
+async function quietGitVolumes(scope: SQL, limit: number): Promise<string[]> {
+  const rows = await db.execute(sql`
+    SELECT v.id FROM volumes v
+     WHERE v.sync_mode = 'git' AND v.deleted_at IS NULL AND v.driver = 'vold'
+       AND COALESCE(v.fs_type, 'block') = 'block' AND v.mount_path IS DISTINCT FROM '/'
+       AND v.kind IS DISTINCT FROM 'cache' AND ${scope}
+       AND NOT ${moving(sql`v.id`)}
+       AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND ((${LIVE_SQL}) OR (${ENDED_UNSAVED_SQL})))
+       AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.volume_id = v.id AND ${UNRESOLVED_SQL})
+       AND NOT EXISTS (SELECT 1 FROM volume_commit_intents i WHERE i.volume_id = v.id AND i.state = 'active')
+     ORDER BY v.id LIMIT ${limit}
+  `) as Array<{ id: string }>;
+  return rows.map((r) => r.id);
+}
+
+/** Flip each id to drive under convertVolumeSyncMode's own check; counts. */
+async function convertIds(ids: string[]): Promise<{ converted: number; blocked: number }> {
+  let converted = 0, blocked = 0;
+  for (const id of ids) {
+    if (!cfgBool(K.VOL_GIT_DRAIN)) break;
+    const o = await convertVolumeSyncMode(id, 'drive');
+    if (o.outcome === 'converted') converted++;
+    else if (o.outcome === 'blocked') blocked++;
+  }
+  return { converted, blocked };
+}
+
+/** Eager check on sandbox deletion. A parked mount still has a resume path. */
+export async function convertWhenQuiet(volumeIds: string[]): Promise<number> {
+  if (!cfgBool(K.VOL_GIT_DRAIN) || !volumeIds.length) return 0;
+  const arr = sql`ARRAY[${sql.join(volumeIds.map((x) => sql`${x}`), sql`, `)}]::text[]`;
+  const { converted } = await convertIds(await quietGitVolumes(sql`v.id = ANY(${arr})`, volumeIds.length));
+  return converted;
+}
+
+/**
+ * One sweep: up to `max` quiet git volumes moved to drive (all orgs, or
+ * `orgs`). Logs the counts when it moved or missed any.
+ */
+export async function convertQuietGitVolumes(opts: { max?: number; orgs?: string[] } = {}): Promise<{ converted: number; blocked: number }> {
+  if (!cfgBool(K.VOL_GIT_DRAIN) || opts.orgs?.length === 0) return { converted: 0, blocked: 0 };
+  const scope = opts.orgs?.length
+    ? sql`v.org_id = ANY(ARRAY[${sql.join(opts.orgs.map((x) => sql`${x}`), sql`, `)}]::text[])`
+    : sql`true`;
+  const ids = await quietGitVolumes(scope, opts.max ?? 200);
+  const r = await convertIds(ids);
+  if (r.converted || r.blocked) console.log(`[vol] sync mode sweep: ${ids.length} quiet git volume(s), ${r.converted} converted to drive, ${r.blocked} blocked on recheck`);
+  return r;
 }

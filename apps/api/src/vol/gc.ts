@@ -2321,6 +2321,7 @@ async function reapAll(): Promise<void> {
   await step('merge-fifo', reapMergeJobs);
   // Redactions whose command ended without the hook, and the bucket work of applied ones (vol/redact.ts).
   await step('redactions', async () => { await (await import('./redact')).resumeRedactions(); });
+  await step('git-to-drive', convertQuietGitVolumesEvery10Min);
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-drain', drainDriveLog);
   await step('drive-log-compact', reapDriveLog);
@@ -2376,6 +2377,19 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): P
     `);
   }
   if (full) deletedMountsFullAt = Date.now();
+}
+
+/**
+ * Git block volumes that went quiet after detach or deletion (a merge landed,
+ * an ended mount's host reported its flush) move to drive (convertSyncMode.ts).
+ * Every ten minutes, 200 at most. Sandbox deletion also checks immediately.
+ */
+const GIT_TO_DRIVE_MS = 10 * 60_000;
+let gitToDriveAt = 0;
+async function convertQuietGitVolumesEvery10Min(): Promise<void> {
+  if (Date.now() - gitToDriveAt < GIT_TO_DRIVE_MS) return;
+  gitToDriveAt = Date.now();
+  await (await import('./convertSyncMode')).convertQuietGitVolumes({ max: 200 });
 }
 
 /**

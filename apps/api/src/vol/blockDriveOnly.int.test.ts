@@ -352,3 +352,56 @@ dbTest('a late Git save after the switch merges under Drive conflict rules', asy
   }
   throw new Error('late save never reached the merge worker');
 }, 30_000);
+
+dbTest('Git drain waits for detach, skips busy volumes and rejects an attach prepared before the flip', async () => {
+  const { onSandboxState } = await import('./mounts');
+  const { convertQuietGitVolumes, convertVolumeSyncMode, listSyncModeCandidates } = await import('./convertSyncMode');
+  const { K, __setConfigValueForTest } = await import('../config');
+  const { db } = await import('../db/client');
+  const { assertAttachBeside, attachBesideChecks } = await import('./rootVolume');
+  const { pipelinedTransaction } = await import('../db/pipeline');
+  const modeOf = async (id: string) => (await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode;
+  const sweep = () => convertQuietGitVolumes({ orgs: [ORG] });
+  const a = await legacyGitVolume(), b = await legacyGitVolume();
+  const first = await mount(a.name), second = await mount(a.name);
+  __setConfigValueForTest(K.VOL_GIT_DRAIN, false);
+  try {
+    expect((await sweep()).converted).toBe(0);
+    __setConfigValueForTest(K.VOL_GIT_DRAIN, true);
+    await onSandboxState(first.sbx, 'stopped');
+    await onSandboxState(second.sbx, 'paused');
+    // A prepared attach that already holds the shared lock wins. So does
+    // an intent (KEY SHARE). Neither may deadlock the reaper.
+    const stale = { id: b.id, name: b.name, syncMode: 'git', deleteWithSandbox: false };
+    await db.transaction(async (tx: any) => {
+      await assertAttachBeside(tx, stale);
+      expect(await convertVolumeSyncMode(b.id)).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+    });
+    await pg.begin(async tx => {
+      await tx`SELECT id FROM volumes WHERE id = ${b.id} FOR KEY SHARE`;
+      expect(await convertVolumeSyncMode(b.id)).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+    });
+    await sweep();
+    expect(await modeOf(a.id)).toBe('git');
+    expect(await modeOf(b.id)).toBe('drive');
+    // A rollback with the sweep enabled would immediately be undone.
+    expect(await convertVolumeSyncMode(b.id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+    const [candidate] = await listSyncModeCandidates([ORG], { only: [b.id], from: 'drive' });
+    expect(candidate?.blocker).toBe('busy');
+    // The attach prepared before conversion must fail inside SQL even
+    // when its COMMIT was pipelined behind the checks.
+    const beside = attachBesideChecks(stale, { refuseInSql: true });
+    await expect(pipelinedTransaction(db, tx => tx.send(beside.queries, {
+      commit: true, check: (answers, failed) => beside.check(answers, failed),
+    }))).rejects.toMatchObject({ code: 'base_changed' });
+    await onSandboxState(first.sbx, 'deleted');
+    await sweep();
+    expect(await modeOf(a.id)).toBe('git');
+    await onSandboxState(second.sbx, 'deleted');
+    for (let i = 0; i < 100 && await modeOf(a.id) !== 'drive'; i++) await Bun.sleep(20);
+    expect(await modeOf(a.id)).toBe('drive');
+    for (const v of [a, b]) await remove(v.name, v.id);
+  } finally {
+    __setConfigValueForTest(K.VOL_GIT_DRAIN, undefined);
+  }
+}, 120_000);
