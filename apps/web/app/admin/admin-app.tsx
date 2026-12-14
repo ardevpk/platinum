@@ -70,6 +70,7 @@ import {
   FlowArrow as Workflow,
 } from '@phosphor-icons/react';
 import './cache-statistics.css';
+import './admin-shell.css';
 import { DateTimePicker } from '@/components/date-picker';
 import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import {
@@ -543,9 +544,9 @@ const stateColour = (state) => ({
 const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
 
 const Card = ({ className = '', title, action, children }) => html`
-  <${Frame} className=${className}>
+  <${Frame} className=${`admin-card ${className}`}>
     ${title && html`
-      <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
+      <div class="admin-card-heading flex items-center justify-between px-3 py-2 border-b border-zinc-800">
         <span class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</span>
         ${action}
       </div>`}
@@ -791,7 +792,7 @@ const pctColor = (pct, { nullClass = 'text-zinc-600' } = {}) =>
 // Bearer-token paste was removed 2026-05-23 — host-agent still uses
 // ADMIN_TOKEN on the wire, but humans always go through Google.
 const API_BASE = ''; // same-origin — Caddy routes /api/auth/* + /internal/* to bun
-const Login = ({ hint }) => {
+const Login = ({ hint, dashboardUi = false }) => {
   const [err, setErr] = useState(hint || '');
   const [busy, setBusy] = useState(false);
   const oauthGoogle = async () => {
@@ -801,7 +802,7 @@ const Login = ({ hint }) => {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'google', callbackURL: window.location.origin + '/_admin/' }),
+        body: JSON.stringify({ provider: 'google', callbackURL: window.location.origin + '/_admin/' + (dashboardUi ? '?ui=dashboard' + window.location.hash : '') }),
       });
       const j = await r.json();
       if (j?.url) { window.location.href = j.url; return; }
@@ -7505,7 +7506,7 @@ const parseHash = (raw) => {
   return { tab: sec.id, sub };
 };
 
-const Shell = ({ token, onLogout, theme, onSetTheme }) => {
+const Shell = ({ token, onLogout, theme, onSetTheme, dashboardUi }) => {
   // Seeded straight from the URL hash rather than a fixed 'overview' default
   // plus a correcting effect — ssr:false means window is always there by the
   // time this runs, so there's no SSR mismatch to dodge, and seeding here
@@ -7513,6 +7514,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [tab, setTab] = useState(() => parseHash(typeof window !== 'undefined' ? window.location.hash : '').tab);
   const [sub, setSub] = useState(() => parseHash(typeof window !== 'undefined' ? window.location.hash : '').sub);
   const [navOpen, setNavOpen] = useState(false);  // mobile: the rail is a drawer
+  const navRef = useRef(null);
+  const navToggleRef = useRef(null);
   const [shellTarget, setShellTarget] = useState(null);
   const [showNewSbx, setShowNewSbx] = useState(false);
   const [showNewTpl, setShowNewTpl] = useState(false);
@@ -7549,6 +7552,32 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [navOpen]);
+
+  // The preview's mobile drawer behaves like a modal for keyboard users.
+  useEffect(() => {
+    const mobile = window.matchMedia('(max-width: 767px)');
+    if (!dashboardUi || !navOpen || !mobile.matches) return;
+    const drawer = navRef.current;
+    const onResize = () => { if (!mobile.matches) setNavOpen(false); };
+    mobile.addEventListener('change', onResize);
+    const buttons = () => [...drawer.querySelectorAll('button, a[href]')].filter(el => !el.disabled && el.getClientRects().length);
+    buttons()[0]?.focus();
+    const onKey = (e) => {
+      if (e.key !== 'Tab') return;
+      const items = buttons();
+      const next = e.shiftKey ? items.at(-1) : items[0];
+      if (document.activeElement === (e.shiftKey ? items[0] : items.at(-1))) {
+        e.preventDefault();
+        next?.focus();
+      }
+    };
+    drawer.addEventListener('keydown', onKey);
+    return () => {
+      mobile.removeEventListener('change', onResize);
+      drawer.removeEventListener('keydown', onKey);
+      if (mobile.matches && drawer.contains(document.activeElement)) navToggleRef.current?.focus();
+    };
+  }, [dashboardUi, navOpen]);
 
   // Normalize the URL once on mount: a bare '/admin' has no hash at all, and
   // an old bookmark or a hand-typed hash might not match any section — both
@@ -7669,8 +7698,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     const active = tab === n.id;
     return html`
       <div key=${n.id}>
-        <button onClick=${() => navigate(n.id)}
-          class=${`w-full px-4 py-2.5 md:py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-brand-500/10 border-brand-500 text-brand-400' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
+        <button onClick=${() => navigate(n.id)} aria-current=${active ? 'page' : undefined}
+          class=${`admin-nav-item w-full px-4 py-2.5 md:py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-brand-500/10 border-brand-500 text-brand-400' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
           <${n.icon} className="w-3.5 h-3.5 shrink-0" strokeWidth=${1.5} />
           <span>${n.label}</span>
           ${n.id === 'observability' && html`<${StuckBadge} token=${token} />`}
@@ -7678,8 +7707,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         ${active && n.subs && html`
           <div class="pb-1">
             ${n.subs.map((s) => html`
-              <button key=${s.id} onClick=${() => navigate(tab, s.id)}
-                class=${`w-full pl-10 pr-4 py-2 md:py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
+              <button key=${s.id} onClick=${() => navigate(tab, s.id)} aria-current=${activeSub === s.id ? 'page' : undefined}
+                class=${`admin-nav-sub w-full pl-10 pr-4 py-2 md:py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
                 <span class=${`w-1 h-1 rounded-full shrink-0 ${activeSub === s.id ? 'bg-brand-400' : 'bg-zinc-700'}`}></span>
                 <span>${s.label}</span>
               </button>`)}
@@ -7688,7 +7717,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   };
 
   return html`
-    <div class="h-screen flex overflow-hidden">
+    <div class="admin-shell h-screen flex overflow-hidden">
       <!-- Mobile scrim. Always mounted so the drawer can fade rather than pop;
            pointer-events-none while closed keeps it out of the way. -->
       <div onClick=${() => setNavOpen(false)} aria-hidden="true"
@@ -7698,26 +7727,25 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       <!-- sidebar — a static rail at md+, an overlay drawer below it. Always
            mounted (never conditionally rendered) so it can slide both ways and
            so its poll clock / sign-out stay in the tree. -->
-      <aside class=${'w-64 md:w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto '
+      <aside ref=${navRef} aria-label="Admin navigation" data-open=${navOpen} class=${'admin-sidebar w-64 md:w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto '
           + 'fixed inset-y-0 left-0 z-50 transition-transform duration-200 ease-out will-change-transform '
           + (navOpen ? 'translate-x-0 ' : '-translate-x-full ')
           + 'md:static md:z-auto md:translate-x-0 md:transition-none'}>
-        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
+        <div class="admin-brand px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
           <${PtLogo} />
-          <span class="text-zinc-600">·</span>
-          <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · fleet</span>
+          ${dashboardUi ? html`<span class="admin-label">Admin</span>` : html`<span class="text-zinc-600">·</span><span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · fleet</span>`}
           <button onClick=${() => setNavOpen(false)} aria-label="Close navigation"
             class="md:hidden ml-auto -mr-1 w-8 h-8 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
             <${X} className="w-4 h-4" strokeWidth=${1.5} />
           </button>
         </div>
-        <nav class="flex-1 py-2 overflow-y-auto">
+        <nav aria-label="Admin sections" class="flex-1 py-2 overflow-y-auto">
           ${NAV.filter((n) => !n.bottom).map(navItem)}
         </nav>
         <div class="border-t border-zinc-900 py-1">
           ${NAV.filter((n) => n.bottom).map(navItem)}
         </div>
-        <div class="border-t border-zinc-800 p-3 space-y-1.5">
+        <div class="admin-sidebar-footer border-t border-zinc-800 p-3 space-y-1.5">
           <!-- Identity lives here as well as in the header: below lg the header
                has no room for an email address, and "who am I signed in as" is
                not something an operator panel should ever hide. -->
@@ -7742,19 +7770,17 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       </aside>
 
       <!-- main — the only thing that scrolls -->
-      <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
-        <div class="px-2 md:px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-30 bg-zinc-950/95 backdrop-blur-sm">
-          <button onClick=${() => setNavOpen(true)} aria-label="Open navigation"
+      <main class="admin-main flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
+        <div class="admin-topbar px-2 md:px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-30 bg-zinc-950/95 backdrop-blur-sm">
+          <button ref=${navToggleRef} onClick=${() => setNavOpen(true)} aria-label="Open navigation" aria-expanded=${navOpen}
             class="md:hidden -ml-1 w-9 h-9 shrink-0 inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <line x1="3" x2="21" y1="6" y2="6" /><line x1="3" x2="21" y1="12" y2="12" /><line x1="3" x2="21" y1="18" y2="18" />
             </svg>
           </button>
-          <span class="text-zinc-500 hidden sm:inline">$</span>
-          <span class="text-[13px] sm:text-sm text-zinc-200 truncate min-w-0">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
-          <span class="text-[10px] text-zinc-600 caret hidden sm:inline"></span>
+          ${dashboardUi ? html`<h1 class="admin-page-title">${section.label}${activeSub ? html`<span> / ${subs.find(s => s.id === activeSub)?.label}</span>` : null}</h1>` : html`<span class="text-zinc-500 hidden sm:inline">$</span><span class="text-[13px] sm:text-sm text-zinc-200 truncate min-w-0">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span><span class="text-[10px] text-zinc-600 caret hidden sm:inline"></span>`}
           <div class="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <${Frame} className="inline-flex overflow-hidden" role="group" aria-label="Color theme">
+            <${Frame} className="admin-theme inline-flex overflow-hidden" role="group" aria-label="Color theme">
               ${[['light', Sun], ['system', Monitor], ['dark', Moon]].map(([m, Icon]) => html`
                 <button key=${m} onClick=${() => onSetTheme(m)} title=${'Theme: ' + m} aria-label=${'Theme: ' + m} aria-pressed=${theme === m}
                   class=${'px-1.5 py-1 transition-colors ' + (theme === m ? 'bg-violet-600 text-white' : 'text-zinc-500 hover:text-zinc-200')}>
@@ -7779,16 +7805,16 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
              'billing' and 'credits'; this strip is thumb-reachable and scrolls
              sideways when the labels overrun the width. -->
         ${subs.length > 0 && html`
-          <div class="md:hidden tabs-scroll flex items-stretch gap-1 px-2 py-1.5 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur-sm sticky top-11 z-20">
+          <div class="admin-mobile-tabs md:hidden tabs-scroll flex items-stretch gap-1 px-2 py-1.5 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur-sm sticky top-11 z-20">
             ${subs.map((s) => html`
-              <button key=${s.id} onClick=${() => navigate(tab, s.id)}
+              <button key=${s.id} onClick=${() => navigate(tab, s.id)} aria-current=${activeSub === s.id ? 'page' : undefined}
                 class=${'px-2.5 py-1.5 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
                   + (activeSub === s.id ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500')}>
                 ${s.label}
               </button>`)}
           </div>`}
 
-        <div class="p-2 sm:p-3">
+        <div class="admin-content p-2 sm:p-3">
           ${needsHosts && !!data?.unavailableRegions?.length && html`<div role="status" class="mb-3 border border-amber-700 p-3 text-xs text-amber-400">
             Regional inventory incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Showing responding regions.
           </div>`}
@@ -7815,6 +7841,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 // admin → render Shell. 403 → signed in but not admin → Login with hint.
 // 401 / network err → Login.
 const App = () => {
+  const [dashboardUi] = useState(() => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('ui') === 'dashboard');
   const [authed, setAuthed] = useState(false);
   const [validating, setValidating] = useState(true);
   const [hint, setHint] = useState('');
@@ -7859,6 +7886,11 @@ const App = () => {
     return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
   }, [resolvedTheme, validating, authed]);
   useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('pt-admin-ui', dashboardUi && (validating || authed));
+    return () => root.classList.remove('pt-admin-ui');
+  }, [dashboardUi, validating, authed]);
+  useEffect(() => {
     (async () => {
       // The auth probe only needs the admin gate's verdict (401 / 403 / 200), so
       // it asks the cheapest route behind it. It used to fetch the full
@@ -7875,13 +7907,17 @@ const App = () => {
     try { await fetch(API_BASE + '/api/auth/sign-out', { method: 'POST', credentials: 'include' }); } catch {}
     setAuthed(false);
   };
+  if (validating && dashboardUi) return html`<div class="admin-loading" role="status" aria-label="Loading admin">
+    <div class="admin-loading-rail" aria-hidden="true"><${PtLogo} />${Array.from({ length: 8 }, (_, i) => html`<span key=${i} class="skeleton skel-line"></span>`)}</div>
+    <div class="admin-loading-main" aria-hidden="true"><div class="admin-loading-top"><${SkelLine} w=${140} /></div><div class="admin-content"><${SkelStatRow} /><div class="mt-6"><${SkelTable} heads=${['Host', 'State', 'CPU', 'RAM']} cols=${[{ w: 160 }, { w: 70 }, { w: 90 }, { w: 90 }]} n=${8} /></div></div></div>
+  </div>`;
   if (validating) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /></div>`;
-  if (!authed) return html`<${Login} hint=${hint} />`;
+  if (!authed) return html`<${Login} hint=${hint} dashboardUi=${dashboardUi} />`;
   // Light theme is scoped to the authed app (toggle lives in the header); the
   // sign-in + loading screens stay dark. DialogHost sits inside the scope so its
   // uiConfirm/uiAlert dialogs match the current theme.
   return React.createElement(ChartThemeCtx.Provider, { value: resolvedTheme }, html`<div class=${resolvedTheme === 'light' ? 'pt-light' : ''}>
-    <${Shell} key="shell" token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onSetTheme=${setTheme} />
+    <${Shell} key="shell" token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onSetTheme=${setTheme} dashboardUi=${dashboardUi} />
     <${DialogHost} key="dialogs" />
   </div>`);
 };
