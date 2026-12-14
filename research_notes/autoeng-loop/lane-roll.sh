@@ -722,7 +722,10 @@ fi
 
 # remote.sh runs over ssh inside lane-run with none of this shell's environment: the knobs it reads go in by name.
 # 2026-12-06: the worker's PT_PROOF_PARALLEL=6 never reached the gate's proof, which ran 4 wide.
-R=/root/lane-roll/$SHA12; RUNNER="/usr/bin/env PT_PROOF_PARALLEL=${PT_PROOF_PARALLEL:-4} /bin/bash $R/remote.sh"
+# HOME: the systemd-run unit below has no User=, so systemd gives it no HOME. Python and Bun fall back to the
+# password database; Go does not, and has no module or build cache without it. 2026-12-14: the gate on 22ad2bdd6
+# failed template.git_failure_reason_candidate with "go: module cache not found: neither GOMODCACHE nor GOPATH is set".
+R=/root/lane-roll/$SHA12; RUNNER="/usr/bin/env HOME=/root PT_PROOF_PARALLEL=${PT_PROOF_PARALLEL:-4} /bin/bash $R/remote.sh"
 if [ -n "$RUN_AS" ]; then
   P=/var/lib/$RUN_AS-roll; R=$P/$SHA12
   RUNNER="/usr/sbin/runuser -u $RUN_AS -- /usr/bin/env HOME=/var/lib/$RUN_AS PT_LANE_KEYS=/etc/$RUN_AS PT_GIGA_OUT=$R PT_PROOF_PARALLEL=${PT_PROOF_PARALLEL:-4} /bin/bash $R/remote.sh"
