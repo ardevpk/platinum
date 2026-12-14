@@ -18,6 +18,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'cloudflare-sandbox-alternatives': { art: 'pause', label: 'Idle agent previews' },
   'code-execution-sandbox-ai-agents': { art: 'code-interpreter', label: 'Code execution' },
   'docker-sandboxes-alternative': { art: 'boot', label: 'Docker' },
+  'e2b-compatible-sandbox': { art: 'code-interpreter', label: 'E2B compatibility' },
   'firecracker-vs-cloud-hypervisor': { art: 'hallmark', label: 'MicroVMs' },
   'microvm-vs-gvisor-vs-container': { art: 'isolate', label: 'Isolation' },
   'nvidia-openshell-alternatives': { art: 'research-agents', label: 'Agent runtimes' },
