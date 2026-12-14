@@ -27,7 +27,7 @@
     {
       "id": "verify/giga/checks_volume_operations.py::volume.operations",
       "kind": "giga",
-      "command": "GIGA_TARGETS=<local target> python3 giga.py run --target local --check volume.operations (whole server on 127.0.0.1 with local Postgres and a real sharedfs metad, memory store)",
+      "command": "python3 giga.py run --target local --check volume.operations (whole server on 127.0.0.1 with local Postgres and a real sharedfs metad, memory store)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "On the parent commit: 61 public volume operations, at most 16."
@@ -53,7 +53,7 @@
     {
       "kind": "giga",
       "commit": "150411e9c56927f790f37cc21aca863846816471",
-      "source": "GIGA_TARGETS=<local target> python3 giga.py run --target local --check volume.operations (whole server on 127.0.0.1 with local Postgres and a real sharedfs metad, memory store)",
+      "source": "python3 giga.py run --target local --check volume.operations (whole server on 127.0.0.1 with local Postgres and a real sharedfs metad, memory store)",
       "result": "pass",
       "detail": "On a Drive: save, tag, folder, move, symlink, attributes, restore and untag through actions; tags, commit, commits, stat and limits views equal their earlier routes. 16 operations in the served spec."
     }
