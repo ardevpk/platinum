@@ -10,8 +10,12 @@ by id that reaches a control plane which does not hold it is forwarded to the vo
 409 volume_in_other_region.
 
 The check, on its own org, through the default API host only:
-1. Two regions: GET /v1/regions names a region another API host serves. Else Skip: the lane and Dev are
-   single-region, where every volume is made where the call lands.
+1. Two regions: GET /v1/regions names a region another API host serves. Single-region (the lane, Dev), where the
+   release gate runs it: off production, with the operator key, the check turns volumesFollowPlacement on for its own
+   org (put back after: the undo is made before the PATCH and retried), and the region-less volume must be made in the
+   only region and be written, read and deleted by id through the API host, as step 4. That proves the setting is
+   accepted and read back and that local volume use is unchanged with it on; the cross-region create and the by-id
+   forward need two regions (evidence/4527 not_measured). Without the key, or on production: Skip.
 2. The flag on for the org, read with the operator key (meta.admin_key_file) from the effective configuration:
    limits.org_overrides[org].volumesFollowPlacement (true/false wins), else flags.volumes_follow_placement. Without
    the key, or off: Skip (off by default: nothing to observe).
@@ -24,11 +28,12 @@ The volume is deleted in every case: through the default host, else at the API o
 from __future__ import annotations
 
 import os
+import time
 import uuid
 
 import gutil as g
 from checks_deep_volumes import get, put
-from core import Fail, Skip, check
+from core import Fail, Skip, check, request_pause
 
 
 def _admin(ctx):
@@ -78,27 +83,45 @@ def _landing(ctx, home, regions, template):
     return region
 
 
-@check("volume.placement.region_less_follows_sandboxes", "volume", kind="correctness", cost="heavy")
-def region_less_follows_sandboxes(ctx):
-    """With volumes following placement, a region-less volume is made where the org's region-less sandboxes land, and
-    reading, writing and deleting it by id through the default API host works (forwarded to its region, never 409)."""
-    home, regions = _regions(ctx)
-    own = ctx.t.api.rstrip("/")
-    if not any(url and url != own for url in regions.values()):
-        raise Skip(f"single-region API ({sorted(regions)}, every api_url is {own}): a volume is made where the call lands, "
-                   "and no call about it can reach a control plane that does not hold it")
-    admin = _admin(ctx)
-    if not admin:
-        raise Skip("needs the operator key (meta.admin_key_file) to read whether flags.volumes_follow_placement is on for this org")
+SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node
+
+
+def _is_prod(ctx):
+    host = str(ctx.t.api).split("://")[-1].split("/")[0]
+    return ctx.t.name.startswith("prod") or host == "api.platinum.dev" or host.endswith(".api.platinum.dev")
+
+
+def _org(ctx):
     code, me, _ = ctx.req("GET", "/v1/me")
     org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:
         raise Fail(f"GET /v1/me -> {code}: named no orgId")
-    on, template = _follows(ctx, admin, org)
-    if not on:
-        raise Skip(f"flags.volumes_follow_placement is off for org {org} (default): region-less volumes stay on the serving region")
-    expected = _landing(ctx, home, regions, template)
+    return org
 
+
+def _patch_org(ctx, admin, org, body):
+    c, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", body, timeout=30, retry_503=False,
+                      headers={"Authorization": f"Bearer {admin}"})
+    if c != 200 or not isinstance(b, dict) or not b.get("ok"):
+        raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {c}: {str(b)[:200]}")
+
+
+def _own_setting(ctx, admin, org):
+    """This org's own volumesFollowPlacement as stored (True/False), or None when unset."""
+    code, cfg, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False,
+                           headers={"Authorization": f"Bearer {admin}"})
+    rows = (cfg or {}).get("config") if isinstance(cfg, dict) else None
+    if code != 200 or not isinstance(rows, list):
+        raise Fail(f"GET /internal/admin/config.json -> {code}: {str(cfg)[:160]}")
+    value = {r.get("key"): r.get("value") for r in rows if isinstance(r, dict)}
+    over = value.get("limits.org_overrides")
+    own = ((over or {}).get(org) or {}).get("volumesFollowPlacement") if isinstance(over, dict) else None
+    return own if isinstance(own, bool) else None
+
+
+def _roundtrip(ctx, own, regions, expected, template, home):
+    """A region-less volume made in `expected`, a file written and read back by its id, GET by id in `expected`
+    (never 409 volume_in_other_region), DELETE 204 then 404, all through `own`."""
     name = f"giga-placement-{uuid.uuid4().hex[:8]}"
     vid, landed = None, None
     try:
@@ -139,3 +162,70 @@ def region_less_follows_sandboxes(ctx):
                     # The forward is what failed: delete the volume at the API of the region that holds it.
                     ctx.req("DELETE", f"/v1/volumes/{vid}?missing_ok=true", timeout=60, base_url=there,
                             headers={"Authorization": f"Bearer {ctx.t.key}"})
+
+
+def _undo_with_retry(ctx, undo, tries=3):
+    """Run `undo` up to `tries` times (a lost answer or a 503 must not leave the org's setting on)."""
+    last = None
+    for i in range(tries):
+        try:
+            undo()
+            return None
+        except Exception as e:  # noqa: BLE001 - every failure of the undo is retried
+            last = e
+            time.sleep(2 * (i + 1))
+    return last
+
+
+def _single_region(ctx, own, regions, home):
+    """Single-region API: off production, with the operator key, turn volumesFollowPlacement on for this run's org and
+    prove a region-less volume is still made in the only region and used by id here with it on. The cross-region
+    create and by-id forward cannot be observed with one region."""
+    if _is_prod(ctx):
+        raise Skip(f"single-region production API ({sorted(regions)}): the check never changes an org's setting there")
+    admin = _admin(ctx)
+    if not admin:
+        raise Skip(f"single-region API ({sorted(regions)}) and no operator key (meta.admin_key_file) to turn "
+                   "volumesFollowPlacement on for this org: nothing to observe")
+    org = _org(ctx)
+    old = _own_setting(ctx, admin, org)
+    ctx.metric("org_volumes_follow_placement_old", old if isinstance(old, bool) else "unset")
+    # The undo exists before the PATCH: a PATCH that commits but whose answer is lost is still put back.
+    undo = (lambda: _patch_org(ctx, admin, org, {"set": {"volumesFollowPlacement": old}})) if isinstance(old, bool) \
+        else (lambda: _patch_org(ctx, admin, org, {"unset": ["volumesFollowPlacement"]}))
+    failed = None
+    try:
+        _patch_org(ctx, admin, org, {"set": {"volumesFollowPlacement": True}})
+        request_pause(ctx, SETTLE_S)
+        on, template = _follows(ctx, admin, org)
+        if not on:
+            raise Fail(f"volumesFollowPlacement=true was set for org {org}, and the effective configuration reads it off")
+        ctx.metric("volumes_follow_placement", "on (single-region: local use only)")
+        # One region: wherever the org's template is, a region-less volume can only be made here.
+        _roundtrip(ctx, own, regions, home, template, home)
+    except BaseException as e:
+        failed = e
+        raise
+    finally:
+        err = _undo_with_retry(ctx, undo)
+        if err is not None:
+            if failed is None:
+                raise Fail(f"could not put back volumesFollowPlacement={old!r} for org {org}: {err}")
+            ctx.note(f"also could not put back volumesFollowPlacement={old!r} for org {org}: {err}")
+
+
+@check("volume.placement.region_less_follows_sandboxes", "volume", kind="correctness", cost="heavy")
+def region_less_follows_sandboxes(ctx):
+    """With volumes following placement, a region-less volume is made where the org's region-less sandboxes land, and
+    reading, writing and deleting it by id through the default API host works (forwarded to its region, never 409)."""
+    home, regions = _regions(ctx)
+    own = ctx.t.api.rstrip("/")
+    if not any(url and url != own for url in regions.values()):
+        return _single_region(ctx, own, regions, home)
+    admin = _admin(ctx)
+    if not admin:
+        raise Skip("needs the operator key (meta.admin_key_file) to read whether flags.volumes_follow_placement is on for this org")
+    on, template = _follows(ctx, admin, _org(ctx))
+    if not on:
+        raise Skip("flags.volumes_follow_placement is off for this org (default): region-less volumes stay on the serving region")
+    _roundtrip(ctx, own, regions, _landing(ctx, home, regions, template), template, home)
