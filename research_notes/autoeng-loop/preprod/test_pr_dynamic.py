@@ -738,7 +738,7 @@ class StageGigaWebInputs(unittest.TestCase):
         paths = archived[0][archived[0].index(SHA) + 1:]
         for w in ("verify/giga", "apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "reports/experience"):
             self.assertIn(w, paths)
-        self.assertIn("for d in apps docs skills ptxp reports; do", scripts[0])
+        self.assertIn("for d in apps docs skills ptxp reports hosts; do", scripts[0])
 
 
 class RelevantRoundsAtOnce(unittest.TestCase):
