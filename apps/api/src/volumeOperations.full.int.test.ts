@@ -47,7 +47,7 @@ function forms(op: string, param: string, name: string, serves: string, v: strin
   const [method, path] = op.split(' ') as [string, string], [oldMethod, oldPath] = serves.split(' ') as [string, string];
   const need = queryPathParams(op, serves);
   const own: Record<string, string> = { v, id: sbx, mount: '%2Fdata' };
-  const extra = { path: '/x', commit: 'head', from: 'head', to: 'head' };
+  const extra = { path: '/x', commit: 'head', from: 'head', to: 'head', timeout: '1' };
   const q = (more: Record<string, string>) => new URLSearchParams({ ...extra, ...more }).toString();
   return {
     now: [method, `${path.replace(/\{(\w+)\}/g, (_, n) => own[n]!)}?${q({ [param]: name, ...Object.fromEntries(need.map((n) => [n, VALUES[n]!])) })}`] as const,
@@ -55,6 +55,10 @@ function forms(op: string, param: string, name: string, serves: string, v: strin
   };
 }
 const CASES = Object.entries(VOLUME_SELECTORS).flatMap(([op, s]) => Object.entries(s.choices).map(([name, c]) => ({ op, param: s.param, name, serves: c.serves })));
+
+/** An answer without what differs between two equal calls: the two volumes' ids and names, times, new ids. */
+const blank = (x: unknown) => JSON.parse([A1, A2].reduce((s, v) => s.replaceAll(v.id, '<id>').replaceAll(v.name, '<name>'), JSON.stringify(x ?? null))
+  .replace(/"\d{4}-\d\d-\d\dT[^"]+"/g, '"<time>"').replace(/\b(red|vc|req|run|cmd)_[0-9A-Za-z]+/g, '<$1>'));
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -106,7 +110,8 @@ dbTest('every caller who may not: the same refusal from both forms, and nothing 
       const { now, was } = forms(c.op, c.param, c.name, c.serves, A1.id, SBX);
       const o = await call(who, was[0], was[1], {});
       const n = await call(who, now[0], now[1], {});
-      expect({ who, c: `${c.op}?${c.param}=${c.name}`, ...n }).toEqual({ who, c: `${c.op}?${c.param}=${c.name}`, ...o });
+      expect({ who, c: `${c.op}?${c.param}=${c.name}`, status: n.status, body: blank(n.body) })
+        .toEqual({ who, c: `${c.op}?${c.param}=${c.name}`, status: o.status, body: blank(o.body) });
       const forVolume = c.op.includes('/volumes/{v}');
       if (who === null || who === 'bogus') expect(n.status).toBe(401);
       if (who === 'sandboxes' && c.op.includes('/v1/volumes')) expect(n.status).toBe(403);
@@ -119,7 +124,7 @@ dbTest('every caller who may not: the same refusal from both forms, and nothing 
   }
   expect(denied.null).toBe(CASES.length);
   // The other organization opened a volume of its own under that id-shaped name at most: never this one.
-  expect(await pg!`SELECT id, name, deleted_at, s3_config, updated_at FROM volumes WHERE org_id = ${ORG} ORDER BY id`).toEqual(before);
+  expect(await pg!`SELECT id, name, deleted_at, s3_config, updated_at FROM volumes WHERE org_id = ${ORG} ORDER BY id` as any[]).toEqual(before as any[]);
 }, 180_000);
 
 dbTest('a key confined to one volume: its own through both forms, and no way to another by name in the query', async () => {
@@ -138,9 +143,7 @@ dbTest('a key confined to one volume: its own through both forms, and no way to 
 }, 60_000);
 
 dbTest('a caller who may: the same answer, and the same rows and audit entries left behind', async () => {
-  // One volume per form, driven through the same steps. Ids and names differ, so they are blanked.
-  const blank = (x: unknown) => JSON.parse([A1, A2].reduce((s, v) => s.replaceAll(v.id, '<id>').replaceAll(v.name, '<name>'), JSON.stringify(x ?? null))
-    .replace(/"\d{4}-\d\d-\d\dT[^"]+"/g, '"<time>"').replace(/\b(red|vc|req|run|cmd)_[0-9A-Za-z]+/g, '<$1>'));
+  // One volume per form, driven through the same steps.
   const body: Record<string, unknown> = {
     tag: { commit: 'head' }, restore: { to: 'head' }, fork: { name: 'Not A Name!' }, convert: { to: 'shared', dry_run: true }, s3_config: { public_read: true }, redact: {},
     copy: { src: '/a', dst: '/b' }, move: { src: '/a', dst: '/b' }, folder: {}, symlink: { path: '/l', target: 'a' }, attributes: { path: '/a', mode: '0644' },
@@ -148,8 +151,6 @@ dbTest('a caller who may: the same answer, and the same rows and audit entries l
   };
   let ok = 0;
   for (const c of CASES) {
-    // Waits for a host that is not there.
-    if (c.name === 'wait' || c.name === 'wait_mount') continue;
     const n0 = forms(c.op, c.param, c.name, c.serves, c.name === 'open' ? A1.name : A1.id, SBX), o0 = forms(c.op, c.param, c.name, c.serves, c.name === 'open' ? A2.name : A2.id, SBX);
     const n = await call('full', n0.now[0], n0.now[1], body[c.name] ?? {});
     const o = await call('full', o0.was[0], o0.was[1], body[c.name] ?? {});
@@ -158,15 +159,16 @@ dbTest('a caller who may: the same answer, and the same rows and audit entries l
   }
   // The rest need a host or a bucket, and answer the same refusal without one.
   console.log(`[volume operations] ${ok} of ${CASES.length} succeeded in both forms`);
-  expect(ok).toBeGreaterThanOrEqual(17);
+  expect(ok).toBeGreaterThanOrEqual(18);
   const row = async (v: string) => (await pg!`SELECT s3_config, fs_type, sync_mode, retention, state FROM volumes WHERE id = ${v}`)[0];
   expect(await row(A1.id)).toEqual(await row(A2.id));
   expect((await row(A1.id))!.s3_config).toEqual({ public_read: true });
   const log = async (v: { id: string; name: string }) => (await pg!`SELECT action, resource_type, status, metadata FROM audit_events WHERE org_id = ${ORG} AND resource_id = ${v.id} ORDER BY action, status`).map((r: any) => blank(r));
-  let a = await log(A1);
-  for (let i = 0; i < 40 && a.length !== (await log(A2)).length; i++) { await Bun.sleep(100); a = await log(A1); }
+  // Written in the background: read until both have settled.
+  let a = await log(A1), b = await log(A2);
+  for (let i = 0; i < 50 && (a.length < 3 || a.length !== b.length); i++) { await Bun.sleep(100); a = await log(A1); b = await log(A2); }
   expect(a.length).toBeGreaterThan(2);
-  expect(a).toEqual(await log(A2));
+  expect(a).toEqual(b);
 }, 120_000);
 
 dbTest('a HEAD, an unknown name and a missing one', async () => {

@@ -73,6 +73,16 @@ describe('the public reference', () => {
   });
 });
 
+test('the docs page names every operation, view, action and earlier path', () => {
+  const page = readFileSync(import.meta.dir + '/../../../docs/volumes-api.md', 'utf8');
+  for (const op of PUBLIC_VOLUME_OPERATIONS) expect(page).toContain(`\`${op}\``);
+  for (const c of CASES) {
+    expect(page).toContain(`| \`${c.name}\``);
+    if (LEGACY_VOLUME_OPERATIONS.has(c.serves)) expect(page).toContain(`| \`${c.serves}\` | \`${c.op}?${c.param}=${c.name}`);
+  }
+  for (const op of Object.keys(INTERNAL_VOLUME_OPERATIONS)) expect(page).toContain(op.includes('/files/upload') ? '/files/upload`' : `\`${op}\``);
+});
+
 describe('a view or an action becomes the request it stands for', () => {
   for (const c of CASES) {
     test(`${c.op}?${c.param}=${c.name} -> ${c.serves}`, async () => {

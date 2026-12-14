@@ -1,6 +1,6 @@
 // The public volume API: 16 operations (PUBLIC_VOLUME_OPERATIONS).
 //
-// Six of them name what they do in one query parameter: a GET takes `view`
+// Half of them name what they do in one query parameter: a GET takes `view`
 // (what to read), a POST takes `action` (what to do). Each value stands for
 // one route that existed before (`serves`), and at ingress (server.ts) the
 // request is turned into exactly that request, ahead of every middleware. So
@@ -9,8 +9,8 @@
 // there is one set of rules, and no second handler that could miss one.
 //
 // Every earlier route still answers as it did. Those the 16 replace, and the
-// few that are no developer's business (the chunked upload protocol, health),
-// are left out of the public reference and marked deprecated in the SDK spec.
+// few that are no developer's business (the chunked upload protocol) are
+// left out of the public reference and marked deprecated in the SDK spec.
 //
 // This table is also what the reference is generated from (openapi/volumes.ts).
 
@@ -69,6 +69,7 @@ export const VOLUME_SELECTORS: Record<string, Selector> = {
     tags: { serves: `GET ${V}/tags`, summary: 'Named versions' },
     diff: { serves: `GET ${V}/diff`, summary: 'What changed between two versions' },
     conflicts: { serves: `GET ${V}/conflicts`, summary: 'Conflict copies merges made, oldest first' },
+    health: { serves: `GET ${V}/health`, summary: 'Why a volume is stuck or behind' },
     conversion: { serves: `GET ${V}/convert`, summary: 'The latest conversion between a Disk and a Drive' },
     redaction: { serves: `GET ${V}/redactions/{id}`, summary: 'One redaction (id)' },
     source: { serves: `GET ${V}/source`, summary: 'The connected bucket' },
@@ -122,7 +123,6 @@ export const INTERNAL_VOLUME_OPERATIONS: Record<string, string> = {
   [`PUT ${V}/files/upload/{uploadId}/blocks/{sha}`]: 'chunked upload protocol',
   [`POST ${V}/files/upload/{uploadId}/commit`]: 'chunked upload protocol',
   [`DELETE ${V}/files/upload/{uploadId}`]: 'chunked upload protocol',
-  [`GET ${V}/health`]: 'storage diagnostics for support',
   [`PUT ${V}/s3-config`]: 'replaces every rule at once: the s3_config action sets each, and null removes one',
   [`GET ${MOUNT}`]: 'one entry of the sandbox\'s mount list (GET /v1/sandboxes/{id}/volumes)',
 };
