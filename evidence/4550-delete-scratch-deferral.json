@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "delete-scratch-deferral",
+  "pr": 4550,
+  "commit": "d8ae0cddfcab0a3dc5b7c94dd7e6115e5af7a1e1",
+  "claim": "With the rollout flag on, the isolated delete handler emits 0 pages for a scratch command-busy refusal instead of 1, retains the disk and completes its idle retry.",
+  "metrics": [
+    {
+      "name": "isolated_scratch_busy_pages",
+      "unit": "events",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && GOMAXPROCS=2 go test -race -count=1 -v -run '^TestDeleteScratch' ./cmd/host-agent/; flag-off records 1 event, flag-on records 0"
+    },
+    {
+      "name": "dev_guest_candidate_handler_pages",
+      "unit": "events",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "verify/giga/checks_delete_scratch.py::lifecycle.delete_scratch_guard_retry via core.run_check against https://api-dev.platinum.dev on implementation commit d8ae0cddfcab0a3dc5b7c94dd7e6115e5af7a1e1"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestDeleteScratchBusyDeferralAndRetry",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && GOMAXPROCS=2 go test -race -count=1 -v -run '^TestDeleteScratch' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On e95b6ab6e the new real-handler regression failed: flag=true pages=1 want 0; errorMessage retained the scratch-specific refusal instead of sandboxDeleteDeferral. The active disk survived and the idle retry completed on both versions."
+    },
+    {
+      "id": "verify/giga/checks_delete_scratch.py::lifecycle.delete_scratch_guard_retry",
+      "kind": "giga",
+      "command": "With Go on PATH, core.run_check(core.REGISTRY['lifecycle.delete_scratch_guard_retry'], Dev target, 'pdev-krtx-3945')",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hostCommandPolicy.scratchDeferral.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/hostCommandPolicy.scratchDeferral.test.ts src/hostCommandPolicy.templateEvict.test.ts src/benign-command-failure.test.ts src/pageGateMirror.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "d8ae0cddfcab0a3dc5b7c94dd7e6115e5af7a1e1",
+      "detail": "Candidate host test binary built from this commit, uploaded through Dev files API into a new 1 CPU/512 MB guest, executed via Dev exec API, then guest deleted. Isolated flag-on pages 0, flag-off 1; disk preserved and retry done. This is not a serving-host rollout or a naturally occurring fleet race.",
+      "source": "core.run_check lifecycle.delete_scratch_guard_retry on 2026-12-14T13:42Z: status pass; POST create 201, POST exec 200, DELETE 200; wall 22489 ms",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Serving-host deployment and 24-hour post-fix error recurrence",
+      "why": "Development agents do not dispatch host deployments. The flag remains off; the measured candidate ran isolated in a disposable Dev guest. The current pattern had 0 occurrences in the preceding 3 days, not evidence of this fix reaching hosts."
+    },
+    {
+      "what": "Pre-production gate on candidate",
+      "why": "No deployment or promotion workflow was dispatched by this agent. The registered dynamic check runs the candidate handler through live APIs without changing any serving host."
+    }
+  ],
+  "rollback": "Set flags.delete_scratch_busy_deferred to false before new enqueues, or revert this PR. No migration; active-command disk protection is unconditional with either flag value.",
+  "links": ["https://linear.app/kortix/issue/KRTX-3945"]
+}
