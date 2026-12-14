@@ -317,6 +317,12 @@ func scratchAfterBoot(sandboxID string, fresh bool) {
 	log.Printf("[scratch] %s: %s", sandboxID, out)
 }
 
+type scratchCommandBusyError struct{ sandboxID string }
+
+func (e *scratchCommandBusyError) Error() string {
+	return fmt.Sprintf("scratch: a command is working on %s; not deleting its disk", e.sandboxID)
+}
+
 // scratchDelete moves the sandbox's scratch file to scratch-trash and frees
 // it in the background (freeing a large file's extents takes time; see
 // jail_trash.go). Refuses while the sandbox runs here or another command is
@@ -341,7 +347,7 @@ func scratchDelete(sandboxID string, ownCommand bool) error {
 		busy = sandboxBusyElsewhere(sandboxID)
 	}
 	if busy {
-		return fmt.Errorf("scratch: a command is working on %s; not deleting its disk", sandboxID)
+		return &scratchCommandBusyError{sandboxID: sandboxID}
 	}
 	path := scratchPath(sandboxID)
 	if _, err := os.Lstat(path); err != nil {

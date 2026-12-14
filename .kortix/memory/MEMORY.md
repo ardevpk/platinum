@@ -153,3 +153,12 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
   a cached rootfs after the freshness HEAD (inode, size, mtime, ETag) is always
   on. Tests: internal/cas `TestEvictDirDefersDuringMaterializePublication`,
   `TestEvictDuringFreshnessHEAD`; giga `template.delete_during_materialize`.
+
+- **A scratch command-busy refusal is an expected delete deferral, not success**
+  (KRTX-3945): late arrivals after the lifecycle check still meet scratchMu.
+  Keep scratchDelete fail-closed and the completion failed so the CP retries.
+  With flags.delete_scratch_busy_deferred, only its typed command-busy error
+  uses sandboxDeleteDeferral; filesystem and live-VM refusals still page.
+  Test: TestDeleteScratchBusyDeferralAndRetry (real handler, captured CP/Sentry,
+  preserved disk then idle retry); giga lifecycle.delete_scratch_guard_retry
+  runs that candidate handler in a disposable guest, not on a serving host.

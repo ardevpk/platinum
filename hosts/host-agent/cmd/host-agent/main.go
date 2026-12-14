@@ -3283,8 +3283,9 @@ func handle(ctx context.Context, c hostCommand) {
 
 	case "sandbox.delete":
 		var p struct {
-			SandboxID string `json:"sandboxId"`
-			VsockCid  uint32 `json:"vsockCid"`
+			SandboxID        string `json:"sandboxId"`
+			VsockCid         uint32 `json:"vsockCid"`
+			DeferScratchBusy bool   `json:"deferScratchBusy"`
 		}
 		if json.Unmarshal(c.Payload, &p) != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil ||
 			(c.SandboxID != nil && *c.SandboxID != p.SandboxID) {
@@ -3384,6 +3385,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// also runs removeSandboxLocalArtifacts and must keep it.
 			if err := scratchDelete(p.SandboxID, true); err != nil {
 				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
+				// Reuse the host AND CP severity-only deferral path. Keep failed
+				// completion so cleanup retries; filesystem and live-VM refusals
+				// still page. Older CPs omit the default-off rollout field.
+				var busy *scratchCommandBusyError
+				if p.DeferScratchBusy && errors.As(err, &busy) {
+					errMsg = sandboxDeleteDeferral(p.SandboxID)
+				}
 				break
 			}
 		}

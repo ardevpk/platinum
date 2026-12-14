@@ -1599,6 +1599,9 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     : null;
   scratchEarly?.catch(() => {}); // a refusal below wins; the transaction is rolled back either way
   let payload = replay.payload;
+  if (args.op === 'sandbox.delete' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    payload = { ...payload, deferScratchBusy: cfgBool(K.DELETE_SCRATCH_BUSY_DEFERRED) };
+  }
   if (args.op === 'template.evict' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
     payload = { ...payload, serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED) };
   }
