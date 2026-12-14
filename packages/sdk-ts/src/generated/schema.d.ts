@@ -4530,11 +4530,16 @@ export interface components {
         };
         VolumeDetail: components["schemas"]["Volume"] & {
             limits: components["schemas"]["VolumeLimitsOfVolume"];
+            /** @description Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now. */
+            branch?: {
+                depth: number;
+                max_depth: number;
+            } | null;
             usage: {
                 logical_bytes: number;
                 /** @description size_bytes - logical_bytes; the filesystem keeps some of it for metadata. */
                 free_bytes: number;
-                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. */
+                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from. */
                 stored_bytes: number;
                 file_count: number;
             };

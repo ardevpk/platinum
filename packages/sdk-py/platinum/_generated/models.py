@@ -2003,10 +2003,18 @@ class VolumeTransfer(BaseModel):
     max_inflight_bytes_per_volume: int | None = Field(None, description='Organization view only: the per-volume cap.')
 
 
+class Branch(BaseModel):
+    """
+    Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.
+    """
+    depth: int
+    max_depth: int
+
+
 class Usage(BaseModel):
     logical_bytes: int
     free_bytes: int = Field(..., description='size_bytes - logical_bytes; the filesystem keeps some of it for metadata.')
-    stored_bytes: int = Field(..., description='Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion.')
+    stored_bytes: int = Field(..., description='Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from.')
     file_count: int
 
 
@@ -2499,6 +2507,7 @@ class Volume(BaseModel):
 
 class VolumeDetail(Volume):
     limits: VolumeLimitsOfVolume
+    branch: Branch | None = Field(None, description='Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.')
     usage: Usage
     folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
     transfer: VolumeTransfer
