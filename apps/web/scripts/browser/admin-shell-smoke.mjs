@@ -140,11 +140,11 @@ try {
   assert.equal(await page.locator('.admin-shell').count(), 0);
   await page.getByRole('button', { name: 'continue with Google' }).click();
   await page.getByText('oauth init failed', { exact: true }).waitFor();
-  assert.equal(writes.at(-1).body.callbackURL, origin + '/_admin/?ui=dashboard');
+  assert.equal(writes.at(-1).body.callbackURL, new URL(page.url()).origin + '/_admin/?ui=dashboard');
   await page.goto(origin + '/admin');
   await page.getByRole('button', { name: 'continue with Google' }).click();
   await page.getByText('oauth init failed', { exact: true }).waitFor();
-  assert.equal(writes.at(-1).body.callbackURL, origin + '/_admin/');
+  assert.equal(writes.at(-1).body.callbackURL, new URL(page.url()).origin + '/_admin/');
   assert.deepEqual(errors, [], 'no uncaught browser errors');
   console.log(JSON.stringify({ result: 'PASS', ...results }, null, 2));
 } finally {

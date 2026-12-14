@@ -1,0 +1,87 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "admin-dashboard-shell",
+  "pr": 4565,
+  "commit": "be655889dcd9eebc006f5562170e012d32e042c0",
+  "claim": "The opt-in admin shell renders navigation at 13px with dashboard surfaces and keyboard-accessible mobile navigation.",
+  "metrics": [
+    {
+      "name": "navigation_text_size",
+      "unit": "px",
+      "before": 11.25,
+      "after": 13,
+      "n": 1,
+      "where": "local",
+      "source": "ADMIN_WEB_ORIGIN=http://localhost:3199 node apps/web/scripts/browser/admin-shell-smoke.mjs"
+    },
+    {
+      "name": "warmed_navigation_max",
+      "unit": "ms",
+      "after": 39.7,
+      "n": 10,
+      "where": "local",
+      "source": "ADMIN_WEB_ORIGIN=http://localhost:3199 node apps/web/scripts/browser/admin-shell-smoke.mjs"
+    },
+    {
+      "name": "page_horizontal_overflow",
+      "unit": "px",
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "ADMIN_WEB_ORIGIN=http://localhost:3199 node apps/web/scripts/browser/admin-shell-smoke.mjs",
+      "window": "1440x1000 desktop and 390x844 mobile"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/scripts/browser/admin-shell-smoke.mjs",
+      "kind": "e2e",
+      "command": "ADMIN_WEB_ORIGIN=http://localhost:3199 node apps/web/scripts/browser/admin-shell-smoke.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With admin-app.tsx restored to base 86b983bb53f6 and admin-shell.css removed, the browser test exited 1: Loading admin status was absent after 10000ms. The restored implementation passed."
+    },
+    {
+      "id": "apps/web/test",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_web_admin.py::web.admin_shell",
+      "kind": "giga",
+      "command": "python3 verify/giga/checks_web_admin.py http://localhost:3199",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "be655889dcd9eebc006f5562170e012d32e042c0",
+      "detail": "Local synthetic browser smoke passed on this implementation: themes, loading, history, actions, mobile focus/resize, denied access and OAuth callbacks. Bun 1.3.14: 784 pass, 0 fail; typecheck passed; lint 0 errors, 38 warnings. Earlier subprocess timeouts cleared on a full rerun with unchanged tests. Independent review approved and its separate browser smoke passed.",
+      "source": "ADMIN_WEB_ORIGIN=http://localhost:3199 node apps/web/scripts/browser/admin-shell-smoke.mjs",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Load-lane execution of web.admin_shell",
+      "why": "Registered browser check passed locally against the served UI with synthetic admin responses. The load lane has not been run; it needs the API browser dependency and installed Chromium. No deployment or promotion was dispatched."
+    },
+    {
+      "what": "Live OAuth round-trip and Production measurements",
+      "why": "OAuth payload and callback routing were tested with synthetic responses. No live identity provider, customer data, Production endpoint or deployment was used."
+    },
+    {
+      "what": "Full-route layout-shift distribution and every admin mutation",
+      "why": "Browser coverage checks shell geometry and selected read-only routes. Existing write handlers are unchanged; the full web unit suite covers their existing cases."
+    }
+  ],
+  "rollback": "Remove ui=dashboard from the URL and reload, or revert the implementation commit. No schema or infrastructure changes.",
+  "links": [
+    "apps/web/scripts/browser/admin-shell-smoke.mjs",
+    "https://github.com/kortix-ai/platinum/pull/4565"
+  ]
+}
