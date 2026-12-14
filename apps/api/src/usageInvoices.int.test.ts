@@ -21,6 +21,10 @@ const AFTER_NOV = Date.UTC(2026, 11, 1, 7);          // Dec 1, 07:00 UTC: past t
 
 const state = {
   flagAll: false,
+  // flags.billing_enforced: on, as in Production; one test turns it off.
+  // null after this file: mock.module is process-wide, and the files that run
+  // after it must read the real flag.
+  enforced: true as boolean | null,
   overrides: {} as Record<string, any>,
   // This region's (eu-west's, in prod) share per org, as getOrgPeriodUsage reports it.
   local: {} as Record<string, Record<string, { units: number; micros: number }>>,
@@ -29,7 +33,8 @@ const state = {
 const cfg = { ...(await import('./config')) };
 mock.module('./config', () => ({
   ...cfg,
-  cfgBool: (k: string) => (k === 'flags.usage_invoices' ? state.flagAll : cfg.cfgBool(k)),
+  cfgBool: (k: string) => (k === 'flags.usage_invoices' ? state.flagAll
+    : k === 'flags.billing_enforced' && state.enforced !== null ? state.enforced : cfg.cfgBool(k)),
   cfgJson: (k: string) => (k === 'limits.org_overrides' ? state.overrides : cfg.cfgJson(k)),
 }));
 
@@ -151,6 +156,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  state.enforced = null;
   if (!DB_READY) return;
   for (const o of orgs) await cleanupOrg(pg, o);
   await pg.end();
@@ -158,6 +164,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   state.flagAll = false;
+  state.enforced = true;
   state.overrides = {};
   state.local = {};
   stripe.calls = [];
@@ -227,6 +234,35 @@ dbTest('the claim: of five callers racing for one (org, month), exactly one wins
   expect(won.filter(Boolean)).toHaveLength(1);
   expect(await claimStatement(org, NOV, line, 3, 'cus_x')).toBe(false);
   expect((await claim(org)).state).toBe('issuing');
+});
+
+dbTest('no statement for an org whose balance was never debited: an internal org, or billing not enforced', async () => {
+  // Accruals are written whether or not an org is enforced; only the debit
+  // depends on it. Every region reported and the totals match, so without this
+  // check both orgs would get "Charged to your Platinum credit balance".
+  const internal = await newOrg('internal');
+  await pg`UPDATE bauth_organization SET metadata = ${pg.json({ internal: 'true' })} WHERE id = ${internal}`;
+  state.local[internal] = EU;
+  await reportRegionUsage(internal, NOV);
+  await usReports(internal);
+  expect((await previewStatement(internal, NOV)).complete).toBe(true);
+  expect(await issueStatement(internal, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_billed' });
+  expect(stripe.calls).toHaveLength(0);
+  // Not recorded: the answer is read at statement time and may change.
+  expect(await claim(internal)).toBeUndefined();
+
+  // Enforcement off for an hour (billing.mode moved off live): skipped, and
+  // NOT for good. The same org's statement is raised once enforcement is back.
+  state.enforced = false;
+  const org = await newOrg('unenforced');
+  state.local[org] = EU;
+  await reportRegionUsage(org, NOV);
+  await usReports(org);
+  expect(await issueStatement(org, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_billed' });
+  expect(stripe.calls).toHaveLength(0);
+  expect(await claim(org)).toBeUndefined();
+  state.enforced = true;
+  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('issued');
 });
 
 dbTest('a region seen this month that has not reported THIS org yet holds the statement, even within tolerance', async () => {

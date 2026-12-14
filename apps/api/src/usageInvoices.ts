@@ -44,6 +44,7 @@ import { cfgBool, cfgJson, K } from './config';
 import { billingConfigured, getStripe } from './stripe';
 import { upsertInvoice } from './billingInvoices';
 import { billingAudit } from './billingOrders';
+import { billingEnforcedFor, liveFlags } from './billingGate';
 import { PT_REGION } from './cpRegion';
 import { orgCustomFields } from './billingDocText';
 import {
@@ -386,6 +387,14 @@ export async function issueStatement(orgId: string, monthMs: number, nowMs = Dat
     lines = (typeof lease.lines === 'string' ? JSON.parse(lease.lines) : lease.lines) ?? [];
     customer = String(lease.stripe_customer_id);
   } else {
+    // The last line says the balance was charged. For an org whose billing is
+    // not enforced (an internal org, enforcement off, or an org outside the
+    // enforcement allowlist) the meters accrue but nothing is debited, so that
+    // line would be false. Prod 2026-12-14: 3 internal orgs have a Stripe
+    // customer. Not recorded, like no_customer: enforcement is read NOW, and an
+    // hour with billing.mode off live must not skip months that were debited
+    // for good; the next pass asks again. A failed lookup throws (retried too).
+    if (!(await billingEnforcedFor(orgId, dbGlobal, liveFlags(), 'throw'))) return { status: 'skipped', reason: 'not_billed' };
     const preview = await previewStatement(orgId, monthMs, { seen });
     if (!preview.complete) {
       // Nothing at all to say is a settled answer, not a wait.
