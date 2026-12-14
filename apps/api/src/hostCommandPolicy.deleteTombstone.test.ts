@@ -23,7 +23,7 @@ for (const override of [undefined, 0, 42]) {
         const q = dialect.sqlToQuery(queries[1]);
         expect(q.sql).toMatch(/SELECT .*s.host_id, s.id,/s);
         expect(q.sql).toContain('s.host_id IS NOT NULL');
-        expect(q.params).toContain(JSON.stringify(args.payload));
+        expect(q.params).toContain(JSON.stringify({ ...args.payload, deferScratchBusy: false }));
         expect(q.params).toContain(9);
         expect(q.params).not.toContain('');
         expect(q.params[0]).toMatch(/^cmd_/);

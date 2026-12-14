@@ -11,6 +11,7 @@ import { pipelinedTransaction } from './db/pipeline';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { enqueueDeleteWithTombstone, policyFor, VOL_FLUSH_EXTRA_S } from './hostCommandPolicy';
+import { __setConfigValueForTest, K } from './config';
 import { sandboxesRoute } from './api/sandboxes';
 import { setRemoteWakeHook } from './commandWake';
 import { flushAudit } from './audit';
@@ -119,7 +120,7 @@ for (const [label, mounts, expected] of [
     expect(row.visibility_timeout_s).toBe(expected);
     expect(row.status).toBe('pending');
     expect(row.max_attempts).toBe(policyFor('sandbox.delete').maxAttempts);
-    expect(row.payload).toEqual({ sandboxId: id, nested: { quote: '"\\', list: [1, null, true] }, deleteTombstoneFail: false });
+    expect(row.payload).toEqual({ sandboxId: id, nested: { quote: '"\\', list: [1, null, true] }, deleteTombstoneFail: false, deferScratchBusy: false });
   });
 }
 for (const override of [0, 42]) {
@@ -208,5 +209,20 @@ for (const nextHost of ['replacement', 'removed']) {
         expect(s.host_id).toBe(target); expect(s.command_host).toBe(target);
       }
     } finally { setRemoteWakeHook(null); }
+  });
+}
+
+for (const enabled of [false, true, false]) {
+  dbTest(`public DELETE admission persists the policy scratch flag ${enabled}`, async () => {
+    const id = await sandbox();
+    __setConfigValueForTest(K.DELETE_SCRATCH_BUSY_DEFERRED, enabled);
+    try {
+      const res = await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
+      expect(res.status, await res.clone().text()).toBe(200);
+      const row = await command(id);
+      const [s] = await pg`SELECT vsock_cid FROM sandboxes WHERE id = ${id}`;
+      expect(row.payload).toEqual({ sandboxId: id, vsockCid: s!.vsock_cid, deferScratchBusy: enabled });
+      expect(row.max_attempts).toBe(2);
+    } finally { __setConfigValueForTest(K.DELETE_SCRATCH_BUSY_DEFERRED, false); }
   });
 }

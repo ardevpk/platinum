@@ -1249,7 +1249,8 @@ export async function enqueueDeleteWithTombstone(
   // the caller's revoke/tombstone and this INSERT must check it. On refusal
   // nothing is written; the handler receives the original admission response.
   const payload = args.admission
-    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)`
+    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid,
+        'deferScratchBusy', ${!!(command.payload as any).deferScratchBusy})`
     : sql`${JSON.stringify(command.payload)}::jsonb`;
   const fence = args.admission
     ? sql`AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}` : sql``;
