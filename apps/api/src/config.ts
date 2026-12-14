@@ -3920,6 +3920,14 @@ function volOrgFlag(orgId: string, field: string, flag: () => boolean): boolean 
   return flag();
 }
 
+ORG_BOOL_FIELDS.add('volEarlyCleanCommit');
+ORG_OVERRIDE_PATCH_FIELDS.add('volEarlyCleanCommit');
+
+/** Permit API checkpoints to confirm an already saved guest before the next save slot. */
+export function volEarlyCleanCommitEnabled(orgId: string): boolean {
+  return volOrgFlag(orgId, 'volEarlyCleanCommit', () => false);
+}
+
 /**
  * ptxp-v2 P1, the index off the save path (vol/mounts.ts policy.asyncIndex):
  * volumes for the org AND (the org's volAsyncIndex override, else
