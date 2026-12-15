@@ -1675,14 +1675,34 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       res.deletedMissing = out.deletedMissing;
       console.warn(`[vol-gc] sweep ${org}: ${out.deletedMissing} object(s) of recently deleted volumes are already gone; skipped`);
     }
-    if (out.brokenRoots?.length) {
+    const fenced = out.brokenRoots?.filter((b) => !b.held) ?? [];
+    if (out.brokenRoots?.length) res.brokenRoots = out.brokenRoots;
+    if (fenced.length) {
       // Old versions (never a head) that name a map segment no store holds:
       // fenced, so the org's sweep went on. That version cannot be read back
       // whole; the volume's head and every other version are unaffected.
-      res.brokenRoots = out.brokenRoots;
-      const list = out.brokenRoots.slice(0, 10).map((b) => `${b.volumeId} commit ${b.commitId} maps/${b.segment}`).join('; ');
-      console.warn(`[vol-gc] sweep ${org}: ${out.brokenRoots.length} retained old version(s) name a missing map segment, fenced (the rest of what they reach is kept): ${list}`);
-      captureMessage('volume block sweep fenced a broken old version', 'warning', { alertKey: 'vol_sweep_broken_root', org, count: out.brokenRoots.length, broken: out.brokenRoots.slice(0, 10) });
+      const list = fenced.slice(0, 10).map((b) => `${b.volumeId} commit ${b.commitId} maps/${b.segment}`).join('; ');
+      console.warn(`[vol-gc] sweep ${org}: ${fenced.length} retained old version(s) name a missing map segment, fenced (the rest of what they reach is kept): ${list}`);
+      captureMessage('volume block sweep fenced a broken old version', 'warning', { alertKey: 'vol_sweep_broken_root', org, count: fenced.length, broken: fenced.slice(0, 10) });
+    }
+    /** Volumes this run could not walk whole: their bill is not recorded from it. */
+    const unmeasured = new Set([...(out.brokenRoots ?? []).filter((b) => b.held).map((b) => b.volumeId), ...(out.heldVolumes ?? [])]);
+    if (out.held) {
+      // A live volume that cannot be walked whole (its head names a map
+      // segment no store holds, or a commit root is gone), or a store that
+      // failed more candidate copies than sweep.ts allows. Either used to abort
+      // the org's whole sweep, every run: no volume of the org was measured,
+      // so every volume's stored-bytes estimate kept adding raw uploads until
+      // writes were refused (prod 2026-12-15: Kortix, unmeasured since 12-01,
+      // a ~82 GiB volume counted at 400 GiB). Now the org is still walked and
+      // billed and nothing more of it is deleted from that point (a store hold
+      // comes mid-pass, after what it had already moved); the broken volumes
+      // keep their last measurement (never billed from a partial walk) until
+      // repaired.
+      res.kept = res.kept ? `${res.kept}; held: ${out.held}` : `held: ${out.held}`;
+      const vols = [...unmeasured];
+      console.warn(`[vol-gc] sweep ${org}: ${out.held}; billing as usual, deleting nothing more this run`);
+      captureMessage(`volume block sweep held its deletes: ${vols.length ? 'a live volume cannot be walked whole' : 'the object store failed too many candidate copies'}`, 'error', { alertKey: 'vol_sweep_held', org, reason: out.held, volumes: vols.slice(0, 10) });
     }
     if (!out.complete) {
       res.paused = true;
@@ -1724,7 +1744,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       let held: PendingBill[] = [];
       for await (const page of io.volumes()) {
         for (let at = 0; at < page.length; at += RECORD_PAGE) {
-          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs && !unmeasured.has(v.id)).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
           if (!part.length) continue; // shared volumes: billed by their own meter (sharedfsMeter.ts)
           const busy = new Set<string>();
           try {

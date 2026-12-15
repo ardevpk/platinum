@@ -1700,6 +1700,11 @@ func register() (string, error) {
 			// growRootDisk). Without it the control plane does not ask: an
 			// older agent refuses the op for a root disk outright.
 			"rootDiskGrowV": rootDiskGrowWireVersion,
+			// Burst VMs (cpu_burst.go): the control plane bakes a burst capture
+			// on, and restores one with cpuMax to, only a host that says so. The
+			// control plane drops the key at every register, so an agent rolled
+			// back below it stops being sent burst captures.
+			"cpuBurstV": cpuBurstWireVersion,
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -2202,6 +2207,9 @@ func heartbeatLoop(ctx context.Context) {
 			ReapTemplates             []string `json:"reapTemplates"`
 			SerializeTemplateEviction bool     `json:"serializeTemplateEviction"`
 			ChExitEvidence            bool     `json:"chExitEvidence"`
+			// flags.root_disk_direct (root_disk_direct.go). Absent from a CP
+			// that predates it: root disks keep the mode they have.
+			RootDiskDirect *bool `json:"rootDiskDirect"`
 			// flags.net_locks_create_first (netlocks_create_first.go). Absent
 			// from a CP that predates it: the order stays as it was.
 			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
@@ -2307,6 +2315,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 		}
 		volNoteGrantKeys(resp.VolGrantKeys)
+		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		chExitEvidence.Store(resp.ChExitEvidence)
@@ -2981,6 +2990,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// for warm-pool builders, whose snapshot every clone inherits.
 			// Absent means this host's PT_LIVE_RESIZE decides.
 			LiveResize *bool `json:"liveResize,omitempty"`
+			// Burst vCPUs (CP sandboxBurstVcpus, cpu_burst.go): the guest boots with
+			// this many vCPUs, weighted as cpu and capped at them. Absent = 0 = cpu
+			// vCPUs, as before.
+			CpuMax int `json:"cpuMax,omitempty"`
 			// Scratch disk (scratch_disk.go): made or kept before the boot,
 			// attached by startVMAt, mounted at /scratch once the guest answers.
 			Scratch *scratchSpec `json:"scratch,omitempty"`
@@ -3005,6 +3018,10 @@ func handle(ctx context.Context, c hostCommand) {
 			volCarryTake = volCarryReports(p.SandboxID)
 		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
+		// Burst vCPUs for this create's cold boot (cpu_burst.go): read by startVMAt,
+		// forgotten when the create ends, so no other boot of the sandbox takes it.
+		noteBurstAsk(p.SandboxID, p.CpuMax)
+		defer noteBurstAsk(p.SandboxID, 0)
 		// The create's start trace (createtrace.go), from when the handler got
 		// the command; it rides back on this create's completion.
 		traceCreateBegin(p.SandboxID, t0)
@@ -3355,6 +3372,7 @@ func handle(ctx context.Context, c hostCommand) {
 		volFinalCommit(p.SandboxID, volGuestAlive)
 		volHoldForTeardown(p.SandboxID)
 		stopVM(p.SandboxID)
+		clearVMCPUMax(p.SandboxID) // its burst record (cpu_burst.go) goes with it
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}
 		}
@@ -5131,8 +5149,13 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 			// Volume mounts at head: a resize is a cold boot like any other.
 			VolMounts json.RawMessage `json:"volMounts,omitempty"`
+			// Burst vCPUs (CP sandboxBurstColdPayload, cpu_burst.go): a resize's
+			// restart boots them as the create did. Absent = cpu vCPUs.
+			CpuMax int `json:"cpuMax,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		noteBurstAsk(p.SandboxID, p.CpuMax)
+		defer noteBurstAsk(p.SandboxID, 0)
 		// THE SECOND DOOR into the stop-snap tear. loadAndResume fences against
 		// the staging clone because a /start makes the guest run again; a RESIZE
 		// does exactly the same thing, and worse — resize2fs REWRITES the rootfs.
@@ -5456,6 +5479,15 @@ func handle(ctx context.Context, c hostCommand) {
 			} else {
 				log.Printf("[host-agent] dropped snapshot-template %s (stale after rebuild)", p.Name)
 				result = map[string]any{"dropped": p.Name}
+				// Its burst captures (cpu_burst.go) hold the same image: a rebuild,
+				// a template delete, a purge or an org erasure drops them with it.
+				for _, b := range burstCaptureNames(filepath.Join(dataRoot, "snapshot-templates"), p.Name) {
+					if err := os.RemoveAll(filepath.Join(dataRoot, "snapshot-templates", b)); err != nil {
+						errMsg = err.Error()
+					} else {
+						log.Printf("[host-agent] dropped snapshot-template %s with %s", b, p.Name)
+					}
+				}
 			}
 		}
 
@@ -5656,9 +5688,19 @@ func handle(ctx context.Context, c hostCommand) {
 			// while they run, for its first seconds (exec_priority.go). Absent =
 			// false = the weight as launched.
 			ExecPriority bool `json:"execPriority,omitempty"`
+			// A burst VM (CP sandboxBurstVcpus, cpu_burst.go): the vCPU threads
+			// the capture named by templateName has, above its charge (cpu). Its
+			// scope is weighted as cpu and capped at these. Absent = 0 = a VM of
+			// its charge, as before.
+			CpuMax int `json:"cpuMax,omitempty"`
+			// The org's holes served natively (CP restoreHolesNativeEnabled): the
+			// restore's CH registers only the snapshot's data with its
+			// userfaultfd, and the kernel serves the holes (holes_native.go).
+			// Absent = false = the whole of guest RAM registered, as before.
+			HolesNative bool `json:"holesNative,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -5878,6 +5920,13 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		}
 	}
 	vmsMu.Unlock()
+	// A cold boot has cpu vCPUs, or the burst its create asked for
+	// (cpu_burst.go): bootCPU vCPUs, weighted as cpu and capped at them. Any
+	// earlier restore's burst is replaced.
+	bootCPU := setVMBurst(sandboxID, cpu, coldBurstFloor(burstAskFor(sandboxID), gpus, burstHostCPUs()))
+	if bootCPU > cpu {
+		log.Printf("[host-agent] %s cold boot: burst VM, %d vCPU threads charged as %d", sandboxID, bootCPU, cpu)
+	}
 
 	// Pre-flight: kernel + rootfs must exist on THIS host. Templates are
 	// host-local in v1; the scheduler doesn't know which hosts have which
@@ -6256,12 +6305,16 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if blkQueues > 8 {
 		blkQueues = 8 // past ~8 the per-queue host threads cost more than they win
 	}
-	diskSpec := func(path string) string {
-		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
-	}
-	diskArgs := []string{diskSpec(overlayPath)}
+	var diskArgs []string
 	if rootVol {
 		diskArgs = []string{volDiskSpec(rootDev, blkQueues)}
+	} else {
+		// direct=on when flags.root_disk_direct is on and the file allows it
+		// (root_disk_direct.go); otherwise the historical buffered spec.
+		diskArgs = []string{rootDiskSpec(overlayPath, blkQueues)}
+		if strings.HasSuffix(diskArgs[0], ",direct=on") {
+			log.Printf("[host-agent] %s root disk: direct I/O (flags.root_disk_direct)", sandboxID)
+		}
 	}
 	// Volume disks follow the rootfs (and the guest finds them by serial, not
 	// by vd letter). Only a cold boot that opened them carries any.
@@ -6300,7 +6353,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		serialArg = "file=" + filepath.Join(jailDir, "console.log")
 	}
 	// Live-resize headroom for this cold boot, or nil (live_resize.go).
-	liveBoot := liveResizeBootFor(sandboxID, gpus, cpu, ramMb, rootVol)
+	liveBoot := liveResizeBootFor(sandboxID, gpus, bootCPU, ramMb, rootVol)
 	if liveBoot != nil {
 		log.Printf("[host-agent] %s boot with live-resize headroom: max %d vCPU, %d..%d MB (%d MB plugged at boot)",
 			sandboxID, liveBoot.MaxCPU, liveBoot.BootRamMb, liveBoot.maxRamMb(), liveBoot.PluggedMb)
@@ -6352,7 +6405,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// chCPUsArg/chMemoryArg add max= and a virtio-mem region when this boot
 		// gets live-resize headroom (live_resize.go, PT_LIVE_RESIZE); otherwise
 		// they are byte-for-byte the historical flags.
-		"--cpus", chCPUsArg(cpu, liveBoot),
+		"--cpus", chCPUsArg(bootCPU, liveBoot),
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
 		"--memory", chMemoryArg(ramMb, liveBoot),
@@ -6437,7 +6490,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
-		liveRange: liveResizeRangeOfBoot(cpu, ramMb, liveBoot),
+		liveRange: liveResizeRangeOfBoot(bootCPU, ramMb, liveBoot),
 	}
 	vmsMu.Unlock()
 	wakePeerReconcileIfMember(sandboxID)
@@ -6900,8 +6953,10 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
 		chState:         info.State,
-		cpu:             info.Config.Cpus.BootVcpus,
-		ramMb:           int(ramBytes / (1024 * 1024)),
+		// A burst VM (cpu_burst.go) is recorded at its charge, from its record,
+		// not at its vCPUs: its next stop and resume are weighted by it.
+		cpu:   adoptedCPU(sandboxID, info.Config.Cpus.BootVcpus),
+		ramMb: int(ramBytes / (1024 * 1024)),
 	}, nil
 }
 

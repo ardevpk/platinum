@@ -61,7 +61,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
-import { claimHostCommandsWithin, releaseLateClaim } from '../hostCommandClaim';
+import { claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
 import { touchActivity } from '../sandboxProxy';
@@ -87,6 +87,10 @@ import { gitMirrorSource } from '../runners/caches';
 /** hosts.poll_claim_deadline_ms (hostCommandClaim.ts claimHostCommandsWithin), 0 when unset or unreadable. */
 function pollClaimDeadlineMs(): number {
   try { const v = cfgNumber(K.POLL_CLAIM_DEADLINE_MS); return Number.isFinite(v) && v > 0 ? v : 0; } catch { return 0; }
+}
+/** hosts.poll_claim_max (hostCommandClaim.ts pollClaimLimit), 0 when unset or unreadable: the host's own ?max, as before. */
+function pollClaimMaxKnob(): number {
+  try { const v = cfgNumber(K.POLL_CLAIM_MAX); return Number.isFinite(v) && v >= 1 ? v : 0; } catch { return 0; }
 }
 let lateClaims = 0, lateClaimLogAt = 0;
 /** Hosts whose last first claim was late, and when: their next poll claims without a deadline. */
@@ -1852,9 +1856,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceId = body.agentInstanceId;
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
+    // cpuBurstV (host-agent cpu_burst.go) is a capability that has to be able to fall: an agent rolled back
+    // below it registers without it, and a merged key never falls. Dropped here, so only the registering
+    // agent's own body sets it (seedBaker.ts hostCanBurst).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`COALESCE(${hosts.metadata}, '{}'::jsonb) || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -3345,6 +3352,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
       chExitEvidence: cfgBool(K.CH_EXIT_EVIDENCE),
       serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED),
+      // flags.root_disk_direct: root disk files opened with direct I/O at each sandbox's next boot, restore or resume.
+      rootDiskDirect: cfgBool(K.ROOT_DISK_DIRECT),
       // flags.net_locks_create_first: VM starts go ahead of queued TAP teardowns on the host's network locks.
       netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
       // flags.guest_tmp_no_flush: a guest's /tmp (an ephemeral loop-backed ext4) skips device flushes on fsync.
@@ -3374,7 +3383,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/commands/poll', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const max = parseInt(c.req.query('max') ?? '8');
+    // The host's ask (the agent sends ?max=4), or hosts.poll_claim_max when set (hostCommandClaim.ts pollClaimLimit).
+    const max = pollClaimLimit(parseInt(c.req.query('max') ?? '8'), pollClaimMaxKnob());
 
     // The claim is the ONLY thing that hands a command to a host — long-polling
     // below only decides WHEN to run it, never what it returns.
@@ -3515,7 +3525,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/commands/ack', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const body = z.object({ ids: z.array(z.string()).max(64) }).parse(await c.req.json());
+    const body = z.object({ ids: z.array(z.string()).max(HOST_COMMAND_ACK_MAX) }).parse(await c.req.json());
     if (body.ids.length) {
       await db.update(hostCommands).set({ ackedAt: new Date() }).where(and(
         inArray(hostCommands.id, body.ids),
