@@ -101,17 +101,20 @@ def _read(ctx, sid, tag, flag_on):
         if why is None or time.monotonic() > deadline:
             break
         time.sleep(2)
-    for k in ("us_tmp", "us_var/tmp"):
+    for k, name in (("us_tmp", "tmp"), ("us_var/tmp", "root")):
         if d.get(k) is not None:
-            ctx.metric(f"{tag}_{k.replace('/', '_')}_sync_write_us", d[k])
+            ctx.metric(f"{tag}_{name}_sync_write_us", d[k])
     if why:
         raise Fail(f"{tag}: {why}")
     return d
 
 
 def _admin(ctx):
-    p = ctx.t.meta.get("admin_key_file")
-    return open(os.path.expanduser(p)).read().strip() if p and os.path.exists(os.path.expanduser(p)) else None
+    p = os.path.expanduser(ctx.t.meta.get("admin_key_file") or "")
+    if not p or not os.path.exists(p):
+        return None
+    with open(p) as f:
+        return f.read().strip() or None
 
 
 @check("guest.tmp_no_flush", "guest", kind="correctness", cost="heavy", serial=True)

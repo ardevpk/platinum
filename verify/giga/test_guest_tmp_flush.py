@@ -1,9 +1,11 @@
 """guest.tmp_no_flush's parser and verdict on what real guests print (a Dev node:22 guest 2026-12-15, before and
 after the remount, and a guest whose /tmp fell back to a tmpfs on a 2 GB disk)."""
+import os
 import subprocess
 import unittest
 
 import checks_guest_tmp_flush as s
+from core import REGISTRY
 
 BARRIER = ("mount=/dev/loop0 ext4 rw,nosuid,nodev,relatime\nbacking=/var/lib/pt-tmp.ext4\n"
            "us_tmp=13960\nus_var/tmp=9120\n")
@@ -48,6 +50,135 @@ class TmpNoFlush(unittest.TestCase):
         self.assertTrue(d["type"] or d["dev"] == "")
         self.assertIsInstance(d["us_tmp"], int)
         self.assertIsInstance(d["us_var/tmp"], int)
+
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+
+
+class TmpNoFlushSources(unittest.TestCase):
+    def test_registered_serial(self):
+        self.assertIn("guest.tmp_no_flush", REGISTRY)
+        self.assertTrue(REGISTRY["guest.tmp_no_flush"].serial)
+
+    def test_flag_and_image_are_the_platforms(self):
+        with open(os.path.join(ROOT, "apps", "api", "src", "config.ts")) as f:
+            self.assertIn(f"'{s.FLAG}': {{ type: 'boolean', default: false", f.read())
+        with open(os.path.join(ROOT, "hosts", "host-agent", "cmd", "host-agent", "guest_tmp_flush.go")) as f:
+            self.assertIn(f'const ptTmpImage = "{s.IMAGE}"', f.read())
+
+
+class FakeGuest:
+    """A guest whose /tmp barrier mode is set by the host agent's baseline at each boot and resume: `agent` is
+    "follows" (this change), "ignores" (an agent without it) or "tmpfs" (an image with no disk-backed /tmp)."""
+
+    def __init__(self, agent):
+        self.agent, self.nobarrier = agent, False
+
+    def baseline(self, flag):
+        if self.agent == "follows":
+            self.nobarrier = flag
+
+    def probe(self):
+        if self.agent == "tmpfs":
+            return TMPFS
+        return NOBARRIER if self.nobarrier else BARRIER
+
+
+class FakeCtx:
+    """The parts of core.Ctx the check uses: a control plane holding the flag and one guest per create."""
+
+    def __init__(self, admin_file, agent, old=None):
+        self.t = type("T", (), {"meta": {"admin_key_file": admin_file}})()
+        self.agent, self.flag, self.old = agent, bool(old), old
+        self.puts, self.metrics, self.notes, self.guests, self.sandboxes, self.deleted = [], {}, [], {}, [], []
+
+    def req(self, method, path, body=None, **kw):
+        if method == "PUT" and path == f"/internal/admin/config/{s.FLAG}":
+            self.puts.append(body["value"])
+            prev, self.flag = self.flag, body["value"]
+            return 200, {"ok": True, "old": self.old if len(self.puts) == 1 else prev}, 5
+        return 404, {}, 5
+
+    def create(self, shape=None, **kw):
+        sid = f"sbx_T{len(self.guests) + 1}"
+        self.guests[sid] = FakeGuest(self.agent)
+        self.guests[sid].baseline(self.flag)
+        self.sandboxes.append(sid)
+        return sid, 900
+
+    def exec(self, sid, cmd, timeout_ms=60000):
+        assert cmd == s.PROBE
+        return self.guests[sid].probe(), 0, 50.0
+
+    def metric(self, name, value):
+        self.metrics[name] = value
+
+    def note(self, msg):
+        self.notes.append(msg)
+
+    def delete(self, sid):
+        self.deleted.append(sid)
+        self.sandboxes.remove(sid)
+
+    def cleanup_phase(self):
+        import contextlib
+        return contextlib.nullcontext()
+
+
+class TmpNoFlushCheckRun(unittest.TestCase):
+    """guest.tmp_no_flush run end to end against FakeCtx: with this agent it passes, with an agent that ignores the
+    flag it fails, on a tmpfs /tmp it skips, and the flag is put back every time."""
+
+    def setUp(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.admin = os.path.join(d, "admin")
+        with open(self.admin, "w") as f:
+            f.write("k\n")
+        self.saved = (s.SETTLE_S, s.BASELINE_WAIT_S, s.request_pause, s.g.stop, s.g.start)
+        s.SETTLE_S, s.BASELINE_WAIT_S, s.request_pause = 0, 0, lambda ctx, sec: None
+
+        def stop(ctx, sid):
+            ctx.stopped = sid
+
+        def start(ctx, sid):
+            ctx.guests[sid].baseline(ctx.flag)  # a resume runs the baseline
+        s.g.stop, s.g.start = stop, start
+
+    def tearDown(self):
+        s.SETTLE_S, s.BASELINE_WAIT_S, s.request_pause, s.g.stop, s.g.start = self.saved
+
+    def run_with(self, agent, old=None):
+        ctx = FakeCtx(self.admin, agent, old)
+        try:
+            return ctx, REGISTRY["guest.tmp_no_flush"].fn(ctx), None
+        except Exception as e:  # noqa: BLE001 - the verdict under test
+            return ctx, None, e
+
+    def test_this_agent_passes_and_puts_the_flag_back(self):
+        ctx, _, err = self.run_with("follows")
+        self.assertIsNone(err)
+        self.assertEqual(ctx.puts, [True, False, False])
+        self.assertEqual(ctx.metrics["on_tmp_sync_write_us"], 180)
+        self.assertEqual(ctx.metrics["off_tmp_sync_write_us"], 13960)
+        self.assertEqual(ctx.sandboxes, [])
+
+    def test_the_old_value_is_put_back(self):
+        ctx, _, err = self.run_with("follows", old=True)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.puts, [True, False, True])
+
+    def test_an_agent_that_ignores_the_flag_fails(self):
+        ctx, _, err = self.run_with("ignores")
+        self.assertIsInstance(err, s.Fail)
+        self.assertIn("flag is on but /tmp is mounted", str(err))
+        self.assertEqual(ctx.puts[-1], False)
+        self.assertEqual(ctx.sandboxes, [])
+
+    def test_a_tmpfs_tmp_skips(self):
+        ctx, _, err = self.run_with("tmpfs")
+        self.assertIsInstance(err, s.Skip)
+        self.assertEqual(ctx.puts[-1], False)
 
 
 if __name__ == "__main__":
