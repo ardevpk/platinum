@@ -82,11 +82,23 @@ func guestTmpFlushScript() string {
 		return ""
 	}
 	// The last /tmp line is the visible mount; awk prints its loop device's
-	// name and barrier mode. ext4 lists nobarrier and never barrier (the
-	// default), so its absence is barrier.
-	return `pt_tmp=$(awk '$2 == "/tmp" {d = $1; t = $3; o = "," $4 ","} END {if (t == "ext4" && d ~ /^\/dev\/loop[0-9]+$/) print substr(d, 6), (o ~ /,nobarrier,/ ? "nobarrier" : "barrier")}' "$R/proc/mounts" 2>/dev/null)
-if [ "${pt_tmp#* }" = ` + other + ` ] && [ "$(cat "$R/sys/block/${pt_tmp%% *}/loop/backing_file" 2>/dev/null)" = ` + ptTmpImage + ` ]; then
-  ${PT_BASELINE_MOUNT:-mount} -o remount,` + want + ` /tmp && echo "` + line + `"
+	// name, its barrier mode and its per-mount flags. ext4 lists nobarrier and
+	// never barrier (the default), so its absence is barrier. The remount
+	// names the mount's own flags (ro/rw, nosuid, nodev, noexec, the atime
+	// mode) so a mount(8) that does not carry them over from /proc/mounts
+	// cannot clear them.
+	return `pt_tmp=$(awk '$2 == "/tmp" {d = $1; t = $3; o = $4} END {
+  if (t != "ext4" || d !~ /^\/dev\/loop[0-9]+$/) exit
+  n = split(o, a, ","); b = "barrier"; k = ""
+  for (i = 1; i <= n; i++) {
+    if (a[i] == "nobarrier") b = "nobarrier"
+    else if (a[i] ~ /^(ro|rw|nosuid|nodev|noexec|relatime|noatime|nodiratime|strictatime)$/) k = k a[i] ","
+  }
+  print substr(d, 6), b, k
+}' "$R/proc/mounts" 2>/dev/null)
+pt_tmp_dev=${pt_tmp%% *} pt_tmp_rest=${pt_tmp#* }
+if [ -n "$pt_tmp" ] && [ "${pt_tmp_rest%% *}" = ` + other + ` ] && [ "$(cat "$R/sys/block/$pt_tmp_dev/loop/backing_file" 2>/dev/null)" = ` + ptTmpImage + ` ]; then
+  ${PT_BASELINE_MOUNT:-mount} -o "remount,${pt_tmp_rest#* }` + want + `" /tmp && echo "` + line + `"
 fi
 `
 }
