@@ -10,10 +10,12 @@ virtio disk, which Cloud Hypervisor turns into fsyncs on the host's shared disk:
 guest.tmp_no_flush (heavy, serial, the operator key): the flag on (SETTLE_S for the config and the next heartbeat),
 a 1 vCPU / 512 MB sandbox with a disk large enough for the disk-backed /tmp must show /tmp nobarrier within
 BASELINE_WAIT_S, and a synchronous 4 KiB write there must cost at most TMP_MAX_US; then the flag off, the same
-sandbox stopped and started (a resume runs the baseline) must show /tmp without nobarrier. Metrics: the cost of a
-synchronous 4 KiB write on /tmp with the flag on and off, and on the root disk. A guest whose /tmp is not the
+sandbox stopped and started (a resume runs the baseline) must show /tmp without nobarrier; a file left in /tmp
+before the stop must still be there, else the start booted afresh, never exercised the remount back, and the check
+skips. Metrics: the cost of a synchronous 4 KiB write on /tmp with the flag on and off, and on the root disk. A guest whose /tmp is not the
 disk-backed image (a tmpfs: no mkfs.ext4 or loop device in the image, or a disk too small) skips. The flag's old
-value is put back.
+value is put back (true again, else its stored row removed). The flag is global: for the check's ~2 minutes every
+guest that boots, restores or resumes on the target takes the flag's value.
 """
 import os
 import re
@@ -40,6 +42,11 @@ PROBE = (
     f"if dd if=/dev/zero of=$f bs=4k count={WRITES} oflag=dsync 2>/dev/null; then e=$(date +%s%N); "
     f"echo \"us_${{p#/}}=$(( (e - s) / {WRITES} / 1000 ))\"; else echo \"us_${{p#/}}=\"; fi; rm -f $f; done"
 )
+
+
+# A file in /tmp that only a resume from memory keeps (every boot recreates /tmp empty).
+MARK = "echo giga > /tmp/.giga-tmp-flush-mark"
+MARKED = "test -f /tmp/.giga-tmp-flush-mark && echo kept || echo gone"
 
 
 def parse(out):
@@ -89,6 +96,17 @@ def _flag(ctx, key, value):
     return b.get("old")
 
 
+def _put_back(ctx, key, old):
+    """The flag as it was: true again, else back to its code default (off) with no stored row."""
+    if old is True:
+        _flag(ctx, key, True)
+        return
+    code, b, _ = ctx.req("DELETE", f"/internal/admin/config/{FLAG}", None, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code not in (200, 204):
+        raise Fail(f"DELETE /internal/admin/config/{FLAG} -> {code}: {str(b)[:160]}")
+
+
 def _read(ctx, sid, tag, flag_on):
     """PROBE until /tmp's mode follows the flag (the baseline runs in the background) or BASELINE_WAIT_S passes."""
     deadline = time.monotonic() + BASELINE_WAIT_S
@@ -120,8 +138,9 @@ def _admin(ctx):
 @check("guest.tmp_no_flush", "guest", kind="correctness", cost="heavy", serial=True)
 def guest_tmp_no_flush(ctx):
     """flags.guest_tmp_no_flush on: a new sandbox's disk-backed /tmp is remounted nobarrier and a synchronous 4 KiB
-    write there costs at most TMP_MAX_US; off: the same sandbox, stopped and started, has its flushes back. The
-    flag's old value is put back."""
+    write there costs at most TMP_MAX_US; off: the same sandbox, stopped and started from memory (a file left in
+    /tmp is still there), has its flushes back. A start that booted afresh (the file is gone) proves nothing about
+    the remount back and skips. The flag's old value is put back."""
     key = _admin(ctx)
     if not key:
         raise Skip(f"needs the operator key (meta.admin_key_file): {FLAG} is global and off by default")
@@ -133,14 +152,21 @@ def guest_tmp_no_flush(ctx):
         _read(ctx, sid, "on", True)
         _flag(ctx, key, False)
         request_pause(ctx, SETTLE_S)
+        ctx.exec(sid, MARK, timeout_ms=30000)
         g.stop(ctx, sid)
         g.start(ctx, sid)
         _read(ctx, sid, "off", False)
+        out, _, _ = ctx.exec(sid, MARKED, timeout_ms=30000)
+        resumed = out.strip() == "kept"
+        ctx.metric("off_resumed_from_memory", resumed)
+        if not resumed:
+            raise Skip("the start booted afresh (the file left in /tmp is gone): /tmp was recreated with its flushes, "
+                       "so the remount back to barrier was not exercised")
     finally:
         with ctx.cleanup_phase():
             for s in list(ctx.sandboxes):
                 ctx.delete(s)
             try:
-                _flag(ctx, key, old if isinstance(old, bool) else False)
+                _put_back(ctx, key, old)
             except Fail as e:
                 ctx.note(f"{FLAG} was not put back ({e}); set it by hand")
