@@ -45,7 +45,7 @@ PROBE = (
 
 
 # A file in /tmp that only a resume from memory keeps (every boot recreates /tmp empty).
-MARK = "echo giga > /tmp/.giga-tmp-flush-mark"
+MARK = "echo giga > /tmp/.giga-tmp-flush-mark && test -s /tmp/.giga-tmp-flush-mark && echo marked"
 MARKED = "test -f /tmp/.giga-tmp-flush-mark && echo kept || echo gone"
 
 
@@ -152,7 +152,9 @@ def guest_tmp_no_flush(ctx):
         _read(ctx, sid, "on", True)
         _flag(ctx, key, False)
         request_pause(ctx, SETTLE_S)
-        ctx.exec(sid, MARK, timeout_ms=30000)
+        out, _, _ = ctx.exec(sid, MARK, timeout_ms=30000)
+        if out.strip() != "marked":
+            raise Fail(f"could not leave a file in /tmp before the stop: {out.strip()[:120]!r}")
         g.stop(ctx, sid)
         g.start(ctx, sid)
         _read(ctx, sid, "off", False)

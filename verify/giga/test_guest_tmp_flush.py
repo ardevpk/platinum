@@ -117,7 +117,7 @@ class FakeCtx:
         guest = self.guests[sid]
         if cmd == s.MARK:
             guest.mark = True
-            return "", 0, 5.0
+            return "marked\n", 0, 5.0
         if cmd == s.MARKED:
             return ("kept" if guest.mark else "gone") + "\n", 0, 5.0
         assert cmd == s.PROBE

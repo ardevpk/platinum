@@ -86,7 +86,9 @@ func guestTmpFlushScript() string {
 	// never barrier (the default), so its absence is barrier. The remount
 	// names the mount's own flags (ro/rw, nosuid, nodev, noexec, the atime
 	// mode, sync, dirsync, lazytime) so a mount(8) that does not carry them
-	// over from /proc/mounts cannot clear them, and names the device as well
+	// over from /proc/mounts cannot clear them; a /tmp with nosymfollow (which
+	// busybox would hand ext4 as an option it refuses) is left as it is. It
+	// names the device as well
 	// as /tmp so util-linux does not merge in an /etc/fstab line for /tmp
 	// (a CIS-style "nosuid,nodev,noexec" one would add noexec to the live
 	// mount; tmpfs options like size= would make ext4 refuse the remount).
@@ -95,6 +97,7 @@ func guestTmpFlushScript() string {
   n = split(o, a, ","); b = "barrier"; k = ""
   for (i = 1; i <= n; i++) {
     if (a[i] == "nobarrier") b = "nobarrier"
+    else if (a[i] == "nosymfollow") exit
     else if (a[i] ~ /^(ro|rw|nosuid|nodev|noexec|relatime|noatime|nodiratime|strictatime|sync|dirsync|lazytime)$/) k = k a[i] ","
   }
   print substr(d, 6), b, k

@@ -109,6 +109,10 @@ func TestGuestTmpFlushFollowsTheFlag(t *testing.T) {
 		_, calls = run(t, guestTmpFlagOn, rootLine+m, map[string]string{"loop12": ptTmpImage}, false)
 		one(t, calls, "-o remount,rw,sync,dirsync,lazytime,nosuid,nodev,relatime,nobarrier /dev/loop12 /tmp")
 	})
+	t.Run("on: a /tmp with nosymfollow is left as it is", func(t *testing.T) {
+		out, calls := run(t, guestTmpFlagOn, rootLine+"/dev/loop0 /tmp ext4 rw,nosuid,nodev,nosymfollow,relatime 0 0\n", loops, false)
+		none(t, out, calls)
+	})
 	t.Run("on: a tmpfs /tmp is never touched", func(t *testing.T) {
 		out, calls := run(t, guestTmpFlagOn, rootLine+"tmpfs /tmp tmpfs rw,nosuid,nodev,size=492756k 0 0\n", loops, false)
 		none(t, out, calls)
