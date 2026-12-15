@@ -85,20 +85,23 @@ func guestTmpFlushScript() string {
 	// name, its barrier mode and its per-mount flags. ext4 lists nobarrier and
 	// never barrier (the default), so its absence is barrier. The remount
 	// names the mount's own flags (ro/rw, nosuid, nodev, noexec, the atime
-	// mode) so a mount(8) that does not carry them over from /proc/mounts
-	// cannot clear them.
+	// mode, sync, dirsync, lazytime) so a mount(8) that does not carry them
+	// over from /proc/mounts cannot clear them, and names the device as well
+	// as /tmp so util-linux does not merge in an /etc/fstab line for /tmp
+	// (a CIS-style "nosuid,nodev,noexec" one would add noexec to the live
+	// mount; tmpfs options like size= would make ext4 refuse the remount).
 	return `pt_tmp=$(awk '$2 == "/tmp" {d = $1; t = $3; o = $4} END {
   if (t != "ext4" || d !~ /^\/dev\/loop[0-9]+$/) exit
   n = split(o, a, ","); b = "barrier"; k = ""
   for (i = 1; i <= n; i++) {
     if (a[i] == "nobarrier") b = "nobarrier"
-    else if (a[i] ~ /^(ro|rw|nosuid|nodev|noexec|relatime|noatime|nodiratime|strictatime)$/) k = k a[i] ","
+    else if (a[i] ~ /^(ro|rw|nosuid|nodev|noexec|relatime|noatime|nodiratime|strictatime|sync|dirsync|lazytime)$/) k = k a[i] ","
   }
   print substr(d, 6), b, k
 }' "$R/proc/mounts" 2>/dev/null)
 pt_tmp_dev=${pt_tmp%% *} pt_tmp_rest=${pt_tmp#* }
 if [ -n "$pt_tmp" ] && [ "${pt_tmp_rest%% *}" = ` + other + ` ] && [ "$(cat "$R/sys/block/$pt_tmp_dev/loop/backing_file" 2>/dev/null)" = ` + ptTmpImage + ` ]; then
-  ${PT_BASELINE_MOUNT:-mount} -o "remount,${pt_tmp_rest#* }` + want + `" /tmp && echo "` + line + `"
+  ${PT_BASELINE_MOUNT:-mount} -o "remount,${pt_tmp_rest#* }` + want + `" "/dev/$pt_tmp_dev" /tmp && echo "` + line + `"
 fi
 `
 }

@@ -84,7 +84,7 @@ func TestGuestTmpFlushFollowsTheFlag(t *testing.T) {
 
 	t.Run("on: the pt-tmp /tmp is remounted nobarrier", func(t *testing.T) {
 		out, calls := run(t, guestTmpFlagOn, rootLine+ptTmp, loops, false)
-		one(t, calls, "-o remount,rw,nosuid,nodev,relatime,nobarrier /tmp")
+		one(t, calls, "-o remount,rw,nosuid,nodev,relatime,nobarrier /dev/loop0 /tmp")
 		if !strings.Contains(out, "tmp flush off") {
 			t.Fatalf("no change line:\n%s", out)
 		}
@@ -99,12 +99,15 @@ func TestGuestTmpFlushFollowsTheFlag(t *testing.T) {
 	})
 	t.Run("on: a pt-tmp mount over an older tmpfs is", func(t *testing.T) {
 		_, calls := run(t, guestTmpFlagOn, rootLine+"tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n"+ptTmp, loops, false)
-		one(t, calls, "-o remount,rw,nosuid,nodev,relatime,nobarrier /tmp")
+		one(t, calls, "-o remount,rw,nosuid,nodev,relatime,nobarrier /dev/loop0 /tmp")
 	})
 	t.Run("on: the remount names the mount's own flags and no filesystem options", func(t *testing.T) {
 		m := "/dev/loop0 /tmp ext4 ro,noexec,noatime,errors=remount-ro,data=ordered 0 0\n"
 		_, calls := run(t, guestTmpFlagOn, rootLine+m, loops, false)
-		one(t, calls, "-o remount,ro,noexec,noatime,nobarrier /tmp")
+		one(t, calls, "-o remount,ro,noexec,noatime,nobarrier /dev/loop0 /tmp")
+		m = "/dev/loop12 /tmp ext4 rw,sync,dirsync,lazytime,nosuid,nodev,relatime 0 0\n"
+		_, calls = run(t, guestTmpFlagOn, rootLine+m, map[string]string{"loop12": ptTmpImage}, false)
+		one(t, calls, "-o remount,rw,sync,dirsync,lazytime,nosuid,nodev,relatime,nobarrier /dev/loop12 /tmp")
 	})
 	t.Run("on: a tmpfs /tmp is never touched", func(t *testing.T) {
 		out, calls := run(t, guestTmpFlagOn, rootLine+"tmpfs /tmp tmpfs rw,nosuid,nodev,size=492756k 0 0\n", loops, false)
@@ -126,14 +129,14 @@ func TestGuestTmpFlushFollowsTheFlag(t *testing.T) {
 	})
 	t.Run("on: a failed remount reports nothing and the baseline still exits 0", func(t *testing.T) {
 		out, calls := run(t, guestTmpFlagOn, rootLine+ptTmp, loops, true)
-		one(t, calls, "-o remount,rw,nosuid,nodev,relatime,nobarrier /tmp")
+		one(t, calls, "-o remount,rw,nosuid,nodev,relatime,nobarrier /dev/loop0 /tmp")
 		if strings.Contains(out, "tmp flush") {
 			t.Fatalf("reported a change that failed:\n%s", out)
 		}
 	})
 	t.Run("off: a pt-tmp /tmp without flushes gets them back", func(t *testing.T) {
 		out, calls := run(t, guestTmpFlagOff, rootLine+ptTmpNoBar, loops, false)
-		one(t, calls, "-o remount,rw,nosuid,nodev,relatime,barrier /tmp")
+		one(t, calls, "-o remount,rw,nosuid,nodev,relatime,barrier /dev/loop0 /tmp")
 		if !strings.Contains(out, "tmp flush on") {
 			t.Fatalf("no change line:\n%s", out)
 		}
@@ -161,7 +164,7 @@ func TestGuestTmpNoFlushHeartbeatField(t *testing.T) {
 		t.Fatal("a beat without the field decided the mode")
 	}
 	noteGuestTmpNoFlush(&on)
-	if guestTmpNoFlush.Load() != guestTmpFlagOn || !strings.Contains(guestTmpFlushScript(), `}nobarrier" /tmp`) {
+	if guestTmpNoFlush.Load() != guestTmpFlagOn || !strings.Contains(guestTmpFlushScript(), `}nobarrier" "/dev/$pt_tmp_dev" /tmp`) {
 		t.Fatal("guestTmpNoFlush=true did not switch /tmp's flushes off")
 	}
 	noteGuestTmpNoFlush(nil)
@@ -169,7 +172,7 @@ func TestGuestTmpNoFlushHeartbeatField(t *testing.T) {
 		t.Fatal("a beat without the field switched the mode")
 	}
 	noteGuestTmpNoFlush(&off)
-	if guestTmpNoFlush.Load() != guestTmpFlagOff || !strings.Contains(guestTmpFlushScript(), `}barrier" /tmp`) {
+	if guestTmpNoFlush.Load() != guestTmpFlagOff || !strings.Contains(guestTmpFlushScript(), `}barrier" "/dev/$pt_tmp_dev" /tmp`) {
 		t.Fatal("guestTmpNoFlush=false did not switch /tmp's flushes back on")
 	}
 	// The heartbeat decodes the field and applies it.
