@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   __setConfigValueForTest, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY,
-  SANDBOX_BURST_VCPUS_MAX, SANDBOX_BURST_VCPUS_MIN, sandboxBurstOrgs, sandboxBurstVcpusFor,
+  SANDBOX_BURST_VCPUS_MAX, SANDBOX_BURST_VCPUS_MIN, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstVcpusFor,
 } from './config';
 import { burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, hostCanBurst, staleBurstNames, statefulCfgFor } from './seedBaker';
 
@@ -111,7 +111,7 @@ test('the keep-list and the bake loop carry the burst captures; the builder boot
   expect(build.slice(0, 9000)).not.toMatch(/\bcpu: cfg\.cpu\b/);
 });
 
-test('the create sends the burst capture and its vCPUs on the restore_clone payload, never on a cold boot', () => {
+test('the create sends the burst capture and its vCPUs on the restore_clone payload, and the grant on a cold boot', () => {
   const src = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
   const at = src.indexOf("op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create'");
   expect(at).toBeGreaterThan(0);
@@ -120,8 +120,17 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   expect(restorePayload).toContain('...(burst ? { cpuMax: burst.vcpus } : {}),');
   // The row and the restore keep the asked cpu: billing and placement are untouched.
   expect(restorePayload).toContain('cpu: body.cpu, ramMb: body.ram_mb');
+  // A cold boot (the create's own, and a restore's cold fallback) asks for the grant's vCPUs.
   const cold = src.slice(src.indexOf('[COLD_FALLBACK_KEY]', at), src.indexOf('[COLD_FALLBACK_KEY]', at) + 4000);
-  expect(cold).not.toContain('cpuMax');
+  expect(cold).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
+  const createPayload = src.slice(src.indexOf(': { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,', at));
+  expect(createPayload.slice(0, 300)).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
+  expect(src).toContain("coldBurstN = sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;");
+  // A resize's restart and a failed cold boot's retry boot the grant too.
+  const rb = src.slice(src.indexOf("op: 'sandbox.resize_boot'"));
+  expect(rb.slice(0, 600)).toContain('...sandboxBurstColdPayload(sbx.orgId, newCpu, sbx.gpus, (sbx as any).runtime),');
+  const rec = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  expect(rec).toContain('...sandboxBurstColdPayload(row.org_id, row.cpu, row.gpus, row.runtime),');
   // Only a restore the host has the burst capture for, decided after useRestore.
   const gate = src.slice(src.indexOf('useRestore = restoreFlag && !!cfg && hostHasSnapshot'));
   expect(gate.slice(0, 400)).toContain('if (useRestore && burstWant && hostHasBurst) {');
@@ -150,4 +159,17 @@ test('both reads of the placed host carry the same metadata keys, cpuBurstV incl
   const create = keys(readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8'), 'const placedReads = async');
   expect(sched).toEqual(['cpuBurstV', 'netPolicyV', 'snapshotTemplates']);
   expect(create).toEqual(sched);
+});
+
+test('a cold boot asks for the grant only below it, for a microVM without GPUs', () => {
+  expect(sandboxBurstColdPayload('org_on', 1, 0)).toEqual({});
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_on: { sandboxBurstVcpus: 4 } });
+  expect(sandboxBurstColdPayload('org_on', 1, 0)).toEqual({ cpuMax: 4 });
+  expect(sandboxBurstColdPayload('org_on', 3, null, 'microvm')).toEqual({ cpuMax: 4 });
+  expect(sandboxBurstColdPayload('org_on', 4, 0)).toEqual({});
+  expect(sandboxBurstColdPayload('org_on', 8, 0)).toEqual({});
+  expect(sandboxBurstColdPayload('org_on', 1, 1)).toEqual({});
+  expect(sandboxBurstColdPayload('org_on', 1, 0, 'cell')).toEqual({});
+  expect(sandboxBurstColdPayload('org_off', 1, 0)).toEqual({});
+  expect(sandboxBurstColdPayload(null, 1, 0)).toEqual({});
 });
