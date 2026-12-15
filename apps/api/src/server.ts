@@ -2838,6 +2838,10 @@ app.get('/metrics', async (c) => {
     loadLines.push(`aec_host_load1${lbl} ${r.load1}`);
     hbLines.push(`aec_host_heartbeat_age_s${lbl} ${r.hb_age_s ?? -1}`);
   }
+  const gateBatches = {
+    admit: (await import('./spawnInflightGate')).admitBatchCounters(),
+    reserve: (await import('./scheduler')).reservationBatchCounters(),
+  };
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
     `# TYPE aec_hosts_healthy gauge`,
@@ -3187,6 +3191,24 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_spawn_tx_waiting Spawn requests waiting for an admission slot.`,
     `# TYPE platinum_spawn_tx_waiting gauge`,
     `platinum_spawn_tx_waiting ${spawnAdmissionCounters().waiting}`,
+    // flags.create_gate_batch (gateBatch.ts): items/batches is how many creates one
+    // round trip carried; 1 = nothing batched (each create alone, as with it off).
+    `# HELP platinum_create_gate_batches_total Batches the create gates sent (flags.create_gate_batch), by gate.`,
+    `# TYPE platinum_create_gate_batches_total counter`,
+    `platinum_create_gate_batches_total{gate="admit"} ${gateBatches.admit.batches}`,
+    `platinum_create_gate_batches_total{gate="reserve"} ${gateBatches.reserve.batches}`,
+    `# HELP platinum_create_gate_batched_total Gates those batches carried, one per create, by gate.`,
+    `# TYPE platinum_create_gate_batched_total counter`,
+    `platinum_create_gate_batched_total{gate="admit"} ${gateBatches.admit.items}`,
+    `platinum_create_gate_batched_total{gate="reserve"} ${gateBatches.reserve.items}`,
+    `# HELP platinum_create_gate_batch_failures_total Batch transactions that failed (each gate then ran alone, or answered as a lost one), by gate.`,
+    `# TYPE platinum_create_gate_batch_failures_total counter`,
+    `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,
+    `platinum_create_gate_batch_failures_total{gate="reserve"} ${gateBatches.reserve.failures}`,
+    `# HELP platinum_create_gate_batch_stalls_total Batches still unanswered after 3 s, which then stopped holding their org's or host's in-flight slot, by gate.`,
+    `# TYPE platinum_create_gate_batch_stalls_total counter`,
+    `platinum_create_gate_batch_stalls_total{gate="admit"} ${gateBatches.admit.stalls}`,
+    `platinum_create_gate_batch_stalls_total{gate="reserve"} ${gateBatches.reserve.stalls}`,
     // The refusal brake. `unbraked` climbing means the delayed set hit its bound
     // and refusals are being answered at full speed again — the condition under
     // which the shed was measured to amplify into an OOM.
