@@ -1700,6 +1700,11 @@ func register() (string, error) {
 			// growRootDisk). Without it the control plane does not ask: an
 			// older agent refuses the op for a root disk outright.
 			"rootDiskGrowV": rootDiskGrowWireVersion,
+			// Burst VMs (cpu_burst.go): the control plane bakes a burst capture
+			// on, and restores one with cpuMax to, only a host that says so. The
+			// control plane drops the key at every register, so an agent rolled
+			// back below it stops being sent burst captures.
+			"cpuBurstV": cpuBurstWireVersion,
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -3351,6 +3356,7 @@ func handle(ctx context.Context, c hostCommand) {
 		volFinalCommit(p.SandboxID, volGuestAlive)
 		volHoldForTeardown(p.SandboxID)
 		stopVM(p.SandboxID)
+		clearVMCPUMax(p.SandboxID) // its burst record (cpu_burst.go) goes with it
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}
 		}
@@ -5452,6 +5458,15 @@ func handle(ctx context.Context, c hostCommand) {
 			} else {
 				log.Printf("[host-agent] dropped snapshot-template %s (stale after rebuild)", p.Name)
 				result = map[string]any{"dropped": p.Name}
+				// Its burst captures (cpu_burst.go) hold the same image: a rebuild,
+				// a template delete, a purge or an org erasure drops them with it.
+				for _, b := range burstCaptureNames(filepath.Join(dataRoot, "snapshot-templates"), p.Name) {
+					if err := os.RemoveAll(filepath.Join(dataRoot, "snapshot-templates", b)); err != nil {
+						errMsg = err.Error()
+					} else {
+						log.Printf("[host-agent] dropped snapshot-template %s with %s", b, p.Name)
+					}
+				}
 			}
 		}
 
@@ -5652,9 +5667,14 @@ func handle(ctx context.Context, c hostCommand) {
 			// while they run, for its first seconds (exec_priority.go). Absent =
 			// false = the weight as launched.
 			ExecPriority bool `json:"execPriority,omitempty"`
+			// A burst VM (CP sandboxBurstVcpus, cpu_burst.go): the vCPU threads
+			// the capture named by templateName has, above its charge (cpu). Its
+			// scope is weighted as cpu and capped at these. Absent = 0 = a VM of
+			// its charge, as before.
+			CpuMax int `json:"cpuMax,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -5874,6 +5894,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		}
 	}
 	vmsMu.Unlock()
+	// A cold boot has exactly cpu vCPUs: no burst (cpu_burst.go), whatever an
+	// earlier restore of this sandbox had.
+	clearVMCPUMax(sandboxID)
 
 	// Pre-flight: kernel + rootfs must exist on THIS host. Templates are
 	// host-local in v1; the scheduler doesn't know which hosts have which
@@ -6896,8 +6919,10 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
 		chState:         info.State,
-		cpu:             info.Config.Cpus.BootVcpus,
-		ramMb:           int(ramBytes / (1024 * 1024)),
+		// A burst VM (cpu_burst.go) is recorded at its charge, from its record,
+		// not at its vCPUs: its next stop and resume are weighted by it.
+		cpu:   adoptedCPU(sandboxID, info.Config.Cpus.BootVcpus),
+		ramMb: int(ramBytes / (1024 * 1024)),
 	}, nil
 }
 
