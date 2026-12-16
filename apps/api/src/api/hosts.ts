@@ -74,6 +74,7 @@ import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
 import { takeBootHint } from '../bootOrgHint';
 import type { ExecRoutePrime } from './sandboxes';
+import { importOnce } from '../importOnce';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
@@ -121,6 +122,11 @@ function noteLateClaim(hostId: string): void {
 // command-completion path locks and reads one sandbox row per lifecycle
 // completion across the fleet and never uses the environment.
 const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
+// ./sandboxes, imported on first use (it imports this file) and once: every running report arms an exec route
+// prime from it (flags.exec_route_prime, on in Prod), and an import() per report cost CPU (importOnce.ts).
+const sandboxesModule = importOnce(() => import('./sandboxes'));
+// The webhook emitter, imported once: every running report fires sandbox.state_updated from it.
+const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));
 // flags.exec_route_prime: the running row's host address and region, for the
 // transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
 // columns vsockProxyURLFor and readHostRegion read, at the same commit.
@@ -1053,7 +1059,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
   const finalized = crypto.randomUUID();
   const marker = crypto.randomUUID();
   // flags.exec_route_prime: armed before the batch, settled with what it committed (as the ordinary path).
-  const settlePrime = execRoutePrimeAnyOrg() ? (await import('./sandboxes')).armExecRoutePrime(sbxId) : null;
+  const settlePrime = execRoutePrimeAnyOrg() ? (await sandboxesModule()).armExecRoutePrime(sbxId) : null;
   // What a start restored: written into the same UPDATE only when the command turns out to be a start.
   const startInfo = startRestoreFromResult(body.result);
   const startRec = startInfo ? lastStartRecord(startInfo, body.commandId) : null;
@@ -1234,7 +1240,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
   }
   if (webhookSbxRow && webhookSbxRow.orgId !== 'org_pool_warm_internal') {
     try {
-      const { fireWebhook } = await import('../webhookEmitter');
+      const { fireWebhook } = await webhookEmitterModule();
       fireWebhook(webhookSbxRow.orgId, 'sandbox.state_updated', {
         sandbox_id: sbxId, state: u.state, internal_ip: u.internalIp,
       });
@@ -4396,7 +4402,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // between wins. Not armed at all while no org has the setting.
     const primeId = !finalizeOnly && body.sandboxStateUpdate?.state === 'running' && execRoutePrimeAnyOrg()
       ? body.sandboxStateUpdate.sandboxId : null;
-    const settlePrime = primeId ? (await import('./sandboxes')).armExecRoutePrime(primeId) : null;
+    const settlePrime = primeId ? (await sandboxesModule()).armExecRoutePrime(primeId) : null;
     let primed: ExecRoutePrime | undefined;
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
@@ -5069,7 +5075,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // what an earlier prime stored for it (its row, its host address).
     if (changedSandboxId && appliedStateRow && appliedStateRow.state !== 'running'
       && execRoutePrimeEnabled(lockedSandboxRow?.orgId)) {
-      (await import('./sandboxes')).dropExecRoute(changedSandboxId);
+      (await sandboxesModule()).dropExecRoute(changedSandboxId);
     }
     if (changedSandboxId) {
       notifySandbox(changedSandboxId, appliedStateRow && {
@@ -5262,8 +5268,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await db.update(sandboxes)
           .set({ state: 'stopped' })
           .where(and(eq(sandboxes.id, origCmd.sandboxId), eq(sandboxes.state, 'failed-start')));
-        const { invalidateSbx } = await import('./sandboxes');
-        invalidateSbx(origCmd.sandboxId);
+        (await sandboxesModule()).invalidateSbx(origCmd.sandboxId);
       }
       recordHostEvent({
         hostId,
@@ -5316,7 +5321,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     if (body.sandboxStateUpdate && webhookSbxRow && webhookSbxRow.orgId !== 'org_pool_warm_internal') {
       try {
-        const { fireWebhook } = await import('../webhookEmitter');
+        const { fireWebhook } = await webhookEmitterModule();
         fireWebhook(webhookSbxRow.orgId, 'sandbox.state_updated', {
           sandbox_id: body.sandboxStateUpdate.sandboxId,
           state: body.sandboxStateUpdate.state,
@@ -5560,7 +5565,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         console.warn(`[hosts] template ${r.templateId} build completed but the row is deprecated or purged (deleted mid-build) — not ratifying`);
       } else {
         try {
-          const { fireWebhook } = await import('../webhookEmitter');
+          const { fireWebhook } = await webhookEmitterModule();
           const [t] = await db.select().from(templates).where(eq(templates.id, boundTemplateId!)).limit(1);
           if (t?.orgId) fireWebhook(t.orgId, 'template.state_updated', {
             template_id: boundTemplateId, state: isDone ? 'ready' : 'failed', image: t.image,
