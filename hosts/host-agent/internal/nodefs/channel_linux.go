@@ -243,7 +243,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 	c.trim(relayRecv)
 	c.wmu.Lock()
 	recv := c.recvSeqA.Load()
-	w := nodefswire.WelcomeMsg{Session: s.id, Token: s.token, Epoch: gen, Resumed: resumed, FlushBehind: true}
+	w := nodefswire.WelcomeMsg{Session: s.id, Token: s.token, Epoch: gen, Resumed: resumed, FlushBehind: true, WriteBehind: !testNoWriteBehind.Load()}
 	err := writeFrame(conn, nodefswire.Welcome, 0, recv, w.Encode())
 	if err == nil {
 		c.rmu.Lock()
@@ -620,6 +620,10 @@ func (c *channel) removeQueued(unique uint64) {
 	delete(c.queued, unique)
 	c.qcond.Broadcast()
 }
+
+// testNoWriteBehind, if set, makes the server one from before
+// nodefswire.FeatureWriteBehind.
+var testNoWriteBehind atomic.Bool
 
 func errReply(unique uint64, errno syscall.Errno) []byte {
 	b := getBuf(nodefswire.FuseOutHeaderLen)[:nodefswire.FuseOutHeaderLen]
