@@ -1062,16 +1062,14 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, refuseIP6 bool, deadline t
 		// newMac false-negatives EVERY clone. allocIP reuses addresses round-robin
 		// and nothing deletes a bridge neighbour entry, so a prior tenant's stale
 		// entry can also pass here; an answered dial above is the stronger proof.
-		if strings.Contains(last, "lladdr ") && !strings.Contains(last, "failed") && !strings.Contains(last, "incomplete") {
+		if neighResolved(last) {
 			return nil
 		}
 		// Guest hasn't landed newIP — re-issue reconfigure_net (skip round 0:
 		// the caller sent it <100ms ago; a duplicate just wastes a vsock RTT)
 		// and re-probe.
 		if round > 0 {
-			_ = guestSendRaw(sandboxID, withGuestIP6(map[string]any{
-				"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac,
-			}, newIP, refuseIP6), 1*time.Second)
+			verifyResend(sandboxID, newIP, newMac, refuseIP6)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -1090,6 +1088,14 @@ var (
 		return string(out)
 	}
 )
+
+// verifyResend re-issues reconfigure_net from a verify round (verifyGuestOnIP and
+// verifyGuestOnIPFast). A var for tests.
+var verifyResend = func(sandboxID, newIP, newMac string, refuseIP6 bool) {
+	_ = guestSendRaw(sandboxID, withGuestIP6(map[string]any{
+		"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac,
+	}, newIP, refuseIP6), 1*time.Second)
+}
 
 // verifyDialReachedGuest reports whether the dial's outcome came from the
 // guest at the dialled address: it accepted, or it answered with a reset
@@ -1659,11 +1665,19 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
 	cfg := withGuestIP6(map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac}, newIP, egressRefusesIP6(egress))
-	if err := guestSendRetry(sandboxID, cfg, reconfigureNetBudget); err != nil {
+	reconfSends, err := guestSendRetryN(sandboxID, cfg, reconfigureNetBudget)
+	if err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
 	tReconf := time.Now()
+	// flags.restore_net_fast_verify (restore_net_fast.go): the settle starts now,
+	// in the guest, and waits there for newIP itself.
+	fastNetMove := restoreNetFastVerify.Load()
+	var earlySettle *earlyNetSettle
+	if fastNetMove {
+		earlySettle = startGuestNetSettleEarly(sandboxID, newIP, reconfSends)
+	}
 
 	// Guest is now (asynchronously) flushing the baked IP and adding newIP. Join
 	// the TAP to the bridge so the guest reaches the L2 network already at its
@@ -1709,11 +1723,22 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// reconfigure leaves the guest on its snapshot-baked IP while the row/edge
 	// use newIP → every ingress request 502s. Fail the clone so the pool reaps +
 	// rebuilds rather than serving an unreachable spare.
-	if err := verifyGuestOnIP(sandboxID, newIP, newMac, egressRefusesIP6(egress), 8*time.Second); err != nil {
-		stopVM(sandboxID)
-		return "", fmt.Errorf("restoreClone IP verify: %w", err)
+	if fastNetMove {
+		// The same gate, with the guest asked for newIP every few ms, and the
+		// settle that started at the reconfigure joined here.
+		vr, err := verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac, egressRefusesIP6(egress), 8*time.Second)
+		if err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("restoreClone IP verify: %w", err)
+		}
+		logRestoreNetFast(sandboxID, vr, finishGuestNetSettle(sandboxID, earlySettle, vr))
+	} else {
+		if err := verifyGuestOnIP(sandboxID, newIP, newMac, egressRefusesIP6(egress), 8*time.Second); err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("restoreClone IP verify: %w", err)
+		}
+		waitGuestNetSettled(sandboxID)
 	}
-	waitGuestNetSettled(sandboxID)
 	tSettled := time.Now()
 
 	// Land the sandbox's env in the GUEST's /etc/pt-env before this clone is
@@ -1794,7 +1819,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		// and up to ~1 s under a c100 burst: the TAP's policy and bridge join, then
 		// net = the IP verify (ARP) and the link settle together (the settle must
 		// follow the verify directly, TestEveryRestoreVerifyIsFollowedByTheSettleWait;
-		// it logs its own wait), the env write and the egress CA.
+		// it logs its own wait; with flags.restore_net_fast_verify it starts at the
+		// reconfigure and is joined after the verify, and the net-fast line above
+		// splits the two), the env write and the egress CA.
 		tAttached.Sub(tReconf).Milliseconds(),
 		tSettled.Sub(tAttached).Milliseconds(),
 		tEnv.Sub(tSettled).Milliseconds(),
@@ -2707,15 +2734,17 @@ var reconfigureNetBudget = 30 * time.Second
 // guestSendRawFn is guestSendRaw; tests replace it.
 var guestSendRawFn = guestSendRaw
 
-// guestSendRetry sends an idempotent guest request until one attempt answers
-// or the budget is spent; each attempt's timeout doubles from 2 s.
-func guestSendRetry(sandboxID string, payload map[string]any, budget time.Duration) error {
+// guestSendRetryN sends an idempotent guest request until one attempt answers
+// or the budget is spent; each attempt's timeout doubles from 2 s. It answers
+// how many sends it made: copies before the one that answered may still be
+// applied after it (restoreCloneFrom's early net settle falls back on them).
+func guestSendRetryN(sandboxID string, payload map[string]any, budget time.Duration) (int, error) {
 	deadline := time.Now().Add(budget)
 	timeout := 2 * time.Second
 	for attempt := 1; ; attempt++ {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return fmt.Errorf("no answer within %s", budget)
+			return attempt - 1, fmt.Errorf("no answer within %s", budget)
 		}
 		if timeout > left {
 			timeout = left
@@ -2725,10 +2754,10 @@ func guestSendRetry(sandboxID string, payload map[string]any, budget time.Durati
 			if attempt > 1 {
 				log.Printf("[host-agent] %s %v answered on attempt %d", sandboxID, payload["op"], attempt)
 			}
-			return nil
+			return attempt, nil
 		}
 		if time.Until(deadline) <= 0 {
-			return err
+			return attempt, err
 		}
 		log.Printf("[host-agent] %s %v attempt %d: %v (retrying)", sandboxID, payload["op"], attempt, err)
 		if timeout < 8*time.Second {
