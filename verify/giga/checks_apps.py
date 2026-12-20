@@ -113,3 +113,29 @@ def deploys(ctx):
         first = _until("the first deployment", lambda: apps.call("GET", f"/{a['id']}/deployments"), 30)[-1]
         apps.live(a["id"], first["id"])
         _until("the live app to answer", lambda: apps.visit(a)[0] == 200, 30)
+
+
+@check("apps.newest_deploy_wins", "lifecycle", kind="correctness", cost="light", serial=True)
+def newest_deploy_wins(ctx):
+    """Three deploys asked for at once: the newest goes live, the ones it overtook say so, and the URL never stops."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        if apps.visit(a)[0] != 200:
+            raise Fail(f"the app is live and its URL answers {apps.visit(a)}")
+        ids = [apps.call("POST", f"/{a['id']}/deploy", {})["deployment"]["id"] for _ in range(3)]
+        lost = asked = 0
+        while not any(d["id"] == ids[-1] and d["status"] in OVER for d in apps.call("GET", f"/{a['id']}/deployments")):
+            asked += 1
+            lost += apps.visit(a)[0] != 200
+            if asked > DEPLOY_S:
+                raise Fail("the newest deploy did not end")
+            time.sleep(0.5)
+        last = apps.live(a["id"], ids[-1])
+        ends = {d["id"]: d["status"] for d in apps.call("GET", f"/{a['id']}/deployments")}
+        if [s for s in ends.values()].count("live") != 1 or any(ends[i] not in OVER for i in ids):
+            raise Fail(f"after three deploys at once: {ends}, live should be #{last['seq']} alone")
+        ctx.metric("apps_redeploy_requests", asked)
+        ctx.metric("apps_redeploy_lost", lost)
+        if lost:
+            raise Fail(f"{lost} of {asked} requests failed while the app was deployed again")
