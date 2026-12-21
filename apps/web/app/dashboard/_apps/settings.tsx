@@ -184,7 +184,7 @@ export function BuildFields({ form, onChange }: { form: SourceForm; onChange: (p
   );
 }
 
-const CPUS = [1, 2, 4, 8, 16], RAMS = [512, 1024, 2048, 4096, 8192, 16384, 32768];
+const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
 export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void }) {
@@ -205,7 +205,7 @@ export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange:
   );
 }
 const DiskField = ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
-  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={1} max={100} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
+  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
 );
 
 export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onChange: (k: SourceForm['kind']) => void }) {
