@@ -576,6 +576,22 @@ def cli_deploys(ctx):
             raise Fail(f"pt app env --set MODE=b exited {code} and left {env}: {said[-300:]}")
 
 
+@check("apps.cli_exec", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_exec(ctx):
+    """pt app exec runs a command in the live app, prints what it printed and exits with its status; at the deadline with 124."""
+    with _cli() as cli, apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        for args, want, says in (
+            (["--cwd", "/tmp", "--env", "V=two words", "--", "sh", "-c", 'echo "$(pwd) $V $0"; echo giga-err >&2; exit 7', "$(id)"], 7, ["/tmp two words $(id)", "giga-err"]),
+            (["ls /usr/share/nginx/html | grep -c index"], 0, ["1"]),
+            (["--timeout", "2", "--", "sleep", "30"], 124, ["timed out after 2s"]),
+        ):
+            code, said = _pt(ctx, cli, "exec", a["id"], *args)
+            if code != want or any(w not in said for w in says):
+                raise Fail(f"pt app exec {args} exited {code}, wanted {want}, and said {said[-300:]!r}")
+
+
 @check("apps.cli_folder", "lifecycle", kind="correctness", cost="light", serial=True)
 def cli_folder(ctx):
     """pt app deploy <folder> makes an app of it, deploys it again to the same URL, and never sends its .env."""
