@@ -32,7 +32,7 @@
 // (apps/siteUpload.ts), unless the app has one from that upload, and switches.
 // It gives the site back as another gives back its template: when no release
 // that can still be rolled back to needs it.
-import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
@@ -271,16 +271,17 @@ function claimSite(): Promise<Claim | null> {
 async function claim(lane: Lane): Promise<Claim | null> {
   if (!cfgBool(K.APPS_ENABLED)) return null;
   const token = `${process.pid}-${ulid()}`;
-  const rows = await db.execute(sql`
-    UPDATE app_deployments SET lease_owner = ${token}, lease_expires_at = ${later(TUNING.leaseMs)}, attempts = attempts + 1
-     WHERE id = (
+  // The row as this wrote it. Read again after, it could be another worker's by then, and pass for this one's.
+  const [row] = await db.update(appDeployments)
+    .set({ leaseOwner: token, leaseExpiresAt: later(TUNING.leaseMs), attempts: sql`${appDeployments.attempts} + 1` })
+    .where(sql`${appDeployments.id} = (
        SELECT d.id FROM app_deployments d
         WHERE ${inLane(lane)} AND d.run_at <= now() AND (d.lease_expires_at IS NULL OR d.lease_expires_at < now())
-        ORDER BY ${lane === 'sites' ? sql`(d.status = 'building' OR d.run_at < ${later(-TUNING.overdueMs)}) DESC,` : sql``} d.run_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-    RETURNING id, now()::text AS at`) as any[];
-  if (!rows.length) return null;
-  const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, rows[0].id)).limit(1);
-  return d ? new Claim(token, d, rows[0].at) : null;
+        ORDER BY ${lane === 'sites' ? sql`(d.status = 'building' OR d.run_at < ${later(-TUNING.overdueMs)}) DESC,` : sql``} d.run_at LIMIT 1 FOR UPDATE SKIP LOCKED)`)
+    .returning({ ...getTableColumns(appDeployments), at: sql<string>`now()::text` });
+  if (!row) return null;
+  const { at, ...d } = row;
+  return new Claim(token, d, at);
 }
 
 async function appOf(d: DeploymentRow, ex: Pick<typeof db, 'select'> = dbGlobal): Promise<AppRow | null> {
