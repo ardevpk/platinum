@@ -171,6 +171,15 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
   a cached rootfs after the freshness HEAD (inode, size, mtime, ETag) is always
   on. Tests: internal/cas `TestEvictDirDefersDuringMaterializePublication`,
   `TestEvictDuringFreshnessHEAD`; giga `template.delete_during_materialize`.
+
+### 2026-12-08 — stateful warm refresh must project only its config (KRTX-5534)
+The Dev egress alert attributed 98.4% (2.532 MB/s) to the baker's full-template
+refresh. Template build specifications are not warm configs: a synthetic 1 MB
+build_spec made one refresh receive 1,002,516 bytes. Select only the eight
+statefulCfgFor input columns. seedBaker.retention.int.test.ts checks measured
+driver bytes and preserved capture settings; dbEgress.guard.test.ts freezes the
+remaining full-template reads at three. Deployed 24-hour quietness is unverified.
+
 - **A Git clone's exit 128 is not a diagnosis** (KRTX-3840, 2026-12-14): two Dev
   events had no breadcrumbs/extra/build output. Do not suppress that wrapper.
   `flags.git_clone_failure_reason` (default off) adds only a fixed reason tag to
