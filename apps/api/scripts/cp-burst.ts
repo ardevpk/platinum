@@ -19,8 +19,9 @@
 // enough for the pool's idle connections to close as on a quiet control plane,
 // CPB_APP_CONFIG ('{"k":v}'): more app_config, CPB_LINES (path): every
 // [create-timing] line, per arm, CPB_PRESENCE (0): template presence entries
-// in each host's metadata (a prod general host has ~1,300: ~150 KB raw, stored
-// compressed out of line, which every reservation unpacks). stdout is the
+// on each host (a prod general host has ~1,300: ~150 KB raw, stored compressed
+// out of line), in metadata, or in hosts.template_presence for an arm that turns
+// flags.host_template_presence_column on, as its heartbeats would. stdout is the
 // summary only.
 
 import { join } from 'node:path';
@@ -139,16 +140,27 @@ for (const [i, h] of HOSTS.entries()) {
            VALUES (${h}, ${HOST_DC}, 'tz', ${`198.51.100.${41 + i}`}, 'ready', 0, 0, 0, now(), now(), 0)`;
 }
 const PRESENCE = Math.max(0, Number(process.env.CPB_PRESENCE ?? 0));
-const resetHosts = () => pg`
+// Where a heartbeat would put the presence under the arm's config: hosts.template_presence when
+// flags.host_template_presence_column is on (a tree that has the column), else metadata.
+const HAS_PRESENCE_COLUMN = ((await pg`SELECT 1 FROM information_schema.columns WHERE table_name = 'hosts' AND column_name = 'template_presence'`) as any[]).length > 0;
+const presenceInColumn = async () => HAS_PRESENCE_COLUMN && PRESENCE > 0
+  && ((await pg`SELECT value FROM app_config WHERE key = 'flags.host_template_presence_column'`) as any[])[0]?.value === true;
+const presenceDoc = () => ({
+  templates: Array.from({ length: PRESENCE }, (_, g) => ({ name: `org_${crypto.randomUUID().replace(/-/g, '')}__t${g}`, hasRootfs: true, bytes: 1_000_000 + g })),
+});
+const resetHosts = async () => {
+  const p = PRESENCE > 0 ? presenceDoc() : null;
+  const col = await presenceInColumn();
+  await pg`
   UPDATE hosts SET state = 'ready', cpu_total = 256, ram_total_mb = 1048576, disk_total_gb = 20000, gpu_total = 0,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${`cpb-${RUN}`}, region = ${HOST_DC}, secret_policy_v = 0, proxy_reachable = true, last_heartbeat = now(),
     metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'dataRoot', '/var/platinum/data')
-      || CASE WHEN ${PRESENCE}::int > 0 THEN jsonb_build_object('templatePresence', jsonb_build_object('templates',
-           (SELECT jsonb_agg(jsonb_build_object('name', 'org_' || md5(random()::text) || '__t' || g, 'hasRootfs', true, 'bytes', 1000000 + g))
-              FROM generate_series(1, ${PRESENCE}::int) g))) ELSE '{}'::jsonb END,
+      || ${pg.json((p && !col ? { templatePresence: p } : {}) as any)}::jsonb,
     vol_v = 3, internal_ip = '127.0.0.1'
   WHERE id IN ${pg(HOSTS)}`;
+  if (HAS_PRESENCE_COLUMN) await pg`UPDATE hosts SET template_presence = ${p && col ? pg.json(p as any) : null}::jsonb WHERE id IN ${pg(HOSTS)}`;
+};
 await resetHosts();
 if (PRESENCE > 0) {
   const [m] = await pg`SELECT min(octet_length(metadata::text))::int AS raw, min(pg_column_size(metadata))::int AS stored FROM hosts WHERE id IN ${pg(HOSTS)}` as any[];
@@ -211,6 +223,7 @@ const linesDir = LINES || mkdtempSync(join(tmpdir(), 'cpb-'));
 const summary: string[] = [];
 for (const [i, arm] of ARMS.entries()) {
   await setConfig(ARM_CONFIG[arm] ?? {});
+  await resetHosts(); // the presence where this arm's heartbeats would put it
   log(`arm ${i + 1}/${ARMS.length} ${arm}: idle ${IDLE_S}s`);
   await Bun.sleep(IDLE_S * 1000);
   await pg`UPDATE hosts SET last_heartbeat = now() WHERE id IN ${pg(HOSTS)}`;
