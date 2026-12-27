@@ -9,16 +9,18 @@ import { Button, Segmented } from '@/components/ui/button';
 import { CodeTabs, type CodeTab } from '@/components/ui/code-tabs';
 import { Skeleton, Status } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
-import { cappedAt, fmtAt, rangeBackTo, RANGES, vmName, type Range, type Span } from '@/lib/appObserve';
+import { cappedAt, fmtAt, rangeBackTo, RANGES, vmName, type LogFilter, type Range, type Span } from '@/lib/appObserve';
 import { ANY_TRACE, fmtTook, INCOMPLETE, sampledAt, SLOW_MS, tracesFiltered, type Trace, type TraceFilter } from '@/lib/appTraces';
 import type { App } from '@/lib/apps';
+import { TraceDrawer } from './trace-drawer';
 import { gaveUp, useTraces } from './use-traces';
 import './traces.css';
 
 /** Rows at first, and with each Show more. The first are few: the logs are under them. */
 const ROWS = 10, MORE = 25;
 
-export function Traces({ app, range, span, vm, onRange }: { app: App; range: Range; span: Span | null; vm: string; onRange: (r: Range) => void }) {
+export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; range: Range; span: Span | null; vm: string; onRange: (r: Range) => void; onLogs: (f: Partial<LogFilter>, during: Span) => void }) {
+  const [open, setOpen] = useState<Trace | null>(null);
   const [filter, setFilter] = useState<TraceFilter>(ANY_TRACE);
   const { key, page, problem, waiting, asking, further, more, refresh } = useTraces(app.id, { filter: { ...filter, vm }, range, span });
   const [grown, setGrown] = useState({ key, rows: ROWS }), rows = grown.key === key ? grown.rows : ROWS;
@@ -56,7 +58,7 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
       {!!page?.capped.length && <p className="tr-note ob-skipped tabular-nums">The daily limit was used up {cappedAt(page.capped, now)}. Requests of that time can be missing.</p>}
       {(!!page?.sampled.length || early) && <p className="tr-note tabular-nums">{page!.sampled.length > 0 && <span>{sampledAt(page!.sampled, now)}</span>}{early && <span>Kept since {fmtAt(page!.keptSince!, now)}</span>}</p>}
       {traces.length > 0 && <ul className="ap-rows" aria-busy={asking} data-days={now - from > 20 * 3_600_000 || undefined}>
-        {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} />)}
+        {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} onOpen={setOpen} />)}
       </ul>}
       {!page && asking && !problem && <ul className="ap-rows" aria-busy aria-label="Loading the requests">{Array.from({ length: Math.min(ROWS, last?.traces.length || 1) }, (_, i) => <li key={i} className="ap-row tr-wait"><Skeleton height={12} width={`${64 - (i % 4) * 11}%`} /></li>)}</ul>}
       {!traces.length && page && !asking && (page.sends && never ? <Setup port={app.port} /> : <div className="ob-none tr-none">
@@ -65,15 +67,16 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
           : page.sends && (span || RANGES[all] > RANGES[range]) && <Button size="sm" onClick={() => onRange(all)}>Show everything kept</Button>}
       </div>)}
       {(found.length > rows || (traces.length > 0 && page?.older)) && <Button size="sm" className="tr-more" loading={further} disabled={asking || waiting} onClick={() => { setGrown({ key, rows: rows + MORE }); if (rows + MORE > found.length) more(); }}>Show more</Button>}
+      <TraceDrawer app={app} t={open} onClose={() => setOpen(null)} onLogs={onLogs} />
     </section>
   );
 }
 
-function Row({ t, now, longest }: { t: Trace; now: number; longest: number }) {
+function Row({ t, now, longest, onOpen }: { t: Trace; now: number; longest: number; onOpen: (t: Trace) => void }) {
   return (
     <li className="ap-row tr-row">
       <span className="tr-time tabular-nums">{fmtAt(t.t, now, true)}</span>
-      <span className="tr-title" title={t.incomplete ? INCOMPLETE : undefined}><span>{t.title || 'Unknown request'}</span>{t.incomplete && <CircleDashed size={13} alt={INCOMPLETE} />}</span>
+      <button type="button" className="tr-title ap-row-link" title={t.incomplete ? INCOMPLETE : undefined} aria-haspopup="dialog" onClick={() => onOpen(t)}><span>{t.title || 'Unknown request'}</span>{t.incomplete && <CircleDashed size={13} alt={INCOMPLETE} />}</button>
       <span className="tr-status tabular-nums" data-bad={t.error || undefined}>{t.partial ? <Status>Partial</Status> : t.status ?? (t.error ? 'Failed' : '')}</span>
       <span className="tr-took tabular-nums">{t.ms != null && <><i data-slow={t.ms >= SLOW_MS || undefined} style={{ width: `${(t.ms / longest) * 60}%` }} aria-hidden />{fmtTook(t.ms)}</>}</span>
       <span className="tr-vm" title={t.vm}>{t.vm && vmName(t.vm)}</span>

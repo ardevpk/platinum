@@ -98,3 +98,137 @@ export function fmtTook(ms: number): string {
   const s = Math.round(ms / 1000);
   return ms < 59_995 ? `${(ms / 1000).toFixed(ms < 9995 ? 2 : 1)} s` : `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ''}`;
 }
+
+/* ── one trace: GET /v1/apps/:id/traces/:trace ────────────────────────────── */
+
+/** `span` is the row's: where a trace has more steps than one answer holds, that one is not left out. */
+export const tracePath = (app: string, trace: string, span = ''): string => `/v1/apps/${encodeURIComponent(app)}/traces/${encodeURIComponent(trace)}${span && `?span=${encodeURIComponent(span)}`}`;
+
+export type SpanEvent = { ms: number; name: string; attributes: [string, string][] };
+/** One step of a request. Times are ms after the first step began. */
+export type SpanStep = {
+  id: string; parent: string | null; name: string; kind: string; from: number; ms: number; error: boolean; message: string;
+  /** What it ran: the query or the address, when the SDK gave it. */
+  what: string;
+  attributes: [string, string][]; events: SpanEvent[]; entry: boolean; vm: string; release: number | null;
+};
+export type WholeTrace = { id: string; partial: boolean; /** Some of its steps may never have been kept. */ incomplete: boolean; /** They were, but there are more than one answer holds. */ truncated: boolean; t: number; ms: number; spans: SpanStep[] };
+
+const WHAT = ['db.query.text', 'db.statement', 'url.full', 'http.url', 'url.path', 'http.target', 'messaging.destination.name', 'rpc.method'];
+const pairs = (o: any): [string, string][] => (o && typeof o === 'object' ? Object.entries(o).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v) ?? '']) : []);
+/** Null: not a trace. */
+export function wholeTrace(raw: any): WholeTrace | null {
+  if (!Array.isArray(raw?.spans) || !raw.spans.length) return null;
+  const t = raw.spans.reduce((n: number, s: any) => Math.min(n, num(s.start_ms) ?? n), Infinity), t0 = t === Infinity ? 0 : t;
+  const spans: SpanStep[] = raw.spans.map((s: any) => {
+    const attributes = pairs(s.attributes), has = new Map(attributes), start = num(s.start_ms) ?? t0;
+    return {
+      id: String(s.id), parent: s.parent || null, name: s.name || 'unnamed', kind: s.kind || '', from: start - t0, ms: Math.max(0, num(s.ms) ?? 0), error: s.error === true, message: s.message || '',
+      what: WHAT.map((k) => has.get(k)).find(Boolean) ?? '', attributes,
+      events: (Array.isArray(s.events) ? s.events : []).map((e: any) => ({ ms: (num(e.at_ms) ?? start) - t0, name: String(e.name ?? ''), attributes: pairs(e.attributes) })),
+      entry: s.entry === true, vm: s.vm || '', release: num(s.release) || null,
+    };
+  }).sort((a: SpanStep, b: SpanStep) => a.from - b.from || b.ms - a.ms);
+  return { id: String(raw.id), partial: raw.partial === true, incomplete: raw.incomplete === true, truncated: raw.truncated === true, t: t0, ms: spans.reduce((n, s) => Math.max(n, s.from + s.ms), 0), spans };
+}
+
+/** A row of the steps: one step, or a step that ran again and again, folded into one. */
+export type StepRow = { key: string; depth: number; step: SpanStep; again: SpanStep[] | null };
+/** As many as this, side by side and the same but for their numbers, are one row. A request always has its own. */
+const FOLD = 3;
+const sameAs = (s: SpanStep) => s.entry ? s.id : `${s.name}\n${s.what.replace(/'[^']*'/g, '?').replace(/\b[\da-f]{8,}(?:-[\da-f]+)*\b|\d+/gi, '?')}`;
+
+function childrenOf(spans: SpanStep[]) {
+  const ids = new Set(spans.map((s) => s.id)), under = new Map<string, SpanStep[]>(), roots: SpanStep[] = [];
+  for (const s of spans) {
+    if (!s.parent || s.parent === s.id || !ids.has(s.parent)) roots.push(s);
+    else if (under.has(s.parent)) under.get(s.parent)!.push(s); else under.set(s.parent, [s]);
+  }
+  return { under, roots };
+}
+/** The steps as they are shown: each under the one that began it. One whose parent has not arrived stands on its own. */
+export function stepRows(spans: SpanStep[], open: ReadonlySet<string>): StepRow[] {
+  const { under, roots } = childrenOf(spans), rows: StepRow[] = [], seen = new Set<string>();
+  // The last is the next: a function that calls itself would run out of stack in a long chain.
+  const todo: Array<Omit<StepRow, 'key'>> = [];
+  const put = (steps: SpanStep[], depth: number) => { for (const step of [...steps].reverse()) todo.push({ depth, step, again: null }); };
+  const fold = (steps: SpanStep[], depth: number) => {
+    const groups = new Map<string, SpanStep[]>();
+    for (const s of steps) { const k = sameAs(s); if (groups.has(k)) groups.get(k)!.push(s); else groups.set(k, [s]); }
+    for (const step of [...steps].reverse()) {
+      const same = groups.get(sameAs(step))!;
+      if (same.length < FOLD) todo.push({ depth, step, again: null }); else if (same[0] === step) todo.push({ depth, step, again: same });
+    }
+  };
+  put(spans, 0);   // steps that name each other as their parent hang from nothing: shown all the same
+  fold(roots, 0);
+  for (let next; (next = todo.pop());) {
+    const { step: { id }, depth, again } = next, key = again ? `${id}×` : id;
+    if (seen.has(id)) continue;
+    rows.push({ key, ...next });
+    if (!again) { seen.add(id); fold(under.get(id) ?? [], depth + 1); }
+    else if (open.has(key)) put(again, depth + 1);
+    else { const hidden = new Set(again); for (const s of hidden) { seen.add(s.id); for (const c of under.get(s.id) ?? []) hidden.add(c); } }
+  }
+  return rows;
+}
+
+/** The time at least one of them ran, inside `within`. */
+export function covered(steps: SpanStep[], within: SpanStep | null = null): number {
+  let sum = 0, end = within ? within.from : -Infinity;
+  const last = within ? within.from + within.ms : Infinity;
+  for (const s of [...steps].sort((a, b) => a.from - b.from)) {
+    const from = Math.max(s.from, end), to = Math.min(s.from + s.ms, last);
+    if (to > from) { sum += to - from; end = to; }
+  }
+  return sum;
+}
+/** The request a row of the list stands for: its step, or the request that step is part of. A trace can hold more than
+ *  one: an app that calls itself. Null: not here, or not known which. An older API names no step: then the only one is it. */
+export function entryOf(t: WholeTrace, span: string): SpanStep | null {
+  const by = new Map(t.spans.map((s) => [s.id, s])), seen = new Set<string>();
+  for (let s = by.get(span); s && !seen.has(s.id); s = by.get(s.parent ?? '')) { if (s.entry) return s; seen.add(s.id); }
+  const entries = t.spans.filter((s) => s.entry);
+  return !span && !t.truncated && entries.length === 1 ? entries[0] : null;
+}
+/** Each began once the one before was over, but for the rounding of a time to the µs. */
+const inTurn = (steps: SpanStep[]) => [...steps].sort((a, b) => a.from - b.from).every((s, i, all) => !i || s.from >= all[i - 1].from + all[i - 1].ms - 0.001);
+
+/** The row, with what its request says once that has arrived. */
+export function arrived(row: Trace, t: WholeTrace, entry: SpanStep | null): Trace {
+  if (!row.partial || !entry) return row;
+  const has = new Map(entry.attributes), of = (...keys: string[]) => keys.map((k) => has.get(k)).find(Boolean) ?? '';
+  return {
+    ...row, title: traceTitle(entry.name, [of('http.request.method', 'http.method'), of('http.route')].filter(Boolean).join(' ')), t: Math.floor(t.t + entry.from), ms: entry.ms,
+    status: Number(of('http.response.status_code', 'http.status_code')) || null, error: entry.error, vm: entry.vm, release: entry.release, partial: t.partial, incomplete: t.incomplete,
+  };
+}
+
+/** What to look at first in a request: the step of it that failed, the one that ran again and again, or the one most of
+ *  its time went to. Null: nothing stands out, or not all of it is here. */
+export function whereItWent(t: WholeTrace, entry: SpanStep | null): { name: string; says: string } | null {
+  if (!entry || t.partial || t.incomplete || t.truncated) return null;
+  const { under } = childrenOf(t.spans);
+  if (entry.error) {
+    // The deepest one: those above it failed because it did.
+    let s = entry;
+    for (const seen = new Set([s.id]); ;) { const next = (under.get(s.id) ?? []).find((c) => c.error && !seen.has(c.id)); if (!next) break; seen.add(next.id); s = next; }
+    const why = s.message || s.events.find((e) => e.name === 'exception')?.attributes.find(([k]) => k === 'exception.message')?.[1] || '';
+    return { name: s === entry ? '' : s.name, says: `${s === entry ? 'It failed' : 'failed'}${why ? `: ${why}` : '.'}` };
+  }
+  if (entry.ms <= 0) return null;
+  // Its own steps, on its VM: another one's clock can be off. The step that called over there has that time.
+  const its = new Set([entry]);
+  for (const s of its) for (const c of under.get(s.id) ?? []) if (c.vm === entry.vm) its.add(c);
+  its.delete(entry);
+  const steps = [...its], request = fmtTook(entry.ms);
+  const many = stepRows(steps, new Set()).filter((r) => r.again && r.again.length >= 5).map((r) => ({ r, ms: covered(r.again!, entry) })).sort((a, b) => b.ms - a.ms)[0];
+  if (many && many.ms >= entry.ms * 0.3) {
+    const all = many.r.again!;
+    return { name: many.r.step.name, says: `ran ${all.length} times${inTurn(all) ? ', one after another' : ''}: ${fmtTook(many.ms)} of ${request}.` };
+  }
+  const own = steps.map((s) => ({ s, ms: covered([s], entry) - covered((under.get(s.id) ?? []).filter((c) => its.has(c)), s) })).sort((a, b) => b.ms - a.ms)[0];
+  if (!own || own.ms < entry.ms * 0.5) return null;
+  const [took, during, alone] = [own.s.ms, covered([own.s], entry), own.ms].map(fmtTook);
+  return { name: own.s.name, says: during !== took ? `took ${took}, ${during} of it in the request’s ${request}.` : `took ${took} of ${request}${alone === took ? '' : `, ${alone} of it outside its own steps`}.` };
+}
