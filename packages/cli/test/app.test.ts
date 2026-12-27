@@ -27,6 +27,14 @@ const TRACES = [
 ];
 const step = (id: string, parent: string | null, name: string, at: number, ms: number, more = {}) => ({ id, parent, name, kind: 'internal', start_ms: 1_766_822_700_000 + at, ms, error: false, message: null, attributes: {}, events: [], ...more });
 let traced: Record<string, unknown> = {};
+// As the API sends them: `value` is null unless it fires.
+const ALERTS = [
+  { kind: 'app_down', on: true, is_default: true, threshold: null, unit: null, for_minutes: 2, email: true, webhook: true, state: 'firing', since: '2026-12-27T08:05:00.123Z', value: null },
+  { kind: 'deploy_failed', on: true, is_default: true, threshold: null, unit: null, for_minutes: null, email: true, webhook: true, state: 'ok', since: null, value: null },
+  { kind: 'cpu', on: false, is_default: true, threshold: 90, unit: '%', for_minutes: 10, email: true, webhook: false, state: 'off', since: null, value: null },
+  { kind: 'disk', on: true, is_default: false, threshold: 80, unit: '%', for_minutes: 10, email: true, webhook: true, state: 'no_data', since: null, value: null },
+];
+let channels = { email: true, webhook: true };
 let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
@@ -44,6 +52,15 @@ beforeAll(() => {
     if (u.pathname.includes('/traces/')) return Response.json({ id: 'abc1', partial: false, truncated: false, spans: [step('a', null, 'GET /orders/:id', 0, 2041.4, { error: true }), step('b', 'a', 'pool.acquire', 3.4, 2000, { error: true, message: 'no connection free' })], ...traced });
     if (u.pathname.endsWith('/traces') && u.searchParams.get('cursor') === 'c1') return Response.json({ traces: [{ ...TRACES[0], id: 'abc3' }], older: null, kept_since: null, capped: [], sampled: [], routes: [] });
     if (u.pathname.endsWith('/traces')) return Response.json({ traces: TRACES, older: 'c1', kept_since: null, capped: [], routes: ['GET /orders/:id'], ...traced });
+    if (old && u.pathname.includes('/alerts')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
+    if (u.pathname === '/v1/apps/app_pr/alerts') return Response.json({ alerts: [], events: [], channels });
+    if (u.pathname.startsWith('/v1/apps/app_pr/alerts/')) return Response.json({ error: 'this app is a preview of a pull request. It cannot be changed by itself', code: 'app_is_preview' }, { status: 409 });
+    if (u.pathname.endsWith('/alerts/app_dwon')) return Response.json({ error: 'no such alert; there are app_down, deploy_failed, cpu, disk', code: 'not_found' }, { status: 404 });
+    if (u.pathname.endsWith('/alerts')) return Response.json({ alerts: ALERTS, events: [
+      { id: 'ale_3', kind: 'app_down', fired_at: '2026-12-27T08:05:00.123Z', resolved_at: null, resolution: null, notices: [] }, { id: 'ale_2', kind: 'disk', fired_at: '2026-12-26T08:05:00Z', resolved_at: '2026-12-26T09:05:00Z', resolution: 'asleep', notices: [] },
+      { id: 'ale_1', kind: 'app_down', fired_at: '2026-12-20T08:05:00Z', resolved_at: '2026-12-20T08:09:00Z', resolution: 'recovered', notices: [] },
+    ], channels });
+    if (u.pathname.includes('/alerts/')) return Response.json({ ...ALERTS.find((a) => u.pathname.endsWith(a.kind)), ...body });
     if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
     if (u.pathname.endsWith('/domains') && req.method === 'POST') return Response.json({ id: 'dom_1', hostname: body.hostname, status: 'pending', verified_at: null, dns_instructions: DNS }, { status: 201 });
     if (u.pathname.endsWith('/domains')) return Response.json([{ id: 'dom_1', hostname: 'shop.dev', status: 'active', verified_at: '2026-12-01T10:00:00Z' }]);
@@ -342,6 +359,58 @@ describe('pt app', () => {
     const { code, out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1'), rows = out.trimEnd().split('\n').slice(-2000);
     expect([code, rows[0].startsWith('step 0 '), rows[1].startsWith('  step 1 '), rows[1999].trimStart().split(/ {2,}/)[0]]).toEqual([0, true, true, 'step 1999']);
     expect(Math.max(...rows.map((r) => r.length))).toBeLessThan(100);
+  }, 30_000);
+
+  test('alert ls shows how each one stands, what it waits for and how it last ended; -o json is the whole answer', async () => {
+    const { out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'alert', 'ls', 'app_1');
+    expect(out).toMatch(/app_down +firing +2m +email, webhook +2026-12-27 08:05:00 +-/);
+    expect(out).toMatch(/deploy_failed +ok +- +email, webhook +- +-/);
+    expect(out).toMatch(/cpu +off +above 90%, 10m +email +-/);
+    expect(out).toMatch(/disk +no recent data +above 80%, 10m +email, webhook +2026-12-26 08:05:00 +app fell asleep/);
+    expect(JSON.parse((await pt('alert', 'ls', 'app_1')).out)).toMatchObject({ alerts: ALERTS, channels: { email: true } });
+  });
+
+  test('an app without alerts, like a preview, says so; -o json is still the answer, and a change is refused in the server\'s words', async () => {
+    const { code, out, err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'alert', 'ls', 'app_pr');
+    expect([code, out, err.includes('this app has no alerts')]).toEqual([0, '', true]);
+    expect(JSON.parse((await pt('alert', 'ls', 'app_pr')).out)).toEqual({ alerts: [], events: [], channels: { email: true, webhook: true } });
+    const set = await pt('alert', 'set', 'app_pr', 'app_down', '--off');
+    expect([set.code, set.err.includes('this app is a preview of a pull request')]).toEqual([1, true]);
+  });
+
+  test('alert ls names only those that can be told: no mail set up and no webhook is nobody', async () => {
+    channels = { email: false, webhook: false };
+    const { out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'alert', 'ls', 'app_1');
+    channels = { email: true, webhook: true };
+    expect(out).toMatch(/app_down +firing +2m +nobody +2026/);
+  });
+
+  test('alert set sends only what was given, reset asks for the default, and both say how it is now', async () => {
+    const r = await pt('alert', 'set', 'app_1', 'cpu', '--on', '--above', '72.5', '--for', '10m', '--webhook', 'on');
+    expect(last('PUT')).toEqual({ method: 'PUT', path: '/v1/apps/app_1/alerts/cpu', body: { on: true, threshold: 72.5, for_minutes: 10, webhook: true } });
+    expect(r.err).toContain('cpu is on (above 72.5%, 10m), tells by email, webhook');
+    expect((await pt('alert', 'set', 'app_1', 'app-down', '--off')).err).toContain('app_down is off');
+    expect(last('PUT').body).toEqual({ on: false });
+    expect((await pt('alert', 'set', 'app_1', 'app_down', '--email', 'off', '--webhook', 'off')).err).toContain('app_down is on (2m), tells nobody');
+    expect((await pt('alert', 'reset', 'app_1', 'cpu')).err).toContain('cpu is off');
+    expect(last('DELETE').path).toBe('/v1/apps/app_1/alerts/cpu');
+  }, 30_000);
+
+  test('alert set refuses what it cannot read before any call, and says when the server has no alerts', async () => {
+    for (const [flags, says] of [
+      [[], 'nothing to change'], [['--on', '--off'], 'give one'], [['--above', 'high'], '--above must be a number'], [['--for', '90s'], '--for must be minutes'], [['--email', 'yes'], '--email is on or off'],
+    ] as const) {
+      const bad = await pt('alert', 'set', 'app_1', 'app_down', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    expect(calls.filter((c) => c.method === 'PUT')).toEqual([]);
+    const typo = await pt('alert', 'set', 'app_1', 'app_dwon', '--on');
+    expect([typo.code, typo.err.includes('no such alert; there are app_down, deploy_failed, cpu, disk')]).toEqual([1, true]);
+    old = true;
+    for (const args of [['ls', 'app_1'], ['set', 'app_1', 'app_down', '--on'], ['reset', 'app_1', 'app_down']]) {
+      const r = await pt('alert', ...args);
+      expect([args[0], r.code, r.err.includes('this server has no alerts for apps yet')]).toEqual([args[0], 1, true]);
+    }
   }, 30_000);
 
   test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {
