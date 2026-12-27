@@ -73,6 +73,11 @@ export type ReleaseConfig = {
   volumes?: AppVolumesMap;
   /** Run once per release, in a VM of its own, before the release's VM boots (apps/worker.ts). Not part of the build. */
   release_cmd?: string[] | null;
+  /**
+   * Where its VMs are told to send their traces (apps/traceVars.ts). Decided once, as the release is made: each try to
+   * make a VM has to ask for the same one. Absent: they are told nothing.
+   */
+  traces_to?: string;
   /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
   start_cmd?: string[] | null;
 };
