@@ -20,8 +20,8 @@
 // bytes, sizes and the boot's name, and those tell its own lines apart and
 // nobody else's. How much is read is in logBudget.ts.
 import type { GuestVm, readPiece, readSmall } from './guestFile';
-import { BEHIND, BEHIND_KEEP, FIRST, LAST, LAST_MS, READ_MAX, READ_MIN } from './limits';
-import { type Grant, type Left, LogBudget } from './logBudget';
+import { BEHIND, BEHIND_KEEP, DAY, FIRST, GiB, LAST, LAST_MS, MiB, READ_MAX, READ_MIN, TRICKLE_APP, TRICKLE_MS, TRICKLE_ORG } from './limits';
+import { type Grant, type Left, LogBudget, type Over } from './logBudget';
 import { readLine } from './logLevel';
 import { CONTEXT, lastLines, takeLines } from './logLines';
 import { doneTo, joined, type Range } from './ranges';
@@ -93,10 +93,19 @@ const TELL_MS = 30_000, TELL_AGAIN_MS = 86_400_000;
 const BOOT_CHARS = 36, HOLE = 4096;
 /** VMs whose place is remembered: those that run, and those asleep. */
 const REMEMBERED = 20_000, REMEMBER_MS = 8 * 86_400_000;
-/** Lines of our own that this machine had no room for: they are tried again. */
+/** Lines of our own that this machine had no room for: they are tried again, also after a restart. */
 const UNSAID = 1_000;
 /** What a read holds in memory for each of its bytes, until its lines are handed on: the bytes, the text, the rows and their JSON. Measured: at most 15. */
 const HOLDS = 16;
+
+/** Why lines are left out, as the app's log says it where they are missing. */
+const LEFT_OUT: Record<string, string> = {
+  app_day: 'today\'s stored logs of this app are used up',
+  org_day: 'today\'s stored logs of this organization are used up',
+  behind: 'they came faster than they are read',
+  start: 'they are from before this log was read for the first time',
+};
+const mib = (bytes: number) => (bytes < MiB / 10 ? `${Math.ceil(bytes / 1024)} KiB` : `${(bytes / MiB).toFixed(1)} MiB`);
 
 type Cursor = {
   /** The boot, and after a dot how often its file began anew since. */
@@ -111,6 +120,8 @@ type Cursor = {
   seek: string | null;
   /** From here to `next` lines were left out, all or some, and it is not known that the store has the others: the note of the next batch says so for them too, since batches go there in turn. */
   gap: number | null;
+  /** From here on lines were left out, and the line that says so and why is not on this machine's disk yet: it goes with the next batch. */
+  missing: { from: number; why: string } | null;
   /** The log was emptied when it was read up to here, and nobody knows yet where its app writes on (writesOn). Nothing of the new file is read before. Else 0. */
   was: number;
   /** Nobody is known to have read this boot. */
@@ -150,7 +161,7 @@ type Seen = {
   end: boolean;
 };
 const NOTHING: Seen = { hand: null, end: false };
-type State = { v: 2; vms: [sandbox: string, boot: string, next: number, stored: Range[], usedAt: number, seek: string | null, gap: number | null, was: number, unread: number | null][] };
+type State = { v: 3; vms: [sandbox: string, boot: string, next: number, stored: Range[], usedAt: number, seek: string | null, gap: number | null, was: number, unread: number | null, missing: Cursor['missing']][]; unsaid: LogRow[] };
 
 export class LogReader {
   private vms = new Map<string, Vm>();
@@ -164,9 +175,14 @@ export class LogReader {
   private feedAt = -Infinity;
   /** The store is not asked before this. */
   private storeAt = -Infinity;
+  /** The day it is, and the apps whose log says that its allowance is used up. */
+  private day = '';
+  private limited = new Set<string>();
   private dirty = false;
   private toldAt = -Infinity;
+  /** Lines of our own that are not on this machine's disk yet, and which of them are on their way there. */
   private unsaid = new Map<string, LogRow>();
+  private saying = new Set<string>();
 
   constructor(private d: Deps, saved?: string | null) {
     this.budget = new LogBudget(d.now());
@@ -232,6 +248,7 @@ export class LogReader {
     return read;
   }
   private gone(v: Vm, c: Cursor | null, unread: number, text: string): void {
+    if (c) this.sayMissing(v.f, c);
     this.count(v.f, 'missed', 0, unread);
     if (c) c.unread = 0;
     this.say(v, c, `ended:${v.f.sandbox}:${c?.boot ?? ''}`, text);
@@ -343,8 +360,10 @@ export class LogReader {
         v.nextAt = began + QUIET_MS;
         return { hand: null, end: true };
       }
-      if (grant.over) this.leaveOut(v, c, size - grant.bytes, grant.over);
-      else if (this.tooFar(c, size, last)) {
+      if (grant.over) {
+        this.leaveOut(v, c, size - grant.bytes, grant.over);
+        this.sayLimit(v, grant.over, began);
+      } else if (this.tooFar(c, size, last)) {
         // Somebody may have read most of it. The store says, once it answers.
         if (c.fresh && !c.asked && !last) { v.nextAt = began + STORE_MS; return NOTHING; }
         this.leaveOut(v, c, size - (last ? LAST : c.fresh ? FIRST : BEHIND_KEEP), c.fresh && !last ? 'start' : 'behind');
@@ -393,6 +412,9 @@ export class LogReader {
       return { org_id: f.org, app_id: f.app, ts, sandbox_id: f.sandbox, boot: c.boot, pos: l.pos, release: f.release, source: 'app', level, trace_id: trace, line: l.text, cut_bytes: l.cut };
     });
     const { skipped, health, next, open } = t;
+    // First in the batch, so it is there if anything of it is.
+    const why = this.whyMissing(f, c, from + t.skipped, ts);
+    if (why) rows.unshift(why);
     return { end: next >= r.size, hand: async () => {
       let taken = 0;
       // Refused: nothing moved, so they are read again.
@@ -406,6 +428,11 @@ export class LogReader {
       c.open = open;
       c.seek = null;
       c.gap = all || none ? null : range[0];
+      // It may be among those that were not taken. Said twice it is one line.
+      if (why && !all) this.put(why);
+      // Another box used up the day meanwhile: from the first that was not taken on they are missing.
+      const first = all ? undefined : rows[taken || (why ? 1 : 0)];
+      c.missing = first ? { from: first.pos!, why: this.d.left(f.org, f.app).by } : null;
       c.fresh = false;
       return this.dirty = true;
     } };
@@ -424,6 +451,7 @@ export class LogReader {
     if (to <= c.next) return;
     this.count(v.f, why, 0, to - c.next);
     c.gap ??= c.next;
+    c.missing = { from: c.missing?.from ?? c.next, why };
     c.next = to;
     c.open = true;
     c.seek = why;
@@ -442,7 +470,8 @@ export class LogReader {
 
   /** A cursor at the first byte of a file. */
   private begin(v: Vm, boot: string, was = 0): Cursor {
-    v.c = { boot, next: 0, stored: [], open: false, seek: null, gap: null, was, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: this.d.now(), said: '', unread: null };
+    if (v.c) this.sayMissing(v.f, v.c);
+    v.c = { boot, next: 0, stored: [], open: false, seek: null, gap: null, missing: null, was, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: this.d.now(), said: '', unread: null };
     this.kept.set(v.f.sandbox, v.c);
     this.dirty = true;
     return v.c;
@@ -510,12 +539,24 @@ export class LogReader {
     c.asked = true;
     const nth = (name: string) => Number(name.slice(BOOT_CHARS + 1));
     // Begun anew since, as the other reader saw. Or as this one did, and the store was told of the file before.
-    if (nth(boot) > nth(c.boot)) Object.assign(c, { boot, next: 0, stored: [], open: false, seek: null, gap: null, was, fresh: false });
+    if (nth(boot) > nth(c.boot)) Object.assign(c, { boot, next: 0, stored: [], open: false, seek: null, gap: null, missing: null, was, fresh: false });
     if (!to || nth(boot) < nth(c.boot)) return;
     c.stored = joined(c.stored, [[0, to]]);
     c.fresh = false;
     c.was = 0;
-    if (to > c.next) { c.next = to; c.open = true; c.seek = c.gap = null; }
+    if (to > c.next) { c.next = to; c.open = true; c.seek = c.gap = c.missing = null; }
+  }
+
+  /** Says where lines are missing, how much up to `to`, and why. It has the place of the first of them. */
+  private whyMissing(f: FeedVm, c: Cursor, to: number, ts: string): LogRow | null {
+    const m = c.missing, why = m && LEFT_OUT[m.why];
+    return why ? { org_id: f.org, app_id: f.app, ts, sandbox_id: f.sandbox, boot: c.boot, pos: m.from, event_key: `left_out:${m.why}`, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${mib(to - m.from)} of lines are left out here: ${why}` } : null;
+  }
+  /** Of a file that is read no more: no batch comes after them. */
+  private sayMissing(f: FeedVm, c: Cursor): void {
+    const row = this.whyMissing(f, c, c.next, new Date(this.d.now()).toISOString());
+    c.missing = null;
+    if (row) this.put(row);
   }
 
   /** A line of our own. The same event has the same key, whoever says it and however often. */
@@ -523,22 +564,40 @@ export class LogReader {
     if (c?.said === key) return;
     if (c) c.said = key;
     const f = v.f;
-    this.unsaid.set(key, { org_id: f.org, app_id: f.app, ts: new Date(this.d.now()).toISOString(), sandbox_id: f.sandbox, event_key: key, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${text}` });
-    void this.saying([key]);
+    this.put({ org_id: f.org, app_id: f.app, ts: new Date(this.d.now()).toISOString(), sandbox_id: f.sandbox, event_key: key, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${text}` });
   }
-  /** Hands these lines of our own on. One that is not taken waits for the next settle; past UNSAID the oldest is let go. */
-  private async saying(keys: Iterable<string>): Promise<void> {
-    const mine = [...keys].flatMap((key) => { const row = this.unsaid.get(key); this.unsaid.delete(key); return row ? [row] : []; });
-    await Promise.all([...Map.groupBy(mine, (r) => r.org_id).values()].map((rows) => this.d.ship(rows).catch(() => {
-      for (const r of rows) this.unsaid.set(r.event_key!, r);
-      for (const key of this.unsaid.keys()) if (this.unsaid.size > UNSAID) this.unsaid.delete(key); else break;
-    })));
+  /** Keeps a line of our own until it is on this machine's disk. Past UNSAID the oldest is let go. */
+  private put(row: LogRow): void {
+    const key = `${row.app_id} ${row.sandbox_id} ${row.boot} ${row.pos} ${row.event_key}`;
+    this.unsaid.set(key, row);
+    for (const old of this.unsaid.keys()) if (this.unsaid.size > UNSAID) this.unsaid.delete(old); else break;
+    this.dirty = true;
+    void this.putAll([key]);
+  }
+  /** One that is not taken waits for the next settle, and one that the day has no room for until there is some. Each goes by itself, so it is known which were taken. */
+  private async putAll(keys: Iterable<string>): Promise<void> {
+    await Promise.all([...keys].map(async (key) => {
+      const row = this.unsaid.get(key);
+      if (!row || this.saying.has(key) || this.d.left(row.org_id, row.app_id).bytes <= Buffer.byteLength(JSON.stringify(row))) return;
+      this.saying.add(key);
+      try { if (await this.d.ship([row])) { this.unsaid.delete(key); this.dirty = true; } } catch {}
+      this.saying.delete(key);
+    }));
+  }
+  /** Once a day for each app, as its allowance is used up. */
+  private sayLimit(v: Vm, over: Over, now: number): void {
+    const day = new Date(now).toISOString().slice(0, 10), { org, app } = v.f;
+    if (day !== this.day) { this.day = day; this.limited.clear(); }
+    if (this.limited.has(app)) return;
+    this.limited.add(app);
+    const [whose, most, trickle] = over === 'org_day' ? ['this organization', DAY.logs.org.bytes, `${TRICKLE_ORG / MiB} MiB of all its apps together`] : ['this app', DAY.logs.app.bytes, `${TRICKLE_APP / MiB} MiB`];
+    this.put({ org_id: org, app_id: app, ts: new Date(now).toISOString(), event_key: `log_limit:${day}`, source: 'platform', level: 'warn', line: `platinum: today's ${most / GiB} GiB of stored logs of ${whose} are used up. Until 00:00 UTC the last lines of every ${TRICKLE_MS / 60_000} minutes are stored, at most ${trickle}. The live log shows all lines` });
   }
   private count(f: FeedVm, reason: string, rows: number, bytes: number): void { this.d.leftOut(f.org, f.app, reason, rows, bytes); }
 
   /** Every few seconds: write down how far the store has everything. `all`: at the end. */
   async settle(all = false): Promise<void> {
-    const now = this.d.now(), saying = this.saying(this.unsaid.keys());
+    const now = this.d.now(), saying = this.putAll(this.unsaid.keys());
     if (all) await saying;
     // Two feeds are missing: another reader may be about to ask where to go on.
     all ||= now - this.feedAt > FEED_MS / 3;
@@ -553,21 +612,22 @@ export class LogReader {
     if (rows.length) await this.d.tell(rows).then(() => { this.toldAt = now; for (const [c, to] of told) { c.told = to; c.toldAt = now; } }, () => {});
   }
 
-  /** What has to be found again after a restart, or null: nothing changed since it was last asked for. It holds no line and no secret. */
+  /** What has to be found again after a restart, or null: nothing changed since it was last asked for. It holds no line of an app and no secret. */
   state(): string | null {
     if (!this.dirty) return null;
     this.dirty = false;
     const now = this.d.now();
     const asleep = [...this.kept].filter(([id]) => !this.vms.has(id)).sort((a, b) => a[1].usedAt - b[1].usedAt);
     for (const [id, c] of asleep) if (this.kept.size > REMEMBERED || now - c.usedAt > REMEMBER_MS) this.kept.delete(id);
-    return JSON.stringify({ v: 2, vms: [...this.kept].map(([id, c]) => [id, c.boot, c.next, c.stored, c.usedAt, c.seek, c.gap, c.was, c.unread]) } satisfies State);
+    return JSON.stringify({ v: 3, vms: [...this.kept].map(([id, c]) => [id, c.boot, c.next, c.stored, c.usedAt, c.seek, c.gap, c.was, c.unread, c.missing]), unsaid: [...this.unsaid.values()] } satisfies State);
   }
   private restore(saved: string): void {
     let s: State;
     try { s = JSON.parse(saved); } catch { return; }
     // Of an earlier release: the store says where to go on.
-    if (s?.v !== 2) return;
-    for (const [id, boot, next, stored, usedAt, seek, gap, was, unread] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek, gap, was, fresh: next === 0 && !boot.includes('.'), asked: false, told: 0, toldAt: 0, usedAt, said: '', unread });
+    if (s?.v !== 3) return;
+    for (const [id, boot, next, stored, usedAt, seek, gap, was, unread, missing] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek, gap, missing, was, fresh: next === 0 && !boot.includes('.'), asked: false, told: 0, toldAt: 0, usedAt, said: '', unread });
+    for (const row of s.unsaid) this.put(row);
   }
 
   /** Whether lines are on their way to this machine's disk, or a guest is being read. */
