@@ -12,6 +12,7 @@ import { fmtSpan, NO_FILTER, RANGES, rangeBackTo, ranDuring, vmName, type LogFil
 import { runsInVm, type App, type Deployment } from '@/lib/apps';
 import { ObserveCharts, useRequests, useUsage } from './observe-charts';
 import { ObserveLogs, useLogSearch } from './observe-logs';
+import { Traces } from './trace-list';
 import './observe.css';
 
 export function ObservePage({ app, only, vmLog }: { app: App; only: boolean; vmLog: ReactNode }) {
@@ -55,6 +56,7 @@ function Observed({ app, only, view, vmLog, onVmLog }: { app: App; only: boolean
         {filter.vm && !only && <Chip clear="Show every VM" onClear={() => view.onFilter({ ...filter, vm: '' })}>VM {vmName(filter.vm)}</Chip>}
       </Bar>
       <ObserveCharts app={app} requests={requests} usage={usage} range={range} vm={filter.vm} picked={span} onPick={unsaved ? undefined : pick} />
+      {!only && <Traces app={app} range={range} span={span} vm={filter.vm} onRange={view.onRange} />}
       {unsaved ? vmLog : <ObserveLogs app={app} only={only} noted={requests.data?.unsure} {...log} onVmLog={onVmLog} />}
     </div>
   );
