@@ -540,8 +540,13 @@ any sandbox's; one whose root disk is a volume keeps the limit of root volumes.
 curl -X PATCH "$API/internal/admin/org-overrides/$ORG_ID" \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"set": {"maxCpu": 16, "maxRamMb": 65536, "maxDiskGb": 100,
-               "maxTotalCpu": 128, "maxTotalRamMb": 524288, "maxTotalDiskGb": 2000}}'
+               "maxTotalCpu": 128, "maxTotalRamMb": 524288, "maxTotalDiskGb": 2000,
+               "maxTotalGpus": 4}}'
 ```
+
+`maxTotalGpus` is the most GPUs the organization may hold at once. Without an override
+its plan decides (2 on the lowest). As the other `maxTotal` limits, it is per region: an
+organization that uses two regions may hold that many in each.
 
 A host pins all of a GPU sandbox's RAM before it boots, so a big one starts later.
 
