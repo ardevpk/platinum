@@ -141,7 +141,7 @@ async function sendAll(e: Event, step: Step): Promise<void> {
       continue;
     }
     const m = renderAppAlertEmail({
-      kind: e.kind, step, app: app!.name ?? app!.slug, detail: e.detail, firedAt: e.firedAt, resolvedAt: e.resolvedAt, untold: n.untold ?? 0, serves: app!.currentDeploymentId !== null,
+      kind: e.kind, step, app: app!.name ?? app!.slug, detail: e.detail, value: e.value, limit: e.threshold, firedAt: e.firedAt, resolvedAt: e.resolvedAt, untold: n.untold ?? 0, serves: app!.currentDeploymentId !== null,
       url: `${appBaseUrl()}/dashboard#apps/${e.appId}${e.ref ? `/deployments/${e.ref}` : ''}`, recipientEmail: is!.email,
     });
     const r = await mail.send({ to: is!.email, ...m, category: 'app-alert', idempotencyKey: `app-alert/${e.id}/${step}/${id}`, provider: n.via?.[id] });

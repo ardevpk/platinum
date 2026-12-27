@@ -59,7 +59,7 @@ export const COMPONENTS: Record<string, JSON> = {
   AppAlert: {
     type: 'object',
     properties: {
-      kind: { type: 'string', enum: ['app_down', 'deploy_failed'] },
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed', 'cpu', 'disk'] },
       on: { type: 'boolean' },
       is_default: { type: 'boolean', description: 'Nothing about it was changed, or it was changed back.' },
       threshold: { type: ['number', 'null'], description: 'The limit, in `unit`; null for a kind that measures no number.' },
@@ -77,12 +77,12 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     properties: {
       id: { type: 'string' },
-      kind: { type: 'string', enum: ['app_down', 'deploy_failed'] },
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed', 'cpu', 'disk'] },
       ref: { type: ['string', 'null'], description: 'For `deploy_failed`, the deployment that failed.' },
       fired_at: { type: 'string', format: 'date-time' },
       resolved_at: { type: ['string', 'null'], format: 'date-time' },
       resolution: { type: ['string', 'null'], enum: ['recovered', 'asleep', 'stopped', 'off', null], description: 'Why it is over; null while it lasts.' },
-      value: { type: ['number', 'null'] },
+      value: { type: ['number', 'null'], description: 'For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.' },
       limit: { type: ['number', 'null'] },
       detail: { type: ['string', 'null'] },
       notices: { type: 'array', description: 'What was told of it.', items: { type: 'object', properties: {
@@ -2861,6 +2861,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     description: 'Only the fields that are sent change. A field the kind does not have is refused.',
     properties: {
       on: { type: 'boolean' },
+      threshold: { type: 'number', minimum: 1, maximum: 100, description: 'Percent, for `cpu` (the average over the app\'s VMs) and `disk` (its fullest VM). It fires above it.' },
       for_minutes: { type: 'integer', enum: [1, 2, 5, 10, 15, 30], description: 'Not for `deploy_failed`.' },
       email: { type: 'boolean' },
       webhook: { type: 'boolean' },
@@ -3731,7 +3732,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '400': ref('ApiError'),
   },
   'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
-    alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has no `app_down`.' },
+    alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has only `deploy_failed`.' },
     events: { type: 'array', items: ref('AppAlertEvent'), description: 'The last 50 that fired, newest first.' },
     channels: { type: 'object', description: 'What can be sent to now: false when mail is not set up, or no webhook of the organization would get it.', properties: {
       email: { type: 'boolean' }, webhook: { type: 'boolean' },
