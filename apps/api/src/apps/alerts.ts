@@ -79,7 +79,7 @@ async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId
 }
 
 const over = async (ids: string[], resolution: AppAlertResolution, now: Date) => {
-  if (ids.length) await db.update(appAlertEvents).set({ resolvedAt: now, resolution, ...(resolution === 'recovered' && { notifyAt: now }) }).where(and(inArray(appAlertEvents.id, ids), isNull(appAlertEvents.resolvedAt)));
+  if (ids.length) await db.update(appAlertEvents).set({ resolvedAt: now, resolution, notifyAt: now }).where(and(inArray(appAlertEvents.id, ids), isNull(appAlertEvents.resolvedAt)));
 };
 
 // ── the rounds ────────────────────────────────────────────────────────────
@@ -294,13 +294,13 @@ async function trim(appId: string, now: Date): Promise<void> {
     db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(eq(appAlertEvents.appId, appId)).orderBy(sql`${appAlertEvents.firedAt} DESC, ${appAlertEvents.id} DESC`).offset(ALERTS.keep))));
 }
 
-/** The old ones, and those a delete of their app raced with. In batches, each found by an index. */
+/** The old ones, and those of deleted apps once their end is told. In batches, each found by an index. */
 export async function pruneAlerts(now = new Date()): Promise<number> {
   const old = new Date(now.getTime() - ALERTS.keepDays * 24 * 60 * MIN);
   let n = 0;
   for (const which of [
     and(settled, lt(appAlertEvents.firedAt, old)),
-    sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${apps.id} = ${appAlertEvents.appId} AND ${apps.deletedAt} IS NOT NULL)`,
+    and(isNull(appAlertEvents.notifyAt), sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${apps.id} = ${appAlertEvents.appId} AND ${apps.deletedAt} IS NOT NULL)`),
   ]) {
     for (;;) {
       const gone = await db.delete(appAlertEvents).where(inArray(appAlertEvents.id, db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(which).orderBy(appAlertEvents.firedAt).limit(ALERTS.pruneBatch))).returning({ id: appAlertEvents.id });
