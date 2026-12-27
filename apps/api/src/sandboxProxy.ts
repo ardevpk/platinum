@@ -446,8 +446,8 @@ const lookupAppTarget = (t: AppTarget, missKey?: string, not?: string): Promise<
 export type AppProbe =
   /** The app answered with this HTTP status. */
   | { kind: 'answered'; status: number }
-  /** The host edge reached the VM and nothing there answered on the port. */
-  | { kind: 'no_answer'; detail: string }
+  /** Nothing in the VM answered on the port. The edge cannot tell a refusal from a VM out of reach. `asked: false`: it had no VM to ask. */
+  | { kind: 'no_answer'; detail: string; asked?: false }
   /** This control plane could not reach the VM's host: says nothing about the app. */
   | { kind: 'unreachable'; detail: string };
 
@@ -465,21 +465,31 @@ export async function probeAppVm(sbxId: string, o: { port: number; path: string;
            s.deleted_at, h.metadata->'edgeTls' AS edge_tls
       FROM sandboxes s LEFT JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}` as any[];
   const route = rows[0] ? { ...appRouteOf(rows[0], o.port), publicHost: o.host } : null;
-  if (!route || route.deleted) return { kind: 'no_answer', detail: 'the VM no longer exists' };
+  if (!route || route.deleted) return { kind: 'no_answer', detail: 'the VM no longer exists', asked: false };
   if (!route.publicIp) return { kind: 'unreachable', detail: 'the VM has no host yet' };
   const path = encodeURI(decodeURISafe(o.path.startsWith('/') ? o.path : `/${o.path}`));
   const r = await askEdge(route, o.host, path, o.timeoutMs ?? 8000);
+  if (r.kind === 'refused') {
+    if (r.detail.startsWith('upstream-') && r.detail !== 'upstream-not-guest') return { kind: 'no_answer', detail: r.detail };
+    return NO_VM.includes(r.detail) ? { kind: 'no_answer', detail: r.detail, asked: false } : { kind: 'unreachable', detail: r.detail };
+  }
   if (r.kind !== 'timeout') return r;
   // Nothing came back in time: a hung app, or a hung edge? A port it does not
   // expose is refused by the edge itself, without dialling the guest.
   const edge = await askEdge({ ...route, exposedPorts: [], exposures: {} }, o.host, '/', 3000);
-  return edge.kind === 'no_answer'
+  return edge.kind === 'refused'
     ? { kind: 'no_answer', detail: `no response within ${Math.round((o.timeoutMs ?? 8000) / 1000)} s` }
     : { kind: 'unreachable', detail: 'the VM\'s host did not answer' };
 }
 
-/** One GET through `route`'s host edge, told apart by who answered it. */
-async function askEdge(route: RouteRow, publicHost: string, path: string, timeoutMs: number): Promise<AppProbe | { kind: 'timeout' }> {
+/**
+ * What the edge says when it finds no VM that runs. Any verdict but these, and an `upstream-` one (it dialled the guest
+ * and got nothing it could use), is about the edge itself: too busy, a route it could not check.
+ */
+const NO_VM = ['not-running', 'auto-resume-disabled', 'no-such-sandbox', 'sandbox-not-running'];
+
+/** One GET through `route`'s host edge, told apart by who answered it. `refused`: the edge itself, with its verdict. */
+async function askEdge(route: RouteRow, publicHost: string, path: string, timeoutMs: number): Promise<AppProbe | { kind: 'refused'; detail: string } | { kind: 'timeout' }> {
   const leg = edgeLeg(route, EDGE_PORT);
   if (leg.scheme === 'refused') return { kind: 'unreachable', detail: leg.reason };
   const headers: Record<string, string> = {
@@ -506,7 +516,7 @@ async function askEdge(route: RouteRow, publicHost: string, path: string, timeou
     void res.body?.cancel().catch(() => {});
     if (guestAnswered) return { kind: 'answered', status: res.status };
     const verdict = res.headers.get(EDGE_VERDICT_HEADER);
-    if (verdict && verdict !== 'route-lookup-unavailable') return { kind: 'no_answer', detail: verdict };
+    if (verdict && verdict !== 'route-lookup-unavailable') return { kind: 'refused', detail: verdict };
     if (signal.aborted && timing.connectedAt !== undefined) return { kind: 'timeout' };
     return { kind: 'unreachable', detail: verdict ?? `the host answered ${res.status}` };
   } catch (e: any) {
