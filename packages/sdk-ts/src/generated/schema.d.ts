@@ -960,6 +960,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/gpu/capacity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GpuCapacity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/models": {
         parameters: {
             query?: never;
@@ -3933,7 +3949,7 @@ export interface components {
             sandbox_id: string | null;
             /** @description The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`. */
             event_type: string;
-            /** @description The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind. */
+            /** @description The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind. */
             size_class: string | null;
             /** @description Units of size_class. GiB-hours for `volume.storage`. */
             quantity: number;
@@ -4228,6 +4244,8 @@ export interface components {
             gpus?: number;
             /** @description The gpu_type it was created with, kept for every later start; null = any model, or no GPU. */
             gpuType?: string | null;
+            /** @description The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models. */
+            gpu_model?: string | null;
             /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
@@ -4364,6 +4382,25 @@ export interface components {
             gpuAvailable?: boolean;
             /** @description The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it. */
             api_url?: string;
+        };
+        /** @description GPUs a sandbox can be placed on in this region now. */
+        GpuCapacity: {
+            gpuTotal: number;
+            gpuAllocated: number;
+            gpuFree: number;
+            models: {
+                /** @description What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one. */
+                type: string;
+                total: number;
+                allocated: number;
+                free: number;
+                /** @description USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max. */
+                price_usd_hour: number | null;
+                /** @description The lowest price of a board of this type. */
+                price_usd_hour_min: number;
+                /** @description The highest price of a board of this type. */
+                price_usd_hour_max: number;
+            }[];
         };
         TemplateInfo: {
             id: string;
@@ -9370,6 +9407,33 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GpuCapacity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GpuCapacity"];
+                };
             };
             /** @description Unauthorized */
             401: {

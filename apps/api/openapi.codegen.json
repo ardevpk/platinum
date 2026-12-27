@@ -3304,7 +3304,7 @@
               "string",
               "null"
             ],
-            "description": "The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind."
+            "description": "The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind."
           },
           "quantity": {
             "type": "number",
@@ -4268,6 +4268,13 @@
             ],
             "description": "The gpu_type it was created with, kept for every later start; null = any model, or no GPU."
           },
+          "gpu_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models."
+          },
           "runtime": {
             "type": "string",
             "description": "Execution backend; one of GET /v1/runtimes. Default microvm."
@@ -4736,6 +4743,72 @@
         },
         "required": [
           "region"
+        ]
+      },
+      "GpuCapacity": {
+        "type": "object",
+        "description": "GPUs a sandbox can be placed on in this region now.",
+        "properties": {
+          "gpuTotal": {
+            "type": "integer"
+          },
+          "gpuAllocated": {
+            "type": "integer"
+          },
+          "gpuFree": {
+            "type": "integer"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "description": "What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one."
+                },
+                "total": {
+                  "type": "integer"
+                },
+                "allocated": {
+                  "type": "integer"
+                },
+                "free": {
+                  "type": "integer"
+                },
+                "price_usd_hour": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "description": "USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max."
+                },
+                "price_usd_hour_min": {
+                  "type": "number",
+                  "description": "The lowest price of a board of this type."
+                },
+                "price_usd_hour_max": {
+                  "type": "number",
+                  "description": "The highest price of a board of this type."
+                }
+              },
+              "required": [
+                "type",
+                "total",
+                "allocated",
+                "free",
+                "price_usd_hour",
+                "price_usd_hour_min",
+                "price_usd_hour_max"
+              ]
+            }
+          }
+        },
+        "required": [
+          "gpuTotal",
+          "gpuAllocated",
+          "gpuFree",
+          "models"
         ]
       },
       "TemplateInfo": {
@@ -14771,6 +14844,31 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/gpu/capacity": {
+      "get": {
+        "operationId": "getV1GpuCapacity",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GpuCapacity"
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"
