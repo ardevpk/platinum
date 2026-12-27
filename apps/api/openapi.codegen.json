@@ -12113,6 +12113,14 @@
                         ]
                       }
                     },
+                    "uncertain_before": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were."
+                    },
                     "vms": {
                       "type": "array",
                       "description": "At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too.",
@@ -12148,6 +12156,7 @@
                     "buckets",
                     "total",
                     "missing",
+                    "uncertain_before",
                     "vms"
                   ]
                 }
@@ -12609,6 +12618,14 @@
                         ]
                       }
                     },
+                    "uncertain_before": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were."
+                    },
                     "capped": {
                       "type": "array",
                       "description": "Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.",
@@ -12643,6 +12660,7 @@
                     "total",
                     "releases",
                     "missing",
+                    "uncertain_before",
                     "capped"
                   ]
                 }
