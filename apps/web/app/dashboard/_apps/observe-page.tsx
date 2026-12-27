@@ -10,9 +10,12 @@ import { ArrowLeft, X } from '@phosphor-icons/react';
 import { Button, Segmented } from '@/components/ui/button';
 import { fmtSpan, NO_FILTER, RANGES, rangeBackTo, ranDuring, vmName, type LogFilter, type LogLine, type Range, type Span } from '@/lib/appObserve';
 import { runsInVm, type App, type Deployment } from '@/lib/apps';
-import { ObserveCharts, useRequests, useUsage } from './observe-charts';
+import { ANY_TRACE, type Trace } from '@/lib/appTraces';
+import { EVERY, ObserveCharts, useRequests, useUsage } from './observe-charts';
 import { ObserveLogs, useLogSearch } from './observe-logs';
-import { Traces } from './trace-list';
+import { TraceDrawer } from './trace-drawer';
+import { slowDots, Traces } from './trace-list';
+import { useTraces } from './use-traces';
 import './observe.css';
 
 export function ObservePage({ app, only, vmLog }: { app: App; only: boolean; vmLog: ReactNode }) {
@@ -46,6 +49,8 @@ function useLogView(app: App, { base: _, pick: __, clear: ___, span, ...view }: 
 function Observed({ app, only, view, vmLog, onVmLog }: { app: App; only: boolean; view: ReturnType<typeof useView>; vmLog: ReactNode; onVmLog: () => void }) {
   const log = useLogView(app, view), { range, span, filter, pick } = view;
   const requests = useRequests(app.id, range, filter.vm, !only), usage = useUsage(app, range, filter.vm, !only);
+  const [trace, setTrace] = useState<Trace | null>(null);
+  const slowest = useTraces(app.id, only ? null : { filter: { ...ANY_TRACE, vm: filter.vm }, range, span: null }, EVERY[range]);
 
   const unsaved = log.search.problem?.kind === 'off' && !log.search.page;
   if (unsaved && requests.off && (only || usage.off)) return vmLog;
@@ -55,8 +60,9 @@ function Observed({ app, only, view, vmLog, onVmLog }: { app: App; only: boolean
         {span && <Chip clear="Clear the picked time" onClear={view.clear}>{fmtSpan(span, Date.now())}</Chip>}
         {filter.vm && !only && <Chip clear="Show every VM" onClear={() => view.onFilter({ ...filter, vm: '' })}>VM {vmName(filter.vm)}</Chip>}
       </Bar>
-      <ObserveCharts app={app} requests={requests} usage={usage} range={range} vm={filter.vm} picked={span} onPick={unsaved ? undefined : pick} />
-      {!only && <Traces app={app} range={range} span={span} vm={filter.vm} onRange={view.onRange} onLogs={(f, during) => { view.onFilter({ ...NO_FILTER, ...f }); pick(during); }} />}
+      <ObserveCharts app={app} requests={requests} usage={usage} slow={slowDots(slowest, setTrace)} range={range} vm={filter.vm} picked={span} onPick={unsaved ? undefined : pick} />
+      {!only && <Traces app={app} slowest={slowest} range={range} span={span} vm={filter.vm} onRange={view.onRange} onOpen={setTrace} />}
+      <TraceDrawer app={app} t={trace} onClose={() => setTrace(null)} onLogs={(f, during) => { view.onFilter({ ...NO_FILTER, ...f }); pick(during); }} />
       {unsaved ? vmLog : <ObserveLogs app={app} only={only} noted={requests.data?.unsure} {...log} onVmLog={onVmLog} />}
     </div>
   );

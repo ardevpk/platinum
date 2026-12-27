@@ -9,11 +9,11 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/feedback';
 import { axisTop, cappedAt, fmtBytes, fmtMs, mayBeLow, RANGES, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
 import { metricPoints, type App, type Point } from '@/lib/apps';
-import { Chart } from './chart';
+import { Chart, type Dot } from './chart';
 import { UsagePlots } from './usage-charts';
 import { useSaved } from './use-saved';
 
-const EVERY: Record<Range, number> = { '1h': 30_000, '6h': 60_000, '24h': 120_000, '7d': 600_000, '30d': 600_000 };
+export const EVERY: Record<Range, number> = { '1h': 30_000, '6h': 60_000, '24h': 120_000, '7d': 600_000, '30d': 600_000 };
 const OVER: Record<Range, string> = { '1h': 'last hour', '6h': 'last 6 hours', '24h': 'last 24 hours', '7d': 'last 7 days', '30d': 'last 30 days' };
 
 /** With `on` false nothing is asked. `off`: this API has no such numbers. */
@@ -36,18 +36,18 @@ type Read<T> = { data?: T; asking: boolean; problem: Problem | null; reload: () 
 type Over = { range: Range; vm?: string; picked?: Span | null; onPick?: (s: Span) => void };
 type Shared = Over & { at: number | null; onAt: (t: number | null) => void };
 
-export function ObserveCharts({ app, requests, usage, ...over }: { app: App; requests: Read<Visits>; usage?: Read<Usage> } & Over) {
+export function ObserveCharts({ app, requests, usage, slow, ...over }: { app: App; requests: Read<Visits>; usage?: Read<Usage>; /** The slowest requests that can be opened. */ slow?: Dot[] } & Over) {
   const [at, onAt] = useState<number | null>(null);
   return (
     <>
       {/* A static site has nothing else here: it says why, and comes back by itself when the API can answer. */}
-      {(!requests.off || !usage) && <RequestCharts {...requests} {...over} at={at} onAt={onAt} />}
+      {(!requests.off || !usage) && <RequestCharts {...requests} {...over} slow={slow} at={at} onAt={onAt} />}
       {usage && !usage.off && <Resources app={app} {...usage} {...over} at={at} onAt={onAt} releases={requests.data?.releases} />}
     </>
   );
 }
 
-function RequestCharts({ data, asking, problem, reload, range, vm, picked, onPick, at, onAt }: Read<Visits> & Shared) {
+function RequestCharts({ data, asking, problem, reload, range, vm, slow, picked, onPick, at, onAt }: Read<Visits> & Shared & { slow?: Dot[] }) {
   if (!data) {
     if (asking) return <section aria-label="Requests" aria-busy><Skeleton height={236} /><div className="ob-charts"><Skeleton height={168} /><Skeleton height={168} /><Skeleton height={168} /></div></section>;
     return <section aria-label="Requests"><Unread problem={problem} what="Requests" reload={reload} /></section>;
@@ -60,7 +60,7 @@ function RequestCharts({ data, asking, problem, reload, range, vm, picked, onPic
   const counted = now && points.length > 1 && now.t + data.step > to ? points.slice(0, -1) : points;
   return (
     <section aria-label="Requests" className="ob-requests">
-      <Chart {...shared} named label="Latency" fmt={fmtMs} max={axisTop(most(points, (p) => p.p95, (p) => p.p99), 100)} whole={{ values: [total.p95, null, null] }}
+      <Chart {...shared} named dots={slow && { label: 'Slow requests', all: slow }} label="Latency" fmt={fmtMs} max={axisTop(most(points, (p) => p.p95, (p) => p.p99), 100)} whole={{ values: [total.p95, null, null] }}
         series={[{ label: 'p95', value: (p) => p.p95 }, { label: 'p50', look: 'quiet', value: (p) => p.p50 }, { label: 'p99', look: 'dashed', value: (p) => p.p99 }]} />
       <div className="ob-charts">
         <Chart {...shared} points={counted} label="Requests" fmt={many} max={axisTop(most(counted, came), 10)} whole={{ values: [unknown ? null : total.requests] }}

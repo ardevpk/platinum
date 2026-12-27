@@ -9,20 +9,28 @@ import { Button, Segmented } from '@/components/ui/button';
 import { CodeTabs, type CodeTab } from '@/components/ui/code-tabs';
 import { Skeleton, Status } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
-import { cappedAt, fmtAt, rangeBackTo, RANGES, vmName, type LogFilter, type Range, type Span } from '@/lib/appObserve';
+import { cappedAt, fmtAt, rangeBackTo, RANGES, vmName, type Range, type Span } from '@/lib/appObserve';
 import { ANY_TRACE, fmtTook, INCOMPLETE, sampledAt, SLOW_MS, tracesFiltered, type Trace, type TraceFilter } from '@/lib/appTraces';
 import type { App } from '@/lib/apps';
-import { TraceDrawer } from './trace-drawer';
-import { gaveUp, useTraces } from './use-traces';
+import type { Dot } from './chart';
+import { gaveUp, useTraces, type Traced } from './use-traces';
 import './traces.css';
 
 /** Rows at first, and with each Show more. The first are few: the logs are under them. */
 const ROWS = 10, MORE = 25;
 
-export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; range: Range; span: Span | null; vm: string; onRange: (r: Range) => void; onLogs: (f: Partial<LogFilter>, during: Span) => void }) {
-  const [open, setOpen] = useState<Trace | null>(null);
+/** The slow ones of the `slowest`, for the latency chart. Those of another app, time or VM are gone at once. */
+export function slowDots({ top }: Traced, onOpen: (t: Trace) => void): Dot[] {
+  const slow = top?.traces.filter((t) => t.ms != null && t.ms >= SLOW_MS) ?? [];
+  // The slowest is the last: on top.
+  return slow.map((t) => ({ key: t.key, t: t.t, v: t.ms!, label: `${fmtTook(t.ms!)}, ${t.title || 'Unknown request'}, ${fmtAt(t.t, Date.now(), true)}`, onOpen: () => onOpen(t) })).reverse();
+}
+
+/** `slowest` is what the list shows until it is asked for something else: the page has read it once, for the chart too. */
+export function Traces({ app, slowest, range, span, vm, onRange, onOpen }: { app: App; slowest: Traced; range: Range; span: Span | null; vm: string; onRange: (r: Range) => void; onOpen: (t: Trace) => void }) {
   const [filter, setFilter] = useState<TraceFilter>(ANY_TRACE);
-  const { key, page, problem, waiting, asking, further, more, refresh } = useTraces(app.id, { filter: { ...filter, vm }, range, span });
+  const other = !!span || tracesFiltered(filter) || filter.sort !== ANY_TRACE.sort, asked = useTraces(app.id, other ? { filter: { ...filter, vm }, range, span } : null);
+  const { key, page, problem, waiting, asking, further, more, refresh } = other ? asked : slowest;
   const [grown, setGrown] = useState({ key, rows: ROWS }), rows = grown.key === key ? grown.rows : ROWS;
   const set = (f: Partial<TraceFilter>) => setFilter({ ...filter, ...f });
   // The last answer, until the next is here: how long the list was, and the routes there are to pick from.
@@ -58,7 +66,7 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
       {!!page?.capped.length && <p className="tr-note ob-skipped tabular-nums">The daily limit was used up {cappedAt(page.capped, now)}. Requests of that time can be missing.</p>}
       {(!!page?.sampled.length || early) && <p className="tr-note tabular-nums">{page!.sampled.length > 0 && <span>{sampledAt(page!.sampled, now)}</span>}{early && <span>Kept since {fmtAt(page!.keptSince!, now)}</span>}</p>}
       {traces.length > 0 && <ul className="ap-rows" aria-busy={asking} data-days={now - from > 20 * 3_600_000 || undefined}>
-        {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} onOpen={setOpen} />)}
+        {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} onOpen={onOpen} />)}
       </ul>}
       {!page && asking && !problem && <ul className="ap-rows" aria-busy aria-label="Loading the requests">{Array.from({ length: Math.min(ROWS, last?.traces.length || 1) }, (_, i) => <li key={i} className="ap-row tr-wait"><Skeleton height={12} width={`${64 - (i % 4) * 11}%`} /></li>)}</ul>}
       {!traces.length && page && !asking && (page.sends && never ? <Setup port={app.port} /> : <div className="ob-none tr-none">
@@ -67,7 +75,6 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
           : page.sends && (span || RANGES[all] > RANGES[range]) && <Button size="sm" onClick={() => onRange(all)}>Show everything kept</Button>}
       </div>)}
       {(found.length > rows || (traces.length > 0 && page?.older)) && <Button size="sm" className="tr-more" loading={further} disabled={asking || waiting} onClick={() => { setGrown({ key, rows: rows + MORE }); if (rows + MORE > found.length) more(); }}>Show more</Button>}
-      <TraceDrawer app={app} t={open} onClose={() => setOpen(null)} onLogs={onLogs} />
     </section>
   );
 }

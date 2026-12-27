@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { act, type ReactNode } from 'react';
+import { Chart } from '../app/dashboard/_apps/chart';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
 import { Request } from '../app/dashboard/_apps/trace-drawer';
@@ -23,11 +24,12 @@ const refused = (status: number, code = '') => Object.assign(new Error(code), { 
 const q = (p: string) => Object.fromEntries(new URL(p, 'http://x').searchParams);
 
 function Saved({ children }: { children: ReactNode }) { return <AppsProvider value={{ ...useApps(), telemetry: true }}>{children}</AppsProvider>; }
-async function open(traces: (q: Record<string, string>, signal?: AbortSignal) => any, run: (p: Page & { asked: Array<Record<string, string>>; rows: () => string[]; list: () => any; pick: (label: string, value: string) => Promise<void> }) => Promise<void>, app = APP, tab: 'observability' | 'logs' = 'observability') {
+async function open(traces: (q: Record<string, string>, signal?: AbortSignal) => any, run: (p: Page & { asked: Array<Record<string, string>>; rows: () => string[]; list: () => any; pick: (label: string, value: string) => Promise<void> }) => Promise<void>, app = APP, tab: 'observability' | 'logs' = 'observability', visits?: any) {
   const asked: Array<Record<string, string>> = [];
   const get = async (path: string, o?: { signal?: AbortSignal }) => {
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1') return app;
+    if (u.pathname.endsWith('/requests') && visits) return visits;
     if (u.pathname === '/v1/apps/app_1/traces') { asked.push(q(path)); return traces(q(path), o?.signal); }
     return u.pathname.endsWith('/logs/search') ? { lines: [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: [] } : [];
   };
@@ -108,6 +110,105 @@ test('the VM picked for the page is theirs too, and the view of the logs alone a
     await press(/Show every VM/); assert.equal(asked.at(-1)!.vm, undefined);
   }, { ...APP, vms: [...APP.vms!, { id: `${VM}2`, state: 'running' }] } as App);
   await open(() => page([req(1)]), async ({ asked, list }) => assert.deepEqual([list(), asked.length], [null, 0]), APP, 'logs');
+});
+
+const VISITS = { from: iso(NOW - 3_600_000), to: iso(NOW), step_s: 60, total: {}, releases: [], points: [{ t: iso(NOW - 600_000), requests: 9, p50_ms: 40, p95_ms: 900, p99_ms: 1900 }] };
+const TWO = { ...APP, vms: [...APP.vms!, { id: `${VM}2`, state: 'running' }] } as App;
+
+test('the slowest requests are read once, for the list and for the dots on the latency chart', async () => {
+  const other = held();
+  await open((p) => (p.vm ? other.promise : page([req(40, { t: iso(NOW - 7_200_000) }), req(31), req(12), req(1)])), async ({ node, asked, pick, rows, settle, polls }) => {
+    const dots = () => [...node.querySelectorAll('.ap-spot')] as any[];
+    assert.deepEqual(dots().map((d) => [d.getAttribute('aria-label').split(', ').slice(0, 2).join(' '), d.hasAttribute('data-over')]), [['1.20 s GET /r12', false], ['3.10 s GET /r31', true]], 'the slowest on top, none from outside the chart, none that was quick; one the axis does not reach says so');
+    assert.equal(node.querySelectorAll('.ap-chart')[0].contains(dots()[0]), true); assert.match(node.querySelector('.ap-chart figcaption').textContent, /Slow requests/);
+    assert.deepEqual([asked.length, asked[0].min_ms, asked[0].sort, asked[0].limit, rows().length], [1, undefined, 'slow', '50', 4]);
+    await act(async () => polls.splice(0).forEach((f) => f())); await settle(); assert.equal(asked.length, 2, 'and read again, for both');
+    const read = node.querySelector('.ap-chart-t'); assert.equal(read.hasAttribute('data-rest'), true);
+    await act(async () => dots()[0].focus()); assert.match(read.textContent, /1\.20 s, GET \/r12/); assert.equal(read.hasAttribute('data-rest'), false, 'under the chart, as a time is');
+    // Another VM: its dots are not known yet, and the old ones are not its own. The list has none either, and says that it is asking.
+    await pick('VM', VM); assert.deepEqual([dots().length, rows().length, node.querySelector('.tr .ap-rows').getAttribute('aria-busy'), asked.at(-1)!.vm], [0, 0, 'true', VM]);
+    await other.answer(page([req(12)])); assert.deepEqual([dots().length, rows().length], [1, 1]);
+  }, TWO, 'observability', VISITS);
+  await open(() => page([req(1)]), async ({ node }) => assert.doesNotMatch(node.querySelector('.ap-chart').textContent, /Slow requests/), APP, 'observability', VISITS);
+});
+
+test('the charts, what the VMs used, the requests and the logs are read two at a time, and all of them are read', async () => {
+  const under: Array<{ what: string; end: () => void }> = [], answers: Record<string, any> = {
+    requests: VISITS, traces: page([req(31), req(1)]), summary: { step_s: 60, buckets: [], vms: [] }, search: { lines: [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: [] },
+    metrics: { points: [2, 1].map((n) => ({ t: iso(NOW - n * 60_000), cpu_pct: 20, mem_mb: 100 })), step_s: 60, mem_limit_mb: 512 },
+  };
+  const get = async (path: string) => {
+    const what = new URL(path, 'http://x').pathname.split('/').pop()!;
+    if (what === 'app_1') return APP;
+    if (!answers[what]) return [];
+    await new Promise<void>((end) => under.push({ what, end })); return answers[what];
+  };
+  await mount({ get }, <Saved><AppPage route={{ page: 'app', id: 'app_1', tab: 'observability' }} /></Saved>, async ({ node, polls, settle }) => {
+    // Each round ends the read that began first, so that a third would be seen.
+    const all = async () => { const done: string[] = []; for (await settle(); under.length; await settle()) { assert.ok(under.length <= 2, under.map((r) => r.what).join()); const r = under.shift()!; done.push(r.what); await act(async () => r.end()); } return [...new Set(done)].sort(); };
+    assert.deepEqual(await all(), Object.keys(answers).sort());
+    assert.deepEqual([node.querySelectorAll('.ap-spot').length, node.querySelectorAll('.ob-usage .ap-chart').length, node.querySelectorAll('.tr-row').length], [1, 2, 2]);
+    await act(async () => polls.splice(0).forEach((f) => f())); assert.deepEqual((await all()).filter((w) => /traces|metrics|requests/.test(w)), ['metrics', 'requests', 'traces'], 'and when all are read again');
+  });
+});
+
+test('more under the list are no more dots', async () => {
+  await open((p) => page(Array.from({ length: 50 }, (_, i) => req((p.cursor ? 100 : 200) - i, { ms: 5000 })), { older: p.cursor ? null : 'c1' }), async ({ node, press, rows }) => {
+    for (let i = 0; i < 2; i++) await press(/^Show more$/);
+    assert.deepEqual([rows().length, node.querySelectorAll('.ap-spot').length], [60, 50]);
+  }, APP, 'observability', VISITS);
+});
+
+test('the dots go on being read under someone who goes on in the list, which stays as it is, behind a filter too', async () => {
+  let n = 0, under = 0, most = 0;
+  const first = () => { n++; return page([req(30 + n), req(5)], { older: 'c1' }); }, on = held();
+  await open(async (p) => {
+    if (p.cursor === 'c2') return on.promise;
+    most = Math.max(most, ++under); await null; under--;
+    return p.errors ? page([req(9)], { older: 'c3' }) : p.cursor ? page([req(2)], { older: 'c2' }) : first();
+  }, async ({ node, press, rows, polls, settle, asked }) => {
+    const dots = () => [...node.querySelectorAll('.ap-spot')].map((d: any) => d.getAttribute('aria-label').split(', ')[1]), names = () => rows().map((r) => r.split('|')[0].slice(4));
+    const later = async () => { await act(async () => polls.splice(0).forEach((f) => f())); await settle(); };
+    await later(); assert.deepEqual([dots(), names()], [['GET /r32'], ['/r32', '/r5']], 'both, as long as the list is the first page');
+    await press(/^Show more$/); await later(); assert.deepEqual([dots(), names()], [['GET /r33'], ['/r32', '/r5', '/r2']]);
+    await press(/^Show more$/); await later(); assert.deepEqual([dots(), names()], [['GET /r34'], ['/r32', '/r5', '/r2']], 'also while more is on its way');
+    await on.answer(page([req(1)])); assert.deepEqual(names(), ['/r32', '/r5', '/r2', '/r1']);
+    await act(async () => node.querySelector('input[name="traces-show"][value="errors"]').click());
+    await later(); assert.deepEqual([dots(), names()], [['GET /r35'], ['/r9']]);
+    await press(/^Show more$/); await later(); assert.equal(asked.filter((a) => a.errors).length, 2, 'the list with a filter is not read again by itself'); assert.deepEqual(dots(), ['GET /r36']);
+    await act(async () => node.querySelector('input[name="traces-show"][value="all"]').click()); assert.deepEqual(names(), ['/r32', '/r5', '/r2', '/r1']);
+    await press(/^Refresh the requests$/); assert.deepEqual([dots(), names()], [['GET /r37'], ['/r37', '/r5']]);
+    assert.ok(most <= 2);
+  }, APP, 'observability', VISITS);
+});
+
+test('a filter is the list\'s own question: the dots stay, and without it nothing is asked again', async () => {
+  const errors = held();
+  await open((p) => (p.errors ? errors.promise : page([req(31)])), async ({ node, asked, rows }) => {
+    const show = (v: string) => act(async () => node.querySelector(`input[name="traces-show"][value="${v}"]`).click());
+    await show('errors'); assert.deepEqual([rows(), node.querySelectorAll('.ap-spot').length], [[], 1], 'what no filter found is not what this one does');
+    await errors.answer(page([req(9)])); assert.deepEqual([rows(), node.querySelectorAll('.ap-spot').length, asked.length], [['GET /r9|200|900 ms'], 1, 2]);
+    await show('all'); assert.deepEqual([rows(), asked.length], [['GET /r31|200|3.10 s'], 2]);
+  }, APP, 'observability', VISITS);
+});
+
+test('a dot opens what it stands for, and is no part of picking a time', async () => {
+  const opened: string[] = [], picked: Span[] = [];
+  // The slowest is the last in the page; the arrow keys go by time.
+  const dots = { label: 'Slow', all: [['b', 5, 1], ['c', 9, 1.5], ['a', 5, 2]].map(([key, t, v]: any) => ({ key, t, v, label: `slow ${key}`, onOpen: () => opened.push(key) })) };
+  await mount({}, <Chart label="Latency" over="now" points={[{ t: 1 }]} from={0} to={10} max={2} series={[{ value: () => 1 }]} fmt={String} at={null} onAt={() => {}} onPick={(s) => picked.push(s)} dots={dots} />, async ({ node }) => {
+    const all = [...node.querySelectorAll('.ap-spot')] as any[], stops = () => all.filter((d) => d.tabIndex === 0).map((d) => d.getAttribute('aria-label'));
+    const press = (key: string) => act(async () => { node.ownerDocument.activeElement.dispatchEvent(new (globalThis as any).window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })); });
+    const on = () => [node.ownerDocument.activeElement.getAttribute('aria-label'), node.querySelector('.ap-chart-t').textContent];
+    assert.equal(node.querySelector('.ap-plot').contains(all[0]), false);
+    assert.deepEqual(stops(), ['slow c'], 'one stop for Tab: the newest');
+    await act(async () => all[1].focus()); assert.deepEqual(on(), ['slow c', 'slow c']);
+    await press('ArrowRight'); assert.deepEqual(on(), ['slow c', 'slow c']);
+    await press('ArrowLeft'); await press('ArrowLeft'); assert.deepEqual([on(), stops()], [['slow b', 'slow b'], ['slow b']], 'also where two are at one time');
+    await press('End'); await press('Home'); assert.deepEqual(on(), ['slow b', 'slow b']);
+    await act(async () => node.ownerDocument.activeElement.click()); assert.deepEqual([opened, picked], [['b'], []]);
+    await act(async () => node.ownerDocument.activeElement.blur()); assert.equal(node.querySelector('.ap-chart-t').textContent, 'Now');
+  });
 });
 
 test('nothing matches a filter: it can be cleared', async () => {
@@ -231,11 +332,17 @@ test('a busy API is asked again by the page\'s own queue, and by nobody after it
 
 test('new partial traces do not keep the page asking for ever; Refresh does it', async () => {
   let n = 0;
-  await open(() => page([req(++n, { t: iso(NOW), partial: true, name: null, route: null, status: null, ms: null })]), async ({ polls, settle, press }) => {
+  await open((p) => (p.errors ? page([req(++n, { t: iso(NOW), partial: true, name: null, route: null, status: null, ms: null })]) : page([])), async ({ node, polls, settle, press }) => {
+    await act(async () => node.querySelector('input[name="traces-show"][value="errors"]').click());
     for (let i = 0; i < 10; i++) { await act(async () => polls.splice(0).forEach((f) => f())); await settle(); }
     assert.equal(n, 4);
     await press(/^Refresh the requests$/); assert.equal(n, 5);
   });
+});
+
+test('the page stops asking by itself where the app cannot send traces', async () => {
+  const wait = async ({ polls, settle }: any) => { for (let i = 0; i < 3; i++) { await act(async () => polls.splice(0).forEach((f: any) => f())); await settle(); } };
+  await open(() => page([], { sends: false }), async (p) => { const n = p.asked.length; await wait(p); assert.equal(p.asked.length, n); });
 });
 
 test('a failure says so and can be tried again, and never hides the logs', async () => {
