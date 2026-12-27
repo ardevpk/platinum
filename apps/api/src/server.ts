@@ -1267,10 +1267,7 @@ mkdir -p /etc/platinum
 cp "$INSTALL_DIR/VERSION" /etc/platinum/install-version
 echo "[install] version: \$(sed -n '1p' /etc/platinum/install-version)"
 
-# host-agent goes to /usr/local/bin — outside the XFS mount, install it now.
-install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
-echo "[install] host-agent installed at /usr/local/bin/host-agent"
-# pt-volfs: the agent probes it at startup and a host without it reports no
+# pt-volfs, outside the XFS mount: the agent probes it at startup and a host without it reports no
 # volume support, so the CP never places a sandbox with a volume here.
 if [ -s "$INSTALL_DIR/bin/pt-volfs" ]; then
   install -m 0755 "$INSTALL_DIR/bin/pt-volfs" /usr/local/bin/pt-volfs
@@ -1422,6 +1419,18 @@ fi
 # routinely lose it via git/rsync/tar permission quirks.
 stage "5/10 hardening verify (lenient)"
 PT_VERIFY_LENIENT=1 PT_VERIFY_ROLE=sandbox bash infra/02-verify.sh || true
+# GPU hosts: the image the host-agent clears GPU memory with between tenants. On
+# this host, because it holds NVIDIA's driver, and after the guest kernel, which
+# the driver must match. The agent offers no GPU without it, so no image, no host.
+if [ "\$PT_GPU_PREP" = 1 ]; then
+  stage "5b/10 GPU memory scrub image (takes some minutes)"
+  bash infra/gpu-scrub/build-image.sh
+fi
+# After that image, which this agent alone runs: on a host that is installed again
+# the unit restarts whatever is here (Restart=always), and one that could not have
+# the image keeps the agent it had.
+install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
+echo "[install] host-agent installed at /usr/local/bin/host-agent"
 
 ${vsockStage}# Per-host env. The bootstrap token doubles as the long-lived ADMIN_TOKEN
 # the host-agent uses to call the CP — rotate it via /v1/admin/hosts later
