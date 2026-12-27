@@ -253,7 +253,10 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
   // a corpse would make a live app on the same slug refuse to route, taking
   // down the one tenant who did nothing wrong. Refusing on a genuine two-live-
   // claimant tie is the security property; refusing because of a dead row is
-  // just an outage.
+  // just an outage. Where nobody serves, an app that should has a row too, with
+  // no VM in it, and its address says 503.
+  const serving = rows.filter((r: any) => r.sbx_id || r.site_id);
+  if (serving.length) rows = serving;
   if (rows.some((r: any) => r.app_id !== rows[0].app_id)) {
     console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by more than one app; routing nowhere until it is resolved`);
     cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
@@ -291,7 +294,7 @@ function overVms(all: (RouteRow & { well: boolean })[]): RouteRow | null {
 // has not stopped it; /resume asks the app again (apps/sleep.ts), and its credit.
 function appRouteOf(r: any, port: number): RouteRow {
   return {
-    sbxId: r.sbx_id,
+    sbxId: r.sbx_id ?? '',
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
@@ -525,6 +528,7 @@ export function matchProxyHost(hostHeader: string): boolean {
 // and a slightly stale answer just means one extra round-trip on the next
 // req when the cache flushes.
 type RouteRow = {
+  /** App routes: '' for a static site, and for an app that has no VM now. */
   sbxId: string; publicIp: string | null; state: string | null;
   internalIp: string | null; orgId: string; userId: string | null;
   internalOrg: boolean;
@@ -952,10 +956,10 @@ function notFound(reason: string, status = 404, message = 'This sandbox URL is n
 }
 
 /**
- * A host's edge says that the VM of an app is not there: it stopped or went and this visit did not wake it, or nothing
- * in it answers on the app's port. The monitor looks for that every few seconds and brings it back (apps/monitor.ts),
- * or its owner has to act, for one who is out of credit. Either way the address is right and the app is down: no 404,
- * which clients and search engines would take for the last word.
+ * The VM of an app is not there. Its route has none, or its host's edge says so: it stopped or went and this visit did
+ * not wake it, or nothing in it answers on the app's port. The monitor looks for that every few seconds and brings it
+ * back (apps/monitor.ts), or its owner has to act, for one who is out of credit. Either way the address is right and the
+ * app is down: no 404, which clients and search engines would take for the last word.
  */
 const APP_VM_GONE: ReadonlySet<string> = new Set(['auto-resume-disabled', 'not-running', 'no-such-sandbox', 'upstream-unreachable']);
 function appVmGone(verdict: string): Response {
@@ -1204,6 +1208,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
   if (access.kind === 'respond') return { kind: 'response', response: access.response };
   if (route.stopped)   return { kind: 'response', response: notFound('app-stopped', 503, 'This app is stopped.') };
   if (route.staticSite) return { kind: 'response', response: notFound('static-site-no-websocket', 400, 'This app serves static files only.') };
+  if (!route.sbxId)    return { kind: 'response', response: appVmGone('no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId, early);
@@ -1978,6 +1983,7 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
         return overloaded(e);
       });
   }
+  if (!route.sbxId)       return appVmGone('no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   marks.denial = performance.now();
