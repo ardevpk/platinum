@@ -90,7 +90,7 @@ import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, mountLandedStatements, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
-import { completePipelinedSnapshotEnabled } from '../config';
+import { completePipelinedSnapshotEnabled, completeCrossProcessEnabled } from '../config';
 import { takeSnapshotCapture, type SnapshotCaptureHint } from '../snapshotCaptureHint';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
@@ -137,6 +137,7 @@ const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
 // prime from it (flags.exec_route_prime, on in Prod), and an import() per report cost CPU (importOnce.ts).
 const sandboxesModule = importOnce(() => import('./sandboxes'));
 // The webhook emitter, imported once: every running report fires sandbox.state_updated from it.
+const dbWakeModule = importOnce(() => import('../dbWake'));
 const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));
 // flags.exec_route_prime: the running row's host address and region, for the
 // transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
@@ -1187,12 +1188,14 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
  * only once: the entry is taken here. Anything else (another op's report, a boot sent elsewhere, a duplicate
  * or late completion) is never tried, so it pays neither the batch's round trip nor its row lock.
  */
-function oneTripWanted(sandboxId: string, commandId: string): boolean {
+function oneTripWanted(sandboxId: string, commandId: string): { orgId: string; peer: boolean } | null {
   const hint = takeBootHint(sandboxId, commandId);
-  if (!hint || !completePipelinedEnabled(hint.orgId)) return false;
+  if (!hint || !completePipelinedEnabled(hint.orgId)) return null;
+  // A boot another process noted (flags.complete_cross_process): only while its org still has that setting.
+  if (hint.peer && !completeCrossProcessEnabled(hint.orgId)) return null;
   // A clone's report also needs the clone setting now, not only when its boot was noted: switching it off
   // stops the clones already in flight too (hosts.complete_pipelined_clone).
-  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId);
+  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId) ? { orgId: hint.orgId, peer: !!hint.peer } : null;
 }
 
 /** The ops whose running report may complete in one round trip. sandbox.clone: POST /:id/clone and
@@ -1235,9 +1238,24 @@ export function oneTripCompletionEligible(body: CompleteBodyT, hotResume = false
  * The one-trip completion (see above). Answers the host's response, or null when the completion must go
  * through the ordinary path (nothing was kept).
  */
-async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBodyT): Promise<Response | null> {
+async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBodyT, peerHintOrgId?: string): Promise<Response | null> {
   const u = body.sandboxStateUpdate!;
   const sbxId = u.sandboxId;
+  // flags.complete_cross_process, a boot ANOTHER process sent (a peer's hint, bootOrgHint.ts): its waiter is there, so
+  // the other processes hear this completion's events from a NOTIFY in its own transaction, delivered at its COMMIT
+  // and only with a transition that landed, instead of a NOTIFY behind it queued on this process's request pool. Only
+  // while this process sends sandbox events at all (flags.sandbox_events_db_wake). A report of a boot this process
+  // sent wakes its waiter in process, and its peers as before: no transaction of it carries a NOTIFY (one that does
+  // holds Postgres's notify lock through its COMMIT, one at a time across the database).
+  // dbWake is loaded only here, on a peer's report: it holds the listener's client (several hosts.ts tests mock db/client).
+  let peerText: string | null = null;
+  let wake: Awaited<ReturnType<typeof dbWakeModule>> | null = null;
+  try {
+    if (peerHintOrgId && completeCrossProcessEnabled(peerHintOrgId) && cfgBool(K.SANDBOX_EVENTS_DB_WAKE)) {
+      wake = await dbWakeModule();
+      peerText = wake.peerEventNotifyText([`cmd:${body.commandId}`, `sbx:${sbxId}`]);
+    }
+  } catch { peerText = null; }
   // One instant for the finalize, so the transition and the audit row can tell that THIS completion's
   // finalize wrote the command row (as the attach's landedIf does).
   const finishedAt = new Date();
@@ -1326,6 +1344,8 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
         tx.update(sandboxes).set(upd).where(and(
           eq(sandboxes.id, sbxId),
           eq(sandboxes.hostId, hostId),
+          // A peer's hint names the org it was sent for: only that org's row (the payload is not taken on its word).
+          ...(peerHintOrgId ? [eq(sandboxes.orgId, peerHintOrgId)] : []),
           sql`${sandboxes.deletedAt} IS NULL`,
           inArray(sandboxes.state, hostReportFromStates('running') ?? []),
           landed,
@@ -1348,11 +1368,17 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
               AND current_setting('pt.complete_one_trip', true) = ${marker}`,
         sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.complete_one_trip', true), '') <> ${marker}`, sql`hc.id`)} AS refused
               FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
+        // Behind the refusal, and only when the transition landed (a command with no row reads no row for the
+        // refusal to refuse on): delivered by that COMMIT, never otherwise.
+        ...(peerText && wake ? [sql`SELECT pg_notify(${wake.SANDBOX_EVENT_CHANNEL}::text, ${peerText}::text) AS told
+                              WHERE current_setting('pt.complete_one_trip', true) = ${marker}`] : []),
       ], { commit: true });
     });
   } catch (e) {
     settlePrime?.(undefined);
-    if (refusalDetail(e) === null) throw e;
+    // A full notify queue refuses the COMMIT of a transaction that notifies (54000): nothing was kept, and the ordinary
+    // path, which notifies after its own commit, takes the report.
+    if (refusalDetail(e) === null && !(peerText && (e as any)?.code === '54000')) throw e;
     oneTripCompletionCounts.fellBack++;
     return null;
   }
@@ -1391,9 +1417,11 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
     }
   }
 
-  // After the COMMIT: what the ordinary path does after its own, in its order.
-  notifyCommand(body.commandId, finalizedRow);
-  notifySandbox(sbxId, { ...appliedStateRow, ...(committedLastStart !== undefined ? { lastStart: committedLastStart } : {}) });
+  // After the COMMIT: what the ordinary path does after its own, in its order. The other processes heard both events
+  // at that COMMIT already when its batch carried them (peerText).
+  if (peerText && wake) wake.bootHintStats.eventsInCommit++;
+  notifyCommand(body.commandId, finalizedRow, { peersTold: !!peerText });
+  notifySandbox(sbxId, { ...appliedStateRow, ...(committedLastStart !== undefined ? { lastStart: committedLastStart } : {}) }, { peersTold: !!peerText });
   if (lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
   if (appliedStateRow.pendingPolicy) void import('./secrets').then((m) => m.settlePendingPolicy(sbxId));
   if (hasMounts) void onVolCommandComplete(finalizedRow as any, body, { sandboxId: sbxId, state: appliedStateRow.state });
@@ -4464,8 +4492,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (completeRunningInOneTrip). Null: nothing was kept, and the ordinary path below takes it.
     const hotResume = (body.result as any)?.hotPause === true && !!body.sandboxStateUpdate?.sandboxId
       && bootHintIsHot(body.sandboxStateUpdate.sandboxId, body.commandId);
-    if (oneTripCompletionEligible(body, hotResume) && oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId)) {
-      const answered = await completeRunningInOneTrip(c, hostId, body);
+    const oneTrip = oneTripCompletionEligible(body, hotResume) ? oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId) : null;
+    if (oneTrip) {
+      const answered = await completeRunningInOneTrip(c, hostId, body, oneTrip.peer ? oneTrip.orgId : undefined);
       if (answered) return answered;
     }
     // hosts.complete_pipelined_snapshot: the done report of a user snapshot this control plane enqueued, in one
