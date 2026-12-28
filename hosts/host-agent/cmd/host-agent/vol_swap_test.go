@@ -281,10 +281,11 @@ func TestVolSwapFilesUnfinished(t *testing.T) {
 	}
 }
 
-// Two mounts got the file an unfinished swap left with a commit, and each
-// gives it its conflict copy name. The merge has one file in the end, and
-// nothing more to do.
-func TestTwoMountsSettleTheSameFile(t *testing.T) {
+// A commit that comes before the host has settled a file that an unfinished swap
+// left has it, under the name it has by then: it could be all there is of what a
+// program wrote. Two mounts get it so, and each gives it its conflict copy name.
+// The merge has one file in the end, and nothing more to do.
+func TestACommitBeforeTheSettlingKeepsTheFile(t *testing.T) {
 	ctx := context.Background()
 	const left, copied = ".pt-keep.0123456789abcdef.f (conflict 2026-12-27 1816).txt", "f (conflict 2026-12-27 1816).txt"
 	entry := func(p string, vid byte) *volimg.Entry {
@@ -294,11 +295,17 @@ func TestTwoMountsSettleTheSameFile(t *testing.T) {
 		}
 		return e
 	}
-	base := volHeadMap{"": entry("", 1), left: entry(left, 1)}
-	head := base
-	for _, vid := range []byte{2, 3} {
-		mine := volHeadMap{"": entry("", 1), copied: entry(copied, vid)}
-		changes := []volimg.Change{{Path: left, Del: true, B: base[left]}, {Path: copied, M: mine[copied]}}
+	empty, has := volHeadMap{"": entry("", 1)}, volHeadMap{"": entry("", 1), left: entry(left, 1)}
+	if ops := volDropTransient([]volimg.EntryOp{{Entry: has[left]}}); len(ops) != 1 {
+		t.Fatal("the commit's index does not have the file")
+	}
+	head := empty
+	for _, vid := range []byte{1, 2, 3} {
+		base, mine, changes := empty, has, []volimg.Change{{Path: left, M: has[left]}}
+		if vid > 1 {
+			base, mine = has, volHeadMap{"": entry("", 1), copied: entry(copied, vid)}
+			changes = []volimg.Change{{Path: left, Del: true, B: base[left]}, {Path: copied, M: mine[copied]}}
+		}
 		plan, err := volimg.PlanJobOpts(ctx, volimg.NewHeadView(head), base, mine, changes, "", volimg.PlanOpts{KeepBoth: true, SideVid: [16]byte{vid},
 			SameBytes: func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error) { return true, nil }})
 		if err != nil {
@@ -315,7 +322,9 @@ func TestTwoMountsSettleTheSameFile(t *testing.T) {
 				t.Errorf("action %+v", a)
 			}
 		}
-		head = next
+		if head = next; vid == 1 && (len(head) != 2 || head[left] == nil) {
+			t.Fatalf("head has %v, want %q", head, left)
+		}
 	}
 	if len(head) != 2 || head[copied] == nil {
 		t.Errorf("head has %v, want %q alone", head, copied)
@@ -445,6 +454,7 @@ type swapDrive struct {
 	rig        *settleRig
 	st         *volimg.MemStore
 	base, head vold.CommitRef // what the mount is at, and the drive
+	block      []byte         // the contents of its files, in every image
 }
 
 func newSwapDrive(t *testing.T, sbx, mount string) *swapDrive {
@@ -473,6 +483,25 @@ func (d *swapDrive) file(p string, vid byte, size uint64) *volimg.Entry {
 	return &volimg.Entry{Path: p, Type: volimg.TypeFile, Mode: 0o100644, Size: size, MtimeNs: 5_000_000_000, Vid: [16]byte{vid}}
 }
 
+// with is an entry whose content is b.
+func (d *swapDrive) with(p string, vid byte, b []byte) *volimg.Entry {
+	e := d.file(p, vid, uint64(len(b)))
+	n := (len(b) + 4095) &^ 4095
+	e.Extents = []volimg.Extent{{ImageOff: uint64(len(d.block)), Len: uint64(n)}}
+	d.block = append(append(d.block, b...), make([]byte, n-len(b))...)
+	return e
+}
+
+// here writes the file of an entry in the guest, as the entry then has it.
+func (d *swapDrive) here(e *volimg.Entry, b []byte) *volimg.Entry {
+	if err := os.WriteFile(filepath.Join(d.root, e.Path), b, 0o644); err != nil {
+		d.t.Fatal(err)
+	}
+	s := swapStamp(d.t, filepath.Join(d.root, e.Path))
+	e.Ino, e.MtimeNs, e.CtimeNs = s.Ino, s.MtimeNs, s.CtimeNs
+	return e
+}
+
 // has makes a file in the guest, and is its entry as committed.
 func (d *swapDrive) has(p string) *volimg.Entry {
 	if err := os.WriteFile(filepath.Join(d.root, p), []byte("old"), 0o644); err != nil {
@@ -498,7 +527,15 @@ func (d *swapDrive) commit(id string, entries ...*volimg.Entry) vold.CommitRef {
 	if err := volimg.SaveIndex(ctx, d.st, dir, x); err != nil {
 		d.t.Fatal(err)
 	}
-	if ref.ImageSha, err = volimg.SaveImage(ctx, d.st, "org_settle", dir, volimg.NewEmptyMap(ref.SizeBytes, volimg.FSInfo{}), nil); err != nil {
+	img := volimg.NewEmptyMap(ref.SizeBytes, volimg.FSInfo{})
+	if len(d.block) > 0 {
+		sha, _, err := d.st.Put(ctx, "org_settle", append(d.block, make([]byte, volimg.BlockSize-len(d.block))...))
+		if err != nil {
+			d.t.Fatal(err)
+		}
+		img, _ = img.With(map[int64]string{0: sha})
+	}
+	if ref.ImageSha, err = volimg.SaveImage(ctx, d.st, "org_settle", dir, img, nil); err != nil {
 		d.t.Fatal(err)
 	}
 	return vold.CommitRef{CommitID: ref.CommitID, ImageSha: ref.ImageSha, IndexSha: ref.IndexSha, SizeBytes: ref.SizeBytes}

@@ -240,9 +240,10 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		return "deriving", true
 	case errors.Is(err, errVolSyncStalled):
 		// A wait before the apply (the commit's merge, the hold behind a
-		// commit in flight, a head read) outlasted its budget: the control
-		// plane or a merge stalled. Nothing was applied, so the host tries
-		// again itself, backing off (and the minute reconcile backs that up).
+		// commit in flight, a head read, the guest's agent) outlasted its
+		// budget: the control plane, a merge or the guest stalled. Nothing
+		// was applied, so the host tries again itself, backing off (and the
+		// minute reconcile backs that up).
 		return "stalled", true
 	case errors.Is(err, errVolHeadBusy):
 		// The CP was stalled or shedding load past the head read's budget.
@@ -814,10 +815,33 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// then deletes deepest first (volSyncLateDels).
 
 	g := volGuestFS{sandboxID: sandboxID, mountID: mountID, root: mi.MountPath, stepHold: sh.step, held: &sh.held}
-	g.noReplace, g.batchStage, g.swap = volGuestStageCaps(ctx, sandboxID)
+	var mImg *volimg.ImageMap
+	mountImg := func() (*volimg.ImageMap, error) {
+		if mImg == nil {
+			x, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(m))
+			if err != nil {
+				return nil, err
+			}
+			mImg = x
+		}
+		return mImg, nil
+	}
+	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
+	if err != nil {
+		// Never the scripts of an old agent because a newer one did not say.
+		return nil, fmt.Errorf("%w: the guest's agent does not say what it can do: %v", errVolSyncStalled, err)
+	}
+	g.noReplace, g.batchStage, g.swap = volStageCaps(caps)
+	g.sqlite = slices.Contains(caps, volGuestSQLiteCap)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
-	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes)
+	var alone map[string]bool
+	if g.sqlite {
+		if alone, err = volSQLiteAlone(ctx, gw, mi.OrgID, changes, mountImg, img); err != nil {
+			return nil, fmt.Errorf("sync: sqlite: %w", err)
+		}
+	}
+	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes, alone)
 	if err != nil {
 		return nil, fmt.Errorf("sync: sqlite: %w", err)
 	}
@@ -872,17 +896,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
 	done := synced.(map[string]volSyncedFile)
-	var mImg *volimg.ImageMap
 	sqlSrc := volSQLiteSrc{
 		m: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
-			if mImg == nil {
-				x, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(m))
-				if err != nil {
-					return nil, fmt.Errorf("sync: mount image: %w", err)
-				}
-				mImg = x
+			x, err := mountImg()
+			if err != nil {
+				return nil, fmt.Errorf("sync: mount image: %w", err)
 			}
-			return newVolImageFile(ctx, gw, mi.OrgID, mImg, e), nil
+			return newVolImageFile(ctx, gw, mi.OrgID, x, e), nil
 		},
 		h: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
 			x, err := img()
@@ -1505,7 +1525,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// never a file each: a database beside the other version's -wal or
 	// -journal is a corrupt one. A database head removes goes before the
 	// deletes, so a removed directory never takes its files in any order.
-	fams, err := volSQLiteFamilies(ctx, sIdx, hIdx, changes)
+	fams, err := volSQLiteFamilies(ctx, sIdx, hIdx, changes, nil)
 	if err != nil {
 		return nil, fmt.Errorf("sync: sqlite: %w", err)
 	}
@@ -1909,6 +1929,8 @@ type volGuestFS struct {
 	swap    bool
 	mountID string
 	held    *volHeld
+	// sqlite: it has swap_sqlite (vol_sync_sqlite.go).
+	sqlite bool
 	// record (a change-log apply to a read-only view, vol_logapply_view.go):
 	// a chunk's copies are recorded through it before their renames instead
 	// of adopted with vold. A view never commits, so it has nothing to adopt.
@@ -2058,6 +2080,8 @@ type volGuestFileReq struct {
 	// swap_files (vol_swap.go): the files, and a conflict copy's label.
 	Swaps []volSwapReq `json:"swaps,omitempty"`
 	Label string       `json:"label,omitempty"`
+	// swap_sqlite (vol_sync_sqlite.go): the databases, and that label.
+	Sets []volSwapSet `json:"sets,omitempty"`
 	// Root: the mount the paths of a write lie under. The guest agent
 	// resolves every directory beneath it without following a symlink, so
 	// a guest process that swaps one for a link cannot redirect the write.
@@ -2074,7 +2098,7 @@ type volGuestFileResp struct {
 	IsDir    bool   `json:"is_dir,omitempty"`
 	Mtime    int64  `json:"mtime,omitempty"`
 	// stage_files: one answer per file, "" for staged. swap_files: one per
-	// file (volGuestFS.swapFiles).
+	// file (volGuestFS.swapFiles). swap_sqlite: one per act (swapSets).
 	Results []string `json:"results,omitempty"`
 }
 
@@ -2094,7 +2118,7 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 		return out, fmt.Errorf("%w: %w", errVolNotAsked, context.DeadlineExceeded)
 	}
 	switch r.Op {
-	case "write_file", "replace_file", "stage_files", "swap_files":
+	case "write_file", "replace_file", "stage_files", "swap_files", "swap_sqlite":
 		if r.Root == "" && strings.HasPrefix(g.root, "/") {
 			r.Root = path.Clean(g.root)
 		}
