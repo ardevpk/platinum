@@ -47,6 +47,7 @@ import { APPS_PAGE_MAX, appsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
+import { appTemplates, templateView } from '../apps/templates';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
@@ -953,6 +954,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const views = await viewsOf(rows);
     return c.json(paged ? { apps: views, next_cursor: next } : views);
   })
+
+  // Programs that are ready to run as an app (apps/templates.ts). Static: it outranks '/:id'.
+  .get('/templates', (c) => gate(c) ?? c.json({ templates: appTemplates().map(templateView) }))
 
   // An upload URL for a static site's .tar.gz (apps/siteUpload.ts). The key names
   // this org: create, deploy and the worker refuse it from any other. It can be
