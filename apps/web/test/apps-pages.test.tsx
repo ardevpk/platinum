@@ -34,13 +34,26 @@ test('a new app from a repository is created without a port unless one is typed;
   await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
     const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
     await type('Repository', 'https://github.com/acme/site');
-    assert.match(text(), /sizeAutomatic/);
+    assert.match(text(), /sizeAutomatic, /);
     await deploy();
-    await type('Port', '80'); assert.match(text(), /size:80\//); await deploy();
+    await type('Port', '80'); assert.match(text(), /size:80\/, /); await deploy();
     await type('Port', '0'); await deploy();
     await type('Port', ''); await deploy();
     await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await deploy();
     assert.deepEqual(sent.map((b) => ('port' in b ? b.port : 'none')), ['none', 80, 'none', 8080]);
+  });
+});
+
+test('the form for a new app says the size it sends, also with the disk left empty', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, field }) => {
+    const said = () => [...node.querySelectorAll('summary')].find((s: any) => /size/.test(s.textContent)).querySelector('.ap-more-hint').textContent.replaceAll('\u00a0', ' ');
+    const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    assert.equal(said(), ':8080/, 2 vCPU, 2 GiB, 4 GiB disk'); await deploy();
+    await type('Disk', '10'); assert.equal(said(), ':8080/, 2 vCPU, 2 GiB, 10 GiB disk'); await deploy();
+    await type('Disk', ''); assert.deepEqual([said(), field('Disk').placeholder], [':8080/, 2 vCPU, 2 GiB, 4 GiB disk', '4']); await deploy();
+    assert.deepEqual(sent.map((b) => [b.cpu, b.ram_mb, b.disk_gb]), [[2, 2048, 4], [2, 2048, 10], [2, 2048, 4]]);
   });
 });
 
@@ -460,6 +473,29 @@ for (const [label, field] of [['Release command', 'release_cmd'], ['Start comman
     await press(/^Save/);
   });
   assert.deepEqual(sent, [{ [field]: ['npm', 'run', 'migrate'] }]);
+});
+
+test('an app without a size shows the one it gets, marked as the default, and only what its owner set without the mark', async () => {
+  const seen = async (more: Partial<App>) => {
+    let app: App = { ...APP, cpu: null, ramMb: null, diskGb: null, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live', source: APP.source!, steps: [] } as any], ...more }; const sent: any[] = [];
+    let fields: unknown[] = [], line = '';
+    const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+    await mount({ get: reads(() => app), patch }, page('settings'), async ({ field, type, press, show, node }) => {
+      const [cpu, ram] = [...node.querySelectorAll('.ap-three .pt-select-trigger')].map((x: any) => x.textContent);
+      fields = [cpu, ram, field('Disk').value || field('Disk').placeholder || ''];
+      await type('Display name', 'Shop'); await press(/^Save/);
+      await show(page('overview'));
+      line = [...node.querySelectorAll('.ap-facts div')].find((x: any) => x.textContent.startsWith('Size')).querySelector('dd').textContent;
+    });
+    assert.deepEqual(sent, [{ name: 'Shop' }], 'a default is shown, not sent');
+    return [...fields, line];
+  };
+  const size = { cpu: 1, ram_mb: 512, disk_gb: 2 };
+  assert.deepEqual(await seen({ size }), ['1 vCPU (default)', '512 MiB (default)', '2 (default)', '1 vCPU, 512 MiB, 2 GiB disk (default)']);
+  assert.deepEqual(await seen({ ramMb: 1024, size: { ...size, ram_mb: 1024 } }), ['1 vCPU (default)', '1 GiB', '2 (default)', '1 vCPU (default), 1 GiB, 2 GiB disk (default)']);
+  assert.deepEqual(await seen({ cpu: 2, ramMb: 2048, diskGb: 5, size: { cpu: 2, ram_mb: 2048, disk_gb: 5 } }), ['2 vCPU', '2 GiB', '5', '2 vCPU, 2 GiB, 5 GiB disk']);
+  // An API that does not say it.
+  assert.deepEqual(await seen({}), ['Default', 'Default', '', 'Default']);
 });
 
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
