@@ -52,6 +52,9 @@ EVERY = {"source": GIT, "name": "API", "health_path": "/up", "health_allow_auth"
 ENV_IN = {"A": "1", "B": {"value": "2", "secret": True}, "C": None, "D": "", "E": {"keep": True}}
 ENV_SENT = {"A": {"value": "1"}, "B": {"value": "2", "secret": True}, "C": None, "D": {"value": ""}, "E": {"keep": True}}
 
+SINCE = "2026-12-28T10:00:00+05:30"
+SAVED: Dict[str, Any] = {"q": "a b&c", "vm": "sbx_1", "release": 3, "trace": "a" * 32, "since": SINCE, "until": SINCE}
+
 # (call on client.apps, method, path, query, body)
 ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.list(), "GET", "/v1/apps", {}, None),
@@ -83,6 +86,45 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.get_deployment("app_1", "dep_2"), "GET", "/v1/apps/app_1/deployments/dep_2", {}, None),
     (lambda a: a.deployment_logs("app_1", "dep_2", cursor=40), "GET", "/v1/apps/app_1/deployments/dep_2/logs", {"cursor": "40"}, None),
     (lambda a: a.cancel_deployment("app_1", "dep_2"), "POST", "/v1/apps/app_1/deployments/dep_2/cancel", {}, {}),
+    (lambda a: a.exec("app_1", ["ls", "-la"]), "POST", "/v1/apps/app_1/exec", {}, {"cmd": ["ls", "-la"]}),
+    (lambda a: a.exec("app_1", ["env"], cwd="/srv", env={"K": "v"}, timeout_ms=85_000), "POST", "/v1/apps/app_1/exec", {},
+     {"cmd": ["env"], "cwd": "/srv", "env": {"K": "v"}, "timeout_ms": 85_000}),
+    (lambda a: a.logs("app_1"), "GET", "/v1/apps/app_1/logs", {}, None),
+    (lambda a: a.logs("app_1", lines=50), "GET", "/v1/apps/app_1/logs", {"lines": "50"}, None),
+    (lambda a: a.logs("app_1", lines=5, vm="sbx_2"), "GET", "/v1/apps/app_1/vms/sbx_2/logs", {"lines": "5"}, None),
+    (lambda a: a.exec("app_1", ["ls"], vm="sbx_2", cwd="/"), "POST", "/v1/apps/app_1/vms/sbx_2/exec", {}, {"cmd": ["ls"], "cwd": "/"}),
+    (lambda a: a.logs_search("app_1"), "GET", "/v1/apps/app_1/logs/search", {}, None),
+    (lambda a: a.logs_search("app_1", **SAVED, level=["warn", "error"], limit=5, cursor="c"), "GET", "/v1/apps/app_1/logs/search",
+     {**SAVED, "release": "3", "level": "warn,error", "limit": "5", "cursor": "c"}, None),
+    (lambda a: a.logs_search("app_1", tail="t", level="error", limit=9), "GET", "/v1/apps/app_1/logs/search", {"tail": "t", "level": "error", "limit": "9"}, None),
+    (lambda a: a.logs_search("app_1", q=""), "GET", "/v1/apps/app_1/logs/search", {}, None),
+    (lambda a: a.logs_summary("app_1", **SAVED, level="info"), "GET", "/v1/apps/app_1/logs/summary", {**SAVED, "release": "3", "level": "info"}, None),
+    (lambda a: a.requests("app_1", range="7d", vm="sbx_1", release=3), "GET", "/v1/apps/app_1/requests", {"range": "7d", "vm": "sbx_1", "release": "3"}, None),
+    (lambda a: a.traces("app_1", since=SINCE, until=SINCE, min_ms=0, errors=True, route="GET /users/:id", vm="sbx_1", release=3, sort="slow", limit=5, cursor="c"),
+     "GET", "/v1/apps/app_1/traces", {"since": SINCE, "until": SINCE, "min_ms": "0", "errors": "true", "route": "GET /users/:id", "vm": "sbx_1",
+                                      "release": "3", "sort": "slow", "limit": "5", "cursor": "c"}, None),
+    (lambda a: a.trace("app_1", "a" * 32, span="b" * 16), "GET", "/v1/apps/app_1/traces/" + "a" * 32, {"span": "b" * 16}, None),
+    (lambda a: a.telemetry("app_1"), "GET", "/v1/apps/app_1/telemetry", {}, None),
+    (lambda a: a.metrics("app_1"), "GET", "/v1/apps/app_1/metrics", {}, None),
+    (lambda a: a.metrics("app_1", range="7d", vm="sbx_1"), "GET", "/v1/apps/app_1/metrics", {"range": "7d", "vm": "sbx_1"}, None),
+    (lambda a: a.github_install(), "GET", "/v1/apps/github/install", {}, None),
+    (lambda a: a.domains.list("app_1"), "GET", "/v1/apps/app_1/domains", {}, None),
+    (lambda a: a.domains.add("app_1", " api.example.com "), "POST", "/v1/apps/app_1/domains", {}, {"hostname": "api.example.com"}),
+    (lambda a: a.domains.verify("app_1", "dom_3"), "POST", "/v1/apps/app_1/domains/dom_3/verify", {}, {}),
+    (lambda a: a.domains.remove("app_1", "dom_3"), "DELETE", "/v1/apps/app_1/domains/dom_3", {}, None),
+    (lambda a: a.connections.list(), "GET", "/v1/apps/connections", {}, None),
+    (lambda a: a.connections.create("dummy_credential"), "POST", "/v1/apps/connections", {}, {"token": "dummy_credential"}),
+    (lambda a: a.connections.create("dummy_credential", name="ci"), "POST", "/v1/apps/connections", {}, {"token": "dummy_credential", "name": "ci"}),
+    (lambda a: a.connections.delete("gc_4"), "DELETE", "/v1/apps/connections/gc_4", {}, None),
+    (lambda a: a.connections.repos("gc_4"), "GET", "/v1/apps/connections/gc_4/repos", {}, None),
+    (lambda a: a.connections.repos("gc_4", q="api", cursor="2"), "GET", "/v1/apps/connections/gc_4/repos", {"q": "api", "cursor": "2"}, None),
+    (lambda a: a.previews.list("app_1"), "GET", "/v1/apps/app_1/previews", {}, None),
+    (lambda a: a.previews.deploy("app_1", 7), "POST", "/v1/apps/app_1/previews/7/deploy", {}, {}),
+    (lambda a: a.alerts.list("app_1"), "GET", "/v1/apps/app_1/alerts", {}, None),
+    (lambda a: a.alerts.set("app_1", "app_down", on=False), "PUT", "/v1/apps/app_1/alerts/app_down", {}, {"on": False}),
+    (lambda a: a.alerts.set("app_1", "cpu", on=True, threshold=80, for_minutes=5, email=False, webhook=True), "PUT", "/v1/apps/app_1/alerts/cpu", {},
+     {"on": True, "threshold": 80, "for_minutes": 5, "email": False, "webhook": True}),
+    (lambda a: a.alerts.reset("app_1", "cpu"), "DELETE", "/v1/apps/app_1/alerts/cpu", {}, None),
 ]
 
 
@@ -117,7 +159,8 @@ def test_a_read_is_sent_again() -> None:
     assert len(seen) == 4
 
 
-@pytest.mark.parametrize("call", [lambda a: a.get("app_1"), lambda a: a.deploy("app_1", source=GIT), lambda a: a.create(slug="web", port=80, source=GIT)])
+@pytest.mark.parametrize("call", [lambda a: a.get("app_1"), lambda a: a.deploy("app_1", source=GIT), lambda a: a.create(slug="web", port=80, source=GIT),
+                                  lambda a: a.connections.create("dummy_credential")])
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 @pytest.mark.parametrize("location", ["http://elsewhere/v1/apps", "/v1/apps/other"])
 def test_a_redirect_is_refused_and_nothing_is_sent_on(call: Call, status: int, location: str) -> None:
@@ -146,6 +189,34 @@ REFUSED: List[Call] = [
     lambda a: a.create(slug="web", port=80, runtime_env=["PORT=80"]),
     lambda a: a.create(slug="web", port=80, build_env={"A": {"secret": True}}),
     lambda a: a.update("app_1", volumes=["/data"]),
+    lambda a: a.exec("app_1", "ls -la"),
+    lambda a: a.exec("app_1", ["env"], env={"N": 1}),
+    # A VM that is no id never means another one, and an empty filter never means all there is.
+    lambda a: a.exec("app_1", ["ls"], vm=""),
+    lambda a: a.exec("app_1", ["ls"], vm="../x"),
+    lambda a: a.logs("app_1", vm=""),
+    lambda a: a.logs_search("app_1", vm=""),
+    lambda a: a.logs_search("app_1", level=[]),
+    lambda a: a.logs_search("app_1", tail=""),
+    lambda a: a.logs_summary("app_1", trace=""),
+    lambda a: a.requests("app_1", vm=""),
+    lambda a: a.traces("app_1", route=""),
+    lambda a: a.metrics("app_1", vm=""),
+    lambda a: a.trace("app_1", "a" * 32, span=""),
+    lambda a: a.trace("app_1", "../x"),
+    lambda a: a.telemetry("../a"),
+    lambda a: a.domains.add("app_1", " "),
+    lambda a: a.domains.verify("app_1", "dom?x"),
+    lambda a: a.domains.remove("app_1", ""),
+    lambda a: a.connections.create(""),
+    lambda a: a.connections.repos("gc 4"),
+    lambda a: a.previews.deploy("app_1", 0),
+    lambda a: a.previews.deploy("app_1", "7"),
+    lambda a: a.previews.deploy("app_1", True),
+    lambda a: a.previews.deploy("a/b", 7),
+    lambda a: a.alerts.set("app_1", "cpu"),
+    lambda a: a.alerts.set("app_1", "../cpu", on=True),
+    lambda a: a.alerts.reset("app_1", ""),
 ]
 
 
@@ -214,6 +285,18 @@ def test_waiting_extends_only_the_time_to_answer_and_never_shortens_it() -> None
     assert [t["connect"] for t in seen] == [30.0] * 4 + [1800.0] * 2
 
 
+def test_a_command_has_time_to_run_and_to_answer() -> None:
+    reads: List[float] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        reads.append(r.extensions["timeout"]["read"])
+        return httpx.Response(200, json={})
+    _both(lambda a: a.exec("app_1", ["sleep", "80"], timeout_ms=85_000), h, timeout=5.0)
+    _both(lambda a: a.exec("app_1", ["true"]), h, timeout=5.0)
+    _both(lambda a: a.exec("app_1", ["true"], timeout_ms=1_000), h, timeout=300.0)
+    assert reads == [115.0, 115.0, 60.0, 60.0, 300.0, 300.0]
+
+
 def test_an_error_answer_raises_its_class() -> None:
     for r in _both(lambda a: a.get("app_1"), _recorder([], 404, {"error": "app not found"})):
         assert isinstance(r, NotFoundError)
@@ -223,7 +306,8 @@ def test_the_module_docstring_example_runs() -> None:
     doc = inspect.cleandoc(_apps.__doc__ or "")
     code = textwrap.dedent("\n".join(ln for ln in doc.splitlines() if ln.startswith("    ")))
     seen: Seen = []
-    answer = {"id": "app_1", "deployment": {"id": "dep_1", "seq": 1, "status": "live"}}
+    answer = {"id": "app_1", "stdout": "", "deployment": {"id": "dep_1", "seq": 1, "status": "live"}}
     with Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen, 200, answer))) as pt:
         exec(compile(code, "_apps.py", "exec"), {"pt": pt})
-    assert [(m, p) for m, p, _, _ in seen] == [("POST", "/v1/apps"), ("PATCH", "/v1/apps/app_1"), ("POST", "/v1/apps/app_1/rollback")]
+    assert [(m, p) for m, p, _, _ in seen] == [("POST", "/v1/apps"), ("PATCH", "/v1/apps/app_1"), ("POST", "/v1/apps/app_1/exec"),
+                                              ("POST", "/v1/apps/app_1/rollback")]
