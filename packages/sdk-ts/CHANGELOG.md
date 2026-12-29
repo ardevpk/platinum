@@ -10,6 +10,7 @@
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
+- `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
