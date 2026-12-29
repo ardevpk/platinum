@@ -8,7 +8,8 @@
 // dashboard silently deleted every secret the app had.
 
 import { z } from 'zod';
-import { decrypt, encrypt } from '../secrets';
+import { canonicalJson } from '../idempotency';
+import { type EncryptedSecret, decrypt, encrypt } from '../secrets';
 import type { AppEnvValue, AppSource, appDeployments } from './schema';
 
 type EnvMap = Record<string, AppEnvValue>;
@@ -95,6 +96,37 @@ export function maskEnv(env: StoredEnv): Record<string, { secret: boolean; value
 export function decryptEnv(env: StoredEnv): Record<string, string> {
   return Object.fromEntries(Object.entries(normalized(env)).map(([k, v]) =>
     [k, 'secret' in v ? decrypt(v.secret) : v.value]));
+}
+
+/**
+ * Whether two stored secrets are one value. Sealed twice, one value is two texts, so the texts only tell that they are
+ * the same, never that they are not. Neither the values nor anything made from them leaves this function. A text that
+ * cannot be opened is only like itself: what it held is not known.
+ */
+export function sameSealed(a: EncryptedSecret, b: EncryptedSecret): boolean {
+  if (canonicalJson(a) === canonicalJson(b)) return true;
+  try { return decrypt(a) === decrypt(b); } catch { return false; }
+}
+const isObject = (v: unknown): v is object => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isSecret = (v: unknown): v is { secret: EncryptedSecret } => isObject(v) && 'secret' in v;
+/**
+ * Whether two stored maps give an app the same variables, secret or not in the same way. Never throws: what a broken row
+ * has where a variable belongs is only like itself.
+ */
+export function sameEnv(a: StoredEnv, b: StoredEnv): boolean {
+  const x = a ?? {}, y = b ?? {};
+  if (!isObject(x) || !isObject(y)) return canonicalJson(x) === canonicalJson(y);
+  return Object.keys(x).length === Object.keys(y).length && Object.entries(x).every(([k, v]) => {
+    if (!Object.hasOwn(y, k)) return false;
+    const w = y[k]!;
+    return isSecret(v) && isSecret(w) ? sameSealed(v.secret, w.secret) : canonicalJson(v) === canonicalJson(w);
+  });
+}
+/** Whether two sources are the same, with the same token. */
+export function sameSource(a: AppSource, b: AppSource): boolean {
+  if (a.kind !== 'git' || b.kind !== 'git' || !a.token_enc || !b.token_enc) return canonicalJson(a) === canonicalJson(b);
+  const { token_enc: x, ...restA } = a, { token_enc: y, ...restB } = b;
+  return canonicalJson(restA) === canonicalJson(restB) && sameSealed(x, y);
 }
 
 /** The names of the variables marked secret. */
