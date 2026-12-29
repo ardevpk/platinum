@@ -19,6 +19,7 @@ MARKERS = (
     "From the Dockerfile",
     "Release command",
     "Start command",
+    '"Use port "',
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",
