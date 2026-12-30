@@ -45,6 +45,7 @@ import { recheckDomains } from './domainChecks';
 import { AppGone, DRAIN_MS, RestoreRefused, act, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
+import { tellDeployEnded } from './deployWebhooks';
 import { LOGIN_HINT } from './imageLogin';
 import { healthOf, type Health } from './health';
 import { exposedPort, takesPort } from './expose';
@@ -72,6 +73,8 @@ export const TUNING = {
   overdueMs: 10 * 60_000,
   pollMs: 1500,
   drainMs: DRAIN_MS,
+  /** Webhooks of an ended release that could not be written down are tried again this long after (ended). */
+  tellAgainMs: 30_000,
   /** How many more VMs than it wants may run for an app that loses one after the other while no host answers (tend). */
   maxExtra: 2,
   /** The host gives a build 90 minutes of wall time; past this it is not coming back. A preview's has less (previews.ts PREVIEWS). */
@@ -331,9 +334,16 @@ async function step(c: Claim): Promise<Next> {
     case 'building': return c.d.source.kind === 'static' || c.d.siteId ? unpack(c, app, c.d.source) : build(c, app);
     case 'booting': return bringUpInTurn(c, app);
     case 'checking': return c.d.switchingAt ? switchOver(c, app) : bringUpInTurn(c, app);
-    case 'live': return app.deletedAt ? giveBack(c, app) : tend(c, app);
-    default: return giveBack(c, app);
+    case 'live': return ended(c, app, app.deletedAt ? giveBack : tend);
+    default: return ended(c, app, giveBack);
   }
+}
+
+/** What is left to do for a release that ended. Its webhooks first, and once more when they could not be written down. */
+async function ended(c: Claim, app: AppRow, rest: (c: Claim, app: AppRow) => Promise<Next>): Promise<Next> {
+  const told = await tellDeployEnded(c.d, app);
+  const next = await rest(c, app);
+  return told ? next : Math.min(next ?? TUNING.tellAgainMs, TUNING.tellAgainMs);
 }
 
 /** Take the release off the queue, at the first step it needs. */
@@ -879,7 +889,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
   // The count may have changed while it was on its way.
-  return tend(c, app);
+  return ended(c, app, tend);
 }
 
 /**
